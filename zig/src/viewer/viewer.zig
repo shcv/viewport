@@ -17,6 +17,8 @@ const tree_mod = @import("../core/tree.zig");
 const text_proj = @import("../core/text_projection.zig");
 const wire = @import("../core/wire.zig");
 const viewer_core_mod = @import("viewer_core.zig");
+const expr_mod = @import("../core/expr.zig");
+const slots_mod = @import("../core/slots.zig");
 const layout_mod = @import("layout.zig");
 const raster = @import("raster.zig");
 const png_mod = @import("png.zig");
@@ -242,10 +244,13 @@ pub const Viewer = struct {
         }
     }
 
-    /// Define a slot directly.
+    /// Define a slot directly. Writes into `viewer_core.slots` (the
+    /// SlotTable) — the single slot store; `getMetrics().slot_count`
+    /// reflects the SlotTable's count, not a parallel tally.
     pub fn defineSlot(self: *Viewer, slot: u32, value: SlotValue) !void {
-        try self.tree.slots.put(slot, value);
-        self.metrics.slot_count = @intCast(self.tree.slots.count());
+        self.bindCellEmit();
+        _ = try self.viewer_core.handleDefine(slot, value);
+        self.metrics.slot_count = @intCast(self.viewer_core.slots.count());
         self.metrics.messages_processed += 1;
     }
 
@@ -321,8 +326,8 @@ pub const Viewer = struct {
 
         switch (msg) {
             .define => |m| {
-                try self.tree.slots.put(m.slot, m.value);
-                self.metrics.slot_count = @intCast(self.tree.slots.count());
+                _ = try self.viewer_core.handleDefine(m.slot, m.value);
+                self.metrics.slot_count = @intCast(self.viewer_core.slots.count());
             },
             .tree => |m| {
                 try tree_mod.setTreeRoot(&self.tree, m.root);
@@ -639,11 +644,115 @@ test "Viewer defineSlot" {
     const allocator = std.testing.allocator;
     var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
+    // `slot_count` is now sourced from `viewer_core.slots.count()` (the
+    // one unified SlotTable), so the baseline already reflects the
+    // viewer-populated theme tokens set up in `ViewerCore.init` — assert
+    // deltas rather than an absolute count.
+    const base = viewer.viewer_core.slots.count();
 
-    try viewer.defineSlot(1, .{ .color = .{ .role = "primary", .value = "#ff0000" } });
+    // App DEFINEs are constrained to app slots (>=256, slots.APP_SLOT_MIN)
+    // the same as every other DEFINE path now that this writes into the
+    // SlotTable; legacy structural kinds (style/color/…) remain a valid
+    // `SlotValue` payload, just subject to the same reserved-range rule.
+    try viewer.defineSlot(256, .{ .color = .{ .role = "primary", .value = "#ff0000" } });
 
     const m = viewer.getMetrics();
-    try std.testing.expectEqual(@as(u32, 1), m.slot_count);
+    try std.testing.expectEqual(base + 1, m.slot_count);
+}
+
+test "Viewer defineSlot rejects a reserved slot and reports it via pending_cell_errors" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+    const base = viewer.viewer_core.slots.count();
+
+    try viewer.defineSlot(1, .{ .cell = .{ .number = 1 } });
+
+    const m = viewer.getMetrics();
+    try std.testing.expectEqual(base, m.slot_count);
+    try std.testing.expectEqual(@as(usize, 1), viewer.pending_cell_errors.items.len);
+    try std.testing.expectEqualStrings("slot_reserved", viewer.pending_cell_errors.items[0].code);
+}
+
+test "Viewer processMessage define writes an expression cell into the SlotTable" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+    const base = viewer.viewer_core.slots.count();
+
+    try viewer.processMessage(.{ .define = .{ .slot = 256, .value = .{ .cell = .{ .number = 42 } } } });
+
+    const m = viewer.getMetrics();
+    try std.testing.expectEqual(base + 1, m.slot_count);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const resolved = try viewer.viewer_core.slots.resolve(arena.allocator(), 256, &.{});
+    try std.testing.expectEqual(@as(f64, 42), resolved.number);
+}
+
+test "Viewer DEFINE update to a dependency propagates through an app expression cell" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+    const base = viewer.viewer_core.slots.count();
+
+    try viewer.processMessage(.{ .define = .{ .slot = 256, .value = .{ .cell = .{ .number = 10 } } } });
+
+    const args = try allocator.alloc(expr_mod.CellValue, 2);
+    args[0] = .{ .expr = .{ .op = try allocator.dupe(u8, "ref"), .args = try allocator.dupe(expr_mod.CellValue, &.{.{ .number = 256 }}) } };
+    args[1] = .{ .number = 5 };
+    var sum = expr_mod.CellValue{ .expr = .{ .op = try allocator.dupe(u8, "add"), .args = args } };
+    defer sum.deinit(allocator);
+    try viewer.processMessage(.{ .define = .{ .slot = 257, .value = .{ .cell = sum } } });
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const before = try viewer.viewer_core.slots.resolve(arena.allocator(), 257, &.{});
+    try std.testing.expectEqual(@as(f64, 15), before.number);
+
+    // Redefining the dependency must recompute the dependent — one store,
+    // one dependency graph, reachable from the wire-message entrypoint.
+    try viewer.processMessage(.{ .define = .{ .slot = 256, .value = .{ .cell = .{ .number = 20 } } } });
+    const m = viewer.getMetrics();
+    try std.testing.expectEqual(base + 2, m.slot_count);
+    const after = try viewer.viewer_core.slots.resolve(arena.allocator(), 257, &.{});
+    try std.testing.expectEqual(@as(f64, 25), after.number);
+}
+
+test "Viewer DEFINE-written app slot is observed via a subscription's attach snapshot" {
+    // App slots are never themselves subscribable (SUBSCRIBE covers only
+    // viewer-owned input/preference cells), so the DEFINE/SUBSCRIBE
+    // interaction is via `attach`: proof that both paths read the same
+    // SlotTable.
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    try viewer.processMessage(.{ .define = .{ .slot = 256, .value = .{ .cell = .{ .number = 7 } } } });
+
+    const attach_slots = [_]u32{256};
+    const subs = [_]types.CellSubscription{
+        .{ .slot = @intFromEnum(slots_mod.InputCell.click), .attach = &attach_slots },
+    };
+    try viewer.processMessage(.{ .subscribe = .{ .subscriptions = &subs } });
+
+    // processMessage already bound viewer_core's emit callback to this
+    // Viewer; drive the click through viewer_core directly (`sendInput`
+    // only forwards to registered message_handlers, a separate path) to
+    // observe the attach snapshot land in pending_cell_updates.
+    try viewer.viewer_core.processInputEvent(.{ .kind = .click, .target = 1 }, 0);
+
+    try std.testing.expectEqual(@as(usize, 1), viewer.pending_cell_updates.items.len);
+    const update = viewer.pending_cell_updates.items[0];
+    var found = false;
+    for (update.attach) |entry| {
+        if (entry.slot == 256 and entry.value == .number) {
+            try std.testing.expectEqual(@as(f64, 7), entry.value.number);
+            found = true;
+        }
+    }
+    try std.testing.expect(found);
 }
 
 test "Viewer render returns dirty state" {

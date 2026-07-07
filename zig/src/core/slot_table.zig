@@ -24,10 +24,12 @@ const Allocator = std.mem.Allocator;
 const expr_mod = @import("expr.zig");
 const slots_mod = @import("slots.zig");
 const color_mod = @import("color.zig");
+const types = @import("types.zig");
 
 const CellValue = expr_mod.CellValue;
 const ExprValue = expr_mod.ExprValue;
 const EvalContext = expr_mod.EvalContext;
+const SlotValue = types.SlotValue;
 
 pub const SlotOrigin = enum { app, viewer, user };
 
@@ -52,14 +54,17 @@ pub const DefineResult = struct {
 };
 
 /// What resolve() returns: a renderable scalar, a raw cell object (input
-/// cells), or nothing (render unstyled). Strings are valid only for the
-/// duration of the call that produced them (see `buf` parameter on
-/// resolve()) — copy out if retaining across calls.
+/// cells), a non-cell slot value (style/schema/... passthrough, mirroring
+/// the TS reference's `stored.kind !== 'cell'` branch), or nothing (render
+/// unstyled). Strings are valid only for the duration of the call that
+/// produced them (see `buf` parameter on resolve()) — copy out if
+/// retaining across calls.
 pub const Resolved = union(enum) {
     number: f64,
     string: []const u8,
     boolean: bool,
     raw: *const expr_mod.RawObject,
+    legacy: *const SlotValue,
     none: void,
 };
 
@@ -67,10 +72,14 @@ const StateSet = []const []const u8;
 
 pub const SlotTable = struct {
     allocator: Allocator,
-    /// Committed values: app DEFINEs and viewer theme/cell writes.
-    values: std.AutoHashMap(u32, CellValue),
+    /// Committed values: app DEFINEs and viewer theme/cell writes. Stores
+    /// the full `SlotValue` (mirroring the TS reference's `Map<number,
+    /// SlotValue>`), not just the `.cell` kind — this is the ONE slot
+    /// store: DEFINE, SUBSCRIBE/UPDATE, input-cell writes, expressions,
+    /// and token/state resolution all resolve against it.
+    values: std.AutoHashMap(u32, SlotValue),
     /// User overrides — checked before values, atomic per slot.
-    overrides: std.AutoHashMap(u32, CellValue),
+    overrides: std.AutoHashMap(u32, SlotValue),
     /// slot → slots its expression(s) reference.
     deps: std.AutoHashMap(u32, std.AutoHashMap(u32, void)),
     /// slot → slots that reference it.
@@ -83,8 +92,8 @@ pub const SlotTable = struct {
     pub fn init(allocator: Allocator) SlotTable {
         return .{
             .allocator = allocator,
-            .values = std.AutoHashMap(u32, CellValue).init(allocator),
-            .overrides = std.AutoHashMap(u32, CellValue).init(allocator),
+            .values = std.AutoHashMap(u32, SlotValue).init(allocator),
+            .overrides = std.AutoHashMap(u32, SlotValue).init(allocator),
             .deps = std.AutoHashMap(u32, std.AutoHashMap(u32, void)).init(allocator),
             .dependents = std.AutoHashMap(u32, std.AutoHashMap(u32, void)).init(allocator),
             .last_good = std.StringHashMap(ExprValue).init(allocator),
@@ -119,29 +128,35 @@ pub const SlotTable = struct {
     // ── Writes ────────────────────────────────────────────────────────
 
     /// Define a slot. App-origin defines into reserved ranges are
-    /// rejected; cell values are validated (expression structure +
+    /// rejected. `.cell` values are validated (expression structure +
     /// acyclicity) and failures are atomic: the slot keeps its previous
-    /// value. `value` is cloned; caller retains ownership of the input.
-    pub fn define(self: *SlotTable, slot: u32, value: CellValue, origin: SlotOrigin) !DefineResult {
+    /// value. Every other `SlotValue` kind (style/color/keybind/…) is an
+    /// opaque passthrough — no validation, no dependency edges — mirroring
+    /// the TS reference's `validateSlotValue`/`refsOf`, which are no-ops
+    /// for anything but `{kind: 'cell'}`. `value` is cloned; caller
+    /// retains ownership of the input.
+    pub fn define(self: *SlotTable, slot: u32, value: SlotValue, origin: SlotOrigin) !DefineResult {
         if (origin == .app and slot < slots_mod.APP_SLOT_MIN) {
             return self.fail(slot, .slot_reserved, "slot is in the reserved range; apps may only DEFINE app slots");
         }
 
-        if (expr_mod.validateCellValue(&value)) |_| {
-            return self.fail(slot, .define_invalid, "invalid cell value structure");
-        }
-
         var refs = std.AutoHashMap(u32, void).init(self.allocator);
         defer refs.deinit();
-        try expr_mod.collectRefs(&value, &refs);
 
-        if (refs.contains(slot)) {
-            return self.fail(slot, .define_cycle, "slot references itself");
-        }
-        var rit = refs.keyIterator();
-        while (rit.next()) |ref| {
-            if (self.reaches(ref.*, slot)) {
-                return self.fail(slot, .define_cycle, "defining this slot would create a dependency cycle");
+        if (value == .cell) {
+            if (expr_mod.validateCellValue(&value.cell)) |_| {
+                return self.fail(slot, .define_invalid, "invalid cell value structure");
+            }
+            try expr_mod.collectRefs(&value.cell, &refs);
+
+            if (refs.contains(slot)) {
+                return self.fail(slot, .define_cycle, "slot references itself");
+            }
+            var rit = refs.keyIterator();
+            while (rit.next()) |ref| {
+                if (self.reaches(ref.*, slot)) {
+                    return self.fail(slot, .define_cycle, "defining this slot would create a dependency cycle");
+                }
             }
         }
 
@@ -161,7 +176,7 @@ pub const SlotTable = struct {
 
     /// User override: atomic substitution of a slot's value. Pass
     /// `null` to clear the override.
-    pub fn override(self: *SlotTable, slot: u32, value: ?CellValue) !DefineResult {
+    pub fn override(self: *SlotTable, slot: u32, value: ?SlotValue) !DefineResult {
         if (value == null) {
             if (self.overrides.fetchRemove(slot)) |kv| {
                 var old = kv.value;
@@ -178,28 +193,28 @@ pub const SlotTable = struct {
     }
 
     /// Viewer-side raw cell write (input cells, preference cells). No
-    /// validation — the value is stored as an opaque object. `value` is
-    /// cloned; caller retains ownership of the input. Returns the
-    /// changed-slot set (caller owns; deinit()).
+    /// validation — the value is stored as an opaque `.cell` object.
+    /// `value` is cloned; caller retains ownership of the input. Returns
+    /// the changed-slot set (caller owns; deinit()).
     pub fn setCell(self: *SlotTable, slot: u32, value: expr_mod.RawObject) !std.AutoHashMap(u32, void) {
         const cloned = try value.clone(self.allocator);
         if (self.values.fetchRemove(slot)) |kv| {
             var old = kv.value;
             old.deinit(self.allocator);
         }
-        try self.values.put(slot, .{ .raw = cloned });
+        try self.values.put(slot, .{ .cell = .{ .raw = cloned } });
         var changed = std.AutoHashMap(u32, void).init(self.allocator);
         try self.withDependents(slot, &changed);
         return changed;
     }
 
     /// Populate standard theme tokens (viewer origin). `theme` entries
-    /// are (slot, CellValue) pairs; the table clones each. Returns the
-    /// changed-slot set (caller owns).
+    /// are (slot, CellValue) pairs; the table wraps each as `.cell` and
+    /// clones it. Returns the changed-slot set (caller owns).
     pub fn applyTheme(self: *SlotTable, theme: []const ThemeEntry) !std.AutoHashMap(u32, void) {
         var changed = std.AutoHashMap(u32, void).init(self.allocator);
         for (theme) |entry| {
-            var result = try self.define(entry.slot, entry.value, .viewer);
+            var result = try self.define(entry.slot, .{ .cell = entry.value }, .viewer);
             if (result.ok) {
                 var it = result.changed.keyIterator();
                 while (it.next()) |s| try changed.put(s.*, {});
@@ -220,7 +235,7 @@ pub const SlotTable = struct {
     // ── Reads ─────────────────────────────────────────────────────────
 
     /// The effective (post-override) stored value, if any.
-    pub fn get(self: *const SlotTable, slot: u32) ?*const CellValue {
+    pub fn get(self: *const SlotTable, slot: u32) ?*const SlotValue {
         if (self.overrides.getPtr(slot)) |v| return v;
         if (self.values.getPtr(slot)) |v| return v;
         return null;
@@ -230,20 +245,34 @@ pub const SlotTable = struct {
         return self.overrides.contains(slot) or self.values.contains(slot);
     }
 
+    /// Distinct slots currently held (values ∪ overrides) — the
+    /// authoritative slot count for `ViewerMetrics.slot_count`.
+    pub fn count(self: *const SlotTable) u32 {
+        var overlap: u32 = 0;
+        var it = self.overrides.keyIterator();
+        while (it.next()) |k| {
+            if (self.values.contains(k.*)) overlap += 1;
+        }
+        return @intCast(self.values.count() + self.overrides.count() - overlap);
+    }
+
     /// Resolve a slot to its renderable value in a node's state context.
-    /// `arena` backs any owned strings the resolution produces (formatted
-    /// colors, concat/format-num results, cache keys) — pass a scope the
-    /// caller controls (e.g. a per-frame arena); results referencing
-    /// `.string` are valid exactly as long as the arena is.
+    /// Non-`.cell` slot values (style/schema/…) pass through as `.legacy`,
+    /// unresolved — mirroring the TS reference's `stored.kind !== 'cell'`
+    /// branch. `arena` backs any owned strings the resolution produces
+    /// (formatted colors, concat/format-num results, cache keys) — pass a
+    /// scope the caller controls (e.g. a per-frame arena); results
+    /// referencing `.string` are valid exactly as long as the arena is.
     pub fn resolve(self: *SlotTable, arena: Allocator, slot: u32, active_states: StateSet) !Resolved {
         const states = try effectiveStates(arena, active_states);
 
         const stored = self.get(slot) orelse return .none;
-        if (stored.* == .raw) return .{ .raw = &stored.raw };
+        if (stored.* != .cell) return .{ .legacy = stored };
+        if (stored.cell == .raw) return .{ .raw = &stored.cell.raw };
 
         const key = try cacheKey(arena, slot, states);
         var in_flight = std.AutoHashMap(u32, void).init(arena);
-        const result = try self.resolveCellValue(arena, stored, states, &in_flight);
+        const result = try self.resolveCellValue(arena, &stored.cell, states, &in_flight);
 
         if (result == .invalid) {
             if (self.last_good.get(key)) |v| return exprToResolved(v);
@@ -345,8 +374,8 @@ pub const SlotTable = struct {
                         defer _ = self_ctx.in_flight.remove(slot);
 
                         const stored = self_ctx.table.get(slot) orelse return .invalid;
-                        if (stored.* == .raw) return .invalid;
-                        return self_ctx.table.resolveCellValue(self_ctx.arena, stored, self_ctx.states, self_ctx.in_flight) catch |e| {
+                        if (stored.* != .cell or stored.cell == .raw) return .invalid;
+                        return self_ctx.table.resolveCellValue(self_ctx.arena, &stored.cell, self_ctx.states, self_ctx.in_flight) catch |e| {
                             self_ctx.err = e;
                             return .invalid;
                         };
@@ -552,7 +581,7 @@ test "define + resolve a literal app slot" {
     var table = SlotTable.init(testing.allocator);
     defer table.deinit();
 
-    var result = try table.define(256, .{ .number = 42 }, .app);
+    var result = try table.define(256, .{ .cell = .{ .number = 42 } }, .app);
     result.changed.deinit();
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -565,7 +594,7 @@ test "app cannot define a reserved slot" {
     var table = SlotTable.init(testing.allocator);
     defer table.deinit();
 
-    var result = try table.define(5, .{ .number = 1 }, .app);
+    var result = try table.define(5, .{ .cell = .{ .number = 1 } }, .app);
     defer result.changed.deinit();
     try testing.expect(!result.ok);
     try testing.expectEqual(SlotErrorCode.slot_reserved, result.err.?.code);
@@ -580,7 +609,7 @@ test "self-referencing expression is a cycle" {
     var value = CellValue{ .expr = .{ .op = try testing.allocator.dupe(u8, "ref"), .args = args } };
     defer value.deinit(testing.allocator);
 
-    var result = try table.define(256, value, .app);
+    var result = try table.define(256, .{ .cell = value }, .app);
     defer result.changed.deinit();
     try testing.expect(!result.ok);
     try testing.expectEqual(SlotErrorCode.define_cycle, result.err.?.code);
@@ -596,7 +625,7 @@ test "indirect cycle through two slots is rejected" {
         args[0] = .{ .number = 256 };
         var v = CellValue{ .expr = .{ .op = try testing.allocator.dupe(u8, "ref"), .args = args } };
         defer v.deinit(testing.allocator);
-        var result = try table.define(257, v, .app);
+        var result = try table.define(257, .{ .cell = v }, .app);
         result.changed.deinit();
     }
     // 256 = ref(257) would close the cycle
@@ -604,7 +633,7 @@ test "indirect cycle through two slots is rejected" {
     args[0] = .{ .number = 257 };
     var v2 = CellValue{ .expr = .{ .op = try testing.allocator.dupe(u8, "ref"), .args = args } };
     defer v2.deinit(testing.allocator);
-    var result2 = try table.define(256, v2, .app);
+    var result2 = try table.define(256, .{ .cell = v2 }, .app);
     defer result2.changed.deinit();
     try testing.expect(!result2.ok);
     try testing.expectEqual(SlotErrorCode.define_cycle, result2.err.?.code);
@@ -615,7 +644,7 @@ test "expression cell resolves through a ref" {
     defer table.deinit();
 
     {
-        var result = try table.define(300, .{ .number = 10 }, .app);
+        var result = try table.define(300, .{ .cell = .{ .number = 10 } }, .app);
         result.changed.deinit();
     }
     const args = try testing.allocator.alloc(CellValue, 2);
@@ -624,7 +653,7 @@ test "expression cell resolves through a ref" {
     var value = CellValue{ .expr = .{ .op = try testing.allocator.dupe(u8, "add"), .args = args } };
     defer value.deinit(testing.allocator);
     {
-        var result = try table.define(301, value, .app);
+        var result = try table.define(301, .{ .cell = value }, .app);
         result.changed.deinit();
     }
 
@@ -638,7 +667,7 @@ test "redefining a dependency marks the dependent slot changed" {
     var table = SlotTable.init(testing.allocator);
     defer table.deinit();
     {
-        var result = try table.define(400, .{ .number = 1 }, .app);
+        var result = try table.define(400, .{ .cell = .{ .number = 1 } }, .app);
         result.changed.deinit();
     }
     const args = try testing.allocator.alloc(CellValue, 1);
@@ -646,11 +675,11 @@ test "redefining a dependency marks the dependent slot changed" {
     var value = CellValue{ .expr = .{ .op = try testing.allocator.dupe(u8, "neg"), .args = args } };
     defer value.deinit(testing.allocator);
     {
-        var result = try table.define(401, value, .app);
+        var result = try table.define(401, .{ .cell = value }, .app);
         result.changed.deinit();
     }
 
-    var result = try table.define(400, .{ .number = 2 }, .app);
+    var result = try table.define(400, .{ .cell = .{ .number = 2 } }, .app);
     defer result.changed.deinit();
     try testing.expect(result.changed.contains(400));
     try testing.expect(result.changed.contains(401));
@@ -666,7 +695,7 @@ test "compound value resolves by active state, falling back to default" {
     var value = CellValue{ .compound = .{ .entries = entries } };
     defer value.deinit(testing.allocator);
     {
-        var result = try table.define(256, value, .app);
+        var result = try table.define(256, .{ .cell = value }, .app);
         result.changed.deinit();
     }
 
@@ -690,7 +719,7 @@ test "disabled suppresses hover in state resolution" {
     var value = CellValue{ .compound = .{ .entries = entries } };
     defer value.deinit(testing.allocator);
     {
-        var result = try table.define(256, value, .app);
+        var result = try table.define(256, .{ .cell = value }, .app);
         result.changed.deinit();
     }
 
@@ -705,7 +734,7 @@ test "invalid expression falls back to last-good value" {
     defer table.deinit();
 
     {
-        var result = try table.define(256, .{ .number = 10 }, .app);
+        var result = try table.define(256, .{ .cell = .{ .number = 10 } }, .app);
         result.changed.deinit();
     }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -719,7 +748,7 @@ test "invalid expression falls back to last-good value" {
     var value = CellValue{ .expr = .{ .op = try testing.allocator.dupe(u8, "div"), .args = args } };
     defer value.deinit(testing.allocator);
     {
-        var result = try table.define(256, value, .viewer);
+        var result = try table.define(256, .{ .cell = value }, .viewer);
         result.changed.deinit();
     }
 
@@ -731,11 +760,11 @@ test "user override is atomic and clearable" {
     var table = SlotTable.init(testing.allocator);
     defer table.deinit();
     {
-        var result = try table.define(256, .{ .number = 1 }, .app);
+        var result = try table.define(256, .{ .cell = .{ .number = 1 } }, .app);
         result.changed.deinit();
     }
     {
-        var result = try table.override(256, .{ .number = 99 });
+        var result = try table.override(256, .{ .cell = .{ .number = 99 } });
         result.changed.deinit();
     }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -806,7 +835,7 @@ test "overriding accent propagates to derived focus-ring" {
 
     const green = try testing.allocator.dupe(u8, "#00ff00");
     defer testing.allocator.free(green);
-    var result = try table.override(@intFromEnum(TokenSlot.accent), .{ .string = green });
+    var result = try table.override(@intFromEnum(TokenSlot.accent), .{ .cell = .{ .string = green } });
     defer result.changed.deinit();
     try testing.expect(result.changed.contains(@intFromEnum(TokenSlot.focus_ring)));
 

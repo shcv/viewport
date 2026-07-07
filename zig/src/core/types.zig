@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const expr_mod = @import("expr.zig");
 
 // ── Wire format constants ──────────────────────────────────────────
 
@@ -465,8 +466,18 @@ pub const SlotKind = enum {
     schema,
     row_template,
     other,
+    cell,
 };
 
+/// `SlotValue` is what a DEFINE carries and what `core/slot_table.zig`'s
+/// `SlotTable` stores per slot (mirrors `../../../src/core/types.ts`'s
+/// `SlotValue`, which is a union of the same legacy structural kinds plus
+/// `CellSlot`). `.cell` is the slot kind behind theming tokens, derived
+/// cells, input cells, and preference cells — the only kind `SlotTable`
+/// validates (expression structure + DAG) and resolves through the
+/// expression evaluator; every other kind is stored and returned as an
+/// opaque passthrough value (`SlotTable.resolve`'s `.legacy` case), same
+/// as the TS reference's `stored.kind !== 'cell'` branch.
 pub const SlotValue = union(enum) {
     style: StyleSlot,
     color: ColorSlot,
@@ -476,6 +487,30 @@ pub const SlotValue = union(enum) {
     schema: SchemaSlotValue,
     row_template: RowTemplateSlot,
     other: OtherSlot,
+    cell: expr_mod.CellValue,
+
+    /// `.cell` owns heap data the same way `expr.CellValue` does and is
+    /// freed accordingly. The legacy structural kinds are treated exactly
+    /// as they always have been throughout this codebase (`VNode`/
+    /// `NodeProps` included): borrowed string/slice data the caller keeps
+    /// alive, never deep-cloned or freed by the container — so `deinit`
+    /// is a no-op for them.
+    pub fn deinit(self: *const SlotValue, allocator: Allocator) void {
+        switch (self.*) {
+            .cell => |*c| c.deinit(allocator),
+            .style, .color, .keybind, .transition, .text_size, .schema, .row_template, .other => {},
+        }
+    }
+
+    /// See `deinit`: `.cell` deep-clones; every other kind is a shallow
+    /// (borrowing) copy, matching how the rest of the render tree already
+    /// treats these string/slice fields.
+    pub fn clone(self: SlotValue, allocator: Allocator) Allocator.Error!SlotValue {
+        return switch (self) {
+            .cell => |c| .{ .cell = try c.clone(allocator) },
+            else => self,
+        };
+    }
 };
 
 pub const StyleSlot = struct {

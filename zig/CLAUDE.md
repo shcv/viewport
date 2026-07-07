@@ -129,14 +129,40 @@ Ported from the TypeScript reference (`../src/core/slots.ts`,
   `viewer_core.emit_ctx` at `self`; this means SUBSCRIBE routing works
   through `processMessage` but not through direct manipulation of
   `viewer.viewer_core` before the first `processMessage` call.
-- **`DEFINE` does not yet feed the cell/expression `SlotTable`.**
-  `Viewer.processMessage(.define)` still only writes into the older
-  `tree.slots: AutoHashMap(u32, SlotValue)` (style/color/keybind/
-  transition/schema slots used by text projection). Unifying that with
-  `ViewerCore.slots: SlotTable` (which uses the richer `CellValue`
-  union) is future work — for now the two slot stores are independent,
-  matching the pre-existing fork between `types.SlotValue` (fixed enum
-  of slot kinds) and `expr.CellValue` (literal/expr/compound/raw).
+- **DEFINE→SlotTable unification (2026-07-07).** `Viewer.processMessage(.define)`
+  and `Viewer.defineSlot` now write exclusively into `ViewerCore.slots`
+  (the `SlotTable`) via `ViewerCore.handleDefine`; there is no parallel
+  slot store. This required widening `SlotTable.values`/`.overrides` from
+  `AutoHashMap(u32, CellValue)` to `AutoHashMap(u32, types.SlotValue)` —
+  mirroring the TS reference (`slot-table.ts`'s `Map<number, SlotValue>`)
+  where `SlotValue` is a union of the legacy structural kinds (style/
+  color/keybind/transition/text_size/schema/row_template/other) *and* a
+  new `.cell` kind wrapping `expr.CellValue`. `SlotTable.define`/`.override`
+  validate and track dependency edges only for `.cell` values (structure +
+  DAG, as before); every other kind is an opaque, unvalidated passthrough
+  — `SlotTable.resolve` returns it via the new `Resolved.legacy` case,
+  matching the TS reference's `stored.kind !== 'cell'` branch exactly.
+  `types.SlotValue` gained `.cell` (additive) plus `clone`/`deinit`: `.cell`
+  deep-clones/frees through `expr.CellValue`; every legacy kind is a
+  shallow (borrowing) copy with a no-op `deinit`, consistent with how the
+  rest of the render tree (`VNode`/`NodeProps`) has always treated these
+  string/slice fields — nothing in this codebase deep-clones them today.
+  `getMetrics().slot_count` now comes from the new `SlotTable.count()`
+  (distinct slots across `values` ∪ `overrides`), not a legacy tally.
+  **Consequence:** app DEFINEs (`origin = .app`) are now subject to the
+  same reserved-slot-range check as every other DEFINE path (slot must be
+  ≥ `slots.APP_SLOT_MIN` = 256) — previously the legacy `tree.slots` map
+  had no such constraint, since it wasn't really "DEFINE" in the protocol
+  sense, just a bag apps could put anything in.
+  **Known gap, out of this task's file ownership:** `core/text_projection.zig`
+  still reads `RenderTree.slots` (the pre-existing, now-permanently-empty
+  legacy map on `RenderTree` itself — distinct from `ViewerCore.slots`) to
+  resolve a scroll node's `row_template` schema link. Nothing writes to
+  `RenderTree.slots` anymore, so that lookup always misses; this was
+  already effectively dead code (no app or test ever defined a
+  `row_template` slot), so there is no behavioral regression, but wiring
+  scroll/row-template rendering to read through `ViewerCore.slots` instead
+  is follow-up work for whoever owns `text_projection.zig`.
 - **`NodeProps.states` and pointer/key event fields are additive.** Added
   `states: ?[]const []const u8` to `NodeProps` (app-set state keys,
   mirroring `props.states` in TS) and `pointer_down`/`pointer_up`/

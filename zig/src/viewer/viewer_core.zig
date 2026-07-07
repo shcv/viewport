@@ -237,8 +237,11 @@ pub const ViewerCore = struct {
 
     /// Handle an app DEFINE. Returns true if accepted; on rejection emits
     /// an error_msg OutMessage describing why (atomic: the slot keeps its
-    /// previous value).
-    pub fn handleDefine(self: *ViewerCore, slot: u32, value: CellValue) !bool {
+    /// previous value). `value` is the wire-shaped `SlotValue` (the same
+    /// type carried by `types.DefineMessage`) — this is the single
+    /// entrypoint through which DEFINE writes reach the SlotTable; there
+    /// is no parallel slot store.
+    pub fn handleDefine(self: *ViewerCore, slot: u32, value: types.SlotValue) !bool {
         var result = try self.slots.define(slot, value, .app);
         defer result.changed.deinit();
         if (!result.ok) {
@@ -293,15 +296,15 @@ pub const ViewerCore = struct {
                 fields_buf[0] = .{ .key = "value", .value = prefToScalar(pref) };
                 try self.setCellRaw(sub.slot, &fields_buf, seq);
                 const stored = self.slots.get(sub.slot).?;
-                try answers.append(self.allocator, .{ .slot = sub.slot, .value = try stored.raw.clone(self.allocator), .seq = seq });
+                try answers.append(self.allocator, .{ .slot = sub.slot, .value = try stored.cell.raw.clone(self.allocator), .seq = seq });
                 continue;
             }
             // Input cells with a current value: deliver immediately.
             if (self.slots.get(sub.slot)) |stored| {
-                if (stored.* == .raw) {
+                if (stored.* == .cell and stored.cell == .raw) {
                     try answers.append(self.allocator, .{
                         .slot = sub.slot,
-                        .value = try stored.raw.clone(self.allocator),
+                        .value = try stored.cell.raw.clone(self.allocator),
                         .seq = self.cell_seqs.get(sub.slot) orelse 0,
                     });
                 }
@@ -443,7 +446,7 @@ pub const ViewerCore = struct {
 
         const active = self.subscriptions.getPtr(slot) orelse return;
         const stored = self.slots.get(slot).?;
-        const value = try stored.raw.clone(self.allocator);
+        const value = try stored.cell.raw.clone(self.allocator);
         const attach = try self.snapshotAttach(active.attach_slots);
         var update = CellUpdate{ .slot = slot, .value = value, .seq = seq, .attach = attach };
 
@@ -531,9 +534,12 @@ pub const ViewerCore = struct {
         return self.slots.applyTheme(theme);
     }
 
-    /// Per-slot user override (atomic substitution); null clears.
+    /// Per-slot user override (atomic substitution); null clears. User
+    /// overrides are always `.cell`-kind (colors/tokens); the wrapping is
+    /// internal to keep this API in terms of `CellValue`.
     pub fn setUserOverride(self: *ViewerCore, slot: u32, value: ?CellValue) !std.AutoHashMap(u32, void) {
-        const result = try self.slots.override(slot, value);
+        const wrapped: ?types.SlotValue = if (value) |v| .{ .cell = v } else null;
+        const result = try self.slots.override(slot, wrapped);
         return result.changed;
     }
 
@@ -605,7 +611,7 @@ pub const ViewerCore = struct {
         for (attach_slots) |slot| {
             const resolved = try self.slots.resolve(arena_state.allocator(), slot, &.{});
             const value: AttachValue = switch (resolved) {
-                .none => continue,
+                .none, .legacy => continue,
                 .number => |n| .{ .number = n },
                 .boolean => |b| .{ .boolean = b },
                 .string => |s| .{ .string = try self.allocator.dupe(u8, s) },
@@ -799,9 +805,98 @@ test "handleDefine rejects a reserved slot with an error" {
     var core = try ViewerCore.init(a, RecordingSink.emit, &sink);
     defer core.deinit();
 
-    const ok = try core.handleDefine(5, .{ .number = 1 });
+    const ok = try core.handleDefine(5, .{ .cell = .{ .number = 1 } });
     try testing.expect(!ok);
     try testing.expectEqual(@as(usize, 1), sink.errors.items.len);
+}
+
+test "handleDefine accepts an app-slot expression cell and it resolves through the SlotTable" {
+    const a = testing.allocator;
+    var sink = RecordingSink.init(a);
+    defer sink.deinit();
+    var core = try ViewerCore.init(a, RecordingSink.emit, &sink);
+    defer core.deinit();
+
+    const ok = try core.handleDefine(256, .{ .cell = .{ .number = 42 } });
+    try testing.expect(ok);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const resolved = try core.slots.resolve(arena.allocator(), 256, &.{});
+    try testing.expectEqual(@as(f64, 42), resolved.number);
+}
+
+test "handleDefine update to a dependency propagates through an app expression cell" {
+    const a = testing.allocator;
+    var sink = RecordingSink.init(a);
+    defer sink.deinit();
+    var core = try ViewerCore.init(a, RecordingSink.emit, &sink);
+    defer core.deinit();
+
+    try testing.expect(try core.handleDefine(256, .{ .cell = .{ .number = 10 } }));
+    const args = try a.alloc(CellValue, 2);
+    args[0] = .{ .expr = .{ .op = try a.dupe(u8, "ref"), .args = try a.dupe(CellValue, &.{.{ .number = 256 }}) } };
+    args[1] = .{ .number = 5 };
+    var sum = CellValue{ .expr = .{ .op = try a.dupe(u8, "add"), .args = args } };
+    defer sum.deinit(a);
+    try testing.expect(try core.handleDefine(257, .{ .cell = sum }));
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const before = try core.slots.resolve(arena.allocator(), 257, &.{});
+    try testing.expectEqual(@as(f64, 15), before.number);
+
+    // Redefining the dependency (256) must recompute the dependent (257).
+    try testing.expect(try core.handleDefine(256, .{ .cell = .{ .number = 20 } }));
+    const after = try core.slots.resolve(arena.allocator(), 257, &.{});
+    try testing.expectEqual(@as(f64, 25), after.number);
+}
+
+test "a DEFINE-written app slot feeds a subscription's attach snapshot" {
+    // App slots (>=256) are never themselves subscribable (SUBSCRIBE only
+    // covers viewer-owned input/preference cells, 128-255), so "DEFINE
+    // overwrites a subscribed slot" can't arise directly. The real
+    // interaction is via `attach`: a subscription on a viewer-owned
+    // occurrence cell can snapshot an app-defined slot, so a DEFINE that
+    // changes that slot is observed on the next delivery — proving
+    // DEFINE-written data and SUBSCRIBE/UPDATE delivery share one store.
+    const AttachSink = struct {
+        last_attach_number: ?f64 = null,
+        count: usize = 0,
+
+        fn emit(ctx: ?*anyopaque, msg: OutMessage) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (msg) {
+                .update => |updates| {
+                    for (updates) |u| {
+                        self.count += 1;
+                        for (u.attach) |entry| {
+                            if (entry.slot == 256 and entry.value == .number) self.last_attach_number = entry.value.number;
+                        }
+                    }
+                },
+                .error_msg => {},
+            }
+        }
+    };
+
+    const a = testing.allocator;
+    var sink = AttachSink{};
+    var core = try ViewerCore.init(a, AttachSink.emit, &sink);
+    defer core.deinit();
+
+    try testing.expect(try core.handleDefine(256, .{ .cell = .{ .number = 1 } }));
+    const attach_slots = [_]u32{256};
+    try core.handleSubscribe(&.{.{ .slot = @intFromEnum(slots_mod.InputCell.click), .attach = &attach_slots }}, &.{});
+
+    try core.processInputEvent(.{ .kind = .click, .target = 1 }, 0);
+    try testing.expectEqual(@as(usize, 1), sink.count);
+    try testing.expectEqual(@as(f64, 1), sink.last_attach_number.?);
+
+    try testing.expect(try core.handleDefine(256, .{ .cell = .{ .number = 2 } }));
+    try core.processInputEvent(.{ .kind = .click, .target = 1 }, 1);
+    try testing.expectEqual(@as(usize, 2), sink.count);
+    try testing.expectEqual(@as(f64, 2), sink.last_attach_number.?);
 }
 
 test "focus sets focus-visible only for keyboard modality" {
