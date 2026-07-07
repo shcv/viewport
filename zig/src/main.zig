@@ -13,6 +13,8 @@
 
 pub const types = @import("core/types.zig");
 pub const wire = @import("core/wire.zig");
+pub const cbor = @import("core/cbor.zig");
+pub const encoding = @import("core/encoding.zig");
 pub const tree = @import("core/tree.zig");
 pub const text_projection = @import("core/text_projection.zig");
 pub const text_runs = @import("core/text_runs.zig");
@@ -68,6 +70,13 @@ pub const encodeFrame = wire.encodeFrame;
 pub const decodeFrame = wire.decodeFrame;
 pub const FrameReader = wire.FrameReader;
 
+// Canonical CBOR encoding
+pub const WireMessage = encoding.WireMessage;
+pub const encodeMessage = encoding.encodeMessage;
+pub const decodeMessage = encoding.decodeMessage;
+pub const encodeWireFrame = encoding.encodeWireFrame;
+pub const decodeWireFrame = encoding.decodeWireFrame;
+
 // Tree functions
 pub const createRenderTree = tree.createRenderTree;
 pub const setTreeRoot = tree.setTreeRoot;
@@ -94,6 +103,8 @@ test {
     // Writer-interface compile error for non-u8 element types.)
     _ = types;
     _ = wire;
+    _ = cbor;
+    _ = encoding;
     _ = tree;
     _ = text_projection;
     _ = text_runs;
@@ -115,5 +126,6 @@ test {
     _ = gpu_wgpu_native;
     _ = gpu_wgpu_renderer;
     _ = @import("core/golden.zig");
+    _ = @import("core/golden_payloads.zig");
     _ = @import("viewer/golden_pixels.zig");
 }

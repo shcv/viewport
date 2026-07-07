@@ -298,6 +298,27 @@ pub const NodeProps = struct {
     /// by ViewerCore and merged at slot-resolution time; they never appear
     /// here. See core/slots.zig for the standard state vocabulary.
     states: ?[]const []const u8 = null,
+
+    /// Unknown-integer-key passthrough (additive, 2026-07-07 — see
+    /// specs/protocol.md §1.4 "Unknown-field passthrough policy" and
+    /// src/core/prop-keys.ts). A NodeKey/PatchKey integer this build
+    /// doesn't recognize (added by a later protocol revision) is stashed
+    /// here on decode, reversibly, so a decode→re-encode round trip (e.g.
+    /// a proxy relaying between a newer source and this older viewer)
+    /// reproduces it exactly instead of silently dropping it. Mirrors the
+    /// TS reference's `` `$unknown:<n>` `` prop-name convention, but as a
+    /// typed side-list rather than a string-keyed bag, since NodeProps
+    /// here is a closed struct (not TS's open `[key: string]: unknown`).
+    unknown_props: ?[]const UnknownProp = null,
+};
+
+/// One passthrough entry for an unrecognized integer NodeKey. `raw` holds
+/// the still-undecoded CBOR bytes for that single value (opaque to this
+/// build) so re-encoding can copy them back verbatim without needing to
+/// understand the value's shape.
+pub const UnknownProp = struct {
+    key: u32,
+    raw: []const u8,
 };
 
 // ── VNode: the virtual node tree apps produce ──────────────────────
@@ -649,17 +670,42 @@ pub const InputEvent = struct {
 
 // ── Environment info ───────────────────────────────────────────────
 
+pub const TextMetrics = enum {
+    canonical,
+    platform,
+
+    pub fn toString(self: TextMetrics) []const u8 {
+        return switch (self) {
+            .canonical => "canonical",
+            .platform => "platform",
+        };
+    }
+
+    pub fn fromString(s: []const u8) ?TextMetrics {
+        if (std.mem.eql(u8, s, "canonical")) return .canonical;
+        if (std.mem.eql(u8, s, "platform")) return .platform;
+        return null;
+    }
+};
+
 pub const EnvInfo = struct {
     viewport_version: u32 = 1,
+    size_unit: ?[]const u8 = null,
     display_width: u32 = 800,
     display_height: u32 = 600,
     pixel_density: f32 = 1.0,
+    physical_width_mm: ?f32 = null,
+    physical_height_mm: ?f32 = null,
     gpu: bool = false,
     gpu_api: ?[]const u8 = null,
     color_depth: u32 = 24,
     video_decode: ?[]const []const u8 = null,
     remote: bool = false,
     latency_ms: f32 = 0,
+    /// Which text stack the viewer's layout/measurement runs on (EnvKey 13,
+    /// additive 2026-07-07 — see specs/protocol.md §1.4). Absent on the
+    /// wire defaults to `.canonical` (see decodeEnv in encoding.zig).
+    text_metrics: ?TextMetrics = null,
 };
 
 // ── Protocol messages ──────────────────────────────────────────────
@@ -686,6 +732,69 @@ pub const ProtocolMessage = union(enum) {
             .subscribe => .subscribe,
         };
     }
+};
+
+// ── ERROR (§2.1) ────────────────────────────────────────────────────
+
+pub const ErrorMessage = struct {
+    code: []const u8,
+    message: []const u8,
+    slot: ?u32 = null,
+    node: ?u32 = null,
+};
+
+// ── UPDATE (viewer→app cell-write carrier, §6.0) ───────────────────
+//
+// Wire-shaped mirror of viewer/viewer_core.zig's richer `CellUpdate`/
+// `AttachEntry` (kept here, free of any viewer/-layer import, so core/
+// stays leaf-level — same rationale as SubscribeMessage/CellSubscription
+// above). `value`/attach-entry `value` reuse `expr.CellValue` (number/
+// string/boolean cover every value UPDATE actually carries; `.expr`/
+// `.compound`/`.raw` are unused here but cost nothing to allow, since the
+// type already exists with clone/deinit).
+
+pub const AttachEntryWire = struct {
+    slot: u32,
+    value: expr_mod.CellValue,
+
+    pub fn deinit(self: *const AttachEntryWire, allocator: Allocator) void {
+        self.value.deinit(allocator);
+    }
+
+    pub fn clone(self: AttachEntryWire, allocator: Allocator) Allocator.Error!AttachEntryWire {
+        return .{ .slot = self.slot, .value = try self.value.clone(allocator) };
+    }
+};
+
+pub const CellUpdateWire = struct {
+    slot: u32,
+    value: expr_mod.CellValue,
+    seq: u32,
+    attach: []const AttachEntryWire = &.{},
+
+    pub fn deinit(self: *const CellUpdateWire, allocator: Allocator) void {
+        self.value.deinit(allocator);
+        for (self.attach) |*a| a.deinit(allocator);
+        allocator.free(self.attach);
+    }
+
+    pub fn clone(self: CellUpdateWire, allocator: Allocator) Allocator.Error!CellUpdateWire {
+        const attach = try allocator.alloc(AttachEntryWire, self.attach.len);
+        var built: usize = 0;
+        errdefer {
+            for (attach[0..built]) |*a| a.deinit(allocator);
+            allocator.free(attach);
+        }
+        for (self.attach, 0..) |a, i| {
+            attach[i] = try a.clone(allocator);
+            built += 1;
+        }
+        return .{ .slot = self.slot, .value = try self.value.clone(allocator), .seq = self.seq, .attach = attach };
+    }
+};
+
+pub const UpdateMessage = struct {
+    updates: []const CellUpdateWire,
 };
 
 // ── SUBSCRIBE (app→viewer cell-carrier registration, §6.0) ─────────
@@ -726,6 +835,15 @@ pub const PatchMessage = struct {
 pub const DataMessage = struct {
     schema_ref: ?u32 = null,
     row: DataRow,
+    /// Present only for a *dict-shaped* DATA row (../../../src/core/types.ts's
+    /// `DataMessage.row: unknown[] | Record<string, unknown>`) — field names
+    /// for each entry in `row`, positionally paired (`row_keys[i]` names
+    /// `row[i]`). `DataRow` itself (`[]DataValue`) has no way to carry field
+    /// names, and is shared with `RenderTree.data_rows` elsewhere in this
+    /// codebase, so this additive side-array is the field-name carrier
+    /// rather than widening `DataRow`'s element type. Null means a plain
+    /// positional row (the common case — see specs/protocol.md §5).
+    row_keys: ?[]const []const u8 = null,
 };
 
 pub const InputMessage = struct {
