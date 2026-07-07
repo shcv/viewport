@@ -154,6 +154,113 @@ pub const Framebuffer = struct {
         self.fillRect(x + w - bw, y + bw, bw, h - 2 * bw, color); // right
     }
 
+    /// Fill a rounded rectangle using an antialiased signed-distance-field
+    /// coverage mask (the Inigo Quilez rounded-box SDF). Must match
+    /// ../../../src/viewer/native/raster.ts's `fillRoundedRect`
+    /// operation-for-operation — same formula, same order, both in f64 —
+    /// this is the cross-implementation pixel-parity contract (see
+    /// zig/CLAUDE.md's GPU section). `radius` is clamped to `min(w, h) / 2`;
+    /// `radius <= 0` falls back to plain `fillRect`, so every pre-existing
+    /// non-rounded golden scene is untouched byte-for-byte.
+    pub fn fillRoundedRect(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, color: RGBA) void {
+        if (radius <= 0) {
+            self.fillRect(x, y, w, h, color);
+            return;
+        }
+        const c = self.clip();
+        const x0 = @max(c.x0, ifloor(x));
+        const x1 = @min(c.x1, iceil(x + w));
+        const y0 = @max(c.y0, ifloor(y));
+        const y1 = @min(c.y1, iceil(y + h));
+
+        const xf: f64 = x;
+        const yf: f64 = y;
+        const wf: f64 = w;
+        const hf: f64 = h;
+        const hw: f64 = wf / 2.0;
+        const hh: f64 = hf / 2.0;
+        const r: f64 = @min(@as(f64, radius), @min(hw, hh));
+        const cx: f64 = xf + hw;
+        const cy: f64 = yf + hh;
+        const base_alpha: f64 = color.a;
+
+        var py = y0;
+        while (py < y1) : (py += 1) {
+            const py5: f64 = @as(f64, @floatFromInt(py)) + 0.5;
+            const dy = @abs(py5 - cy) - (hh - r);
+            var px = x0;
+            while (px < x1) : (px += 1) {
+                const px5: f64 = @as(f64, @floatFromInt(px)) + 0.5;
+                const dx = @abs(px5 - cx) - (hw - r);
+                const qx_pos = @max(dx, 0.0);
+                const qy_pos = @max(dy, 0.0);
+                const d = @sqrt(qx_pos * qx_pos + qy_pos * qy_pos) + @min(@max(dx, dy), 0.0) - r;
+                const coverage = @min(1.0, @max(0.0, 0.5 - d));
+                if (coverage <= 0.0) continue;
+                self.blend(px, py, .{ .r = color.r, .g = color.g, .b = color.b, .a = @floatCast(base_alpha * coverage) });
+            }
+        }
+    }
+
+    /// Stroke a rounded-rect border ring via two SDF evaluations (outer
+    /// minus inner), inset into the rect by `width`. Mirrors
+    /// `fillRoundedRect`'s formula/rounding exactly (and
+    /// ../../../src/viewer/native/raster.ts's `strokeRoundedRect`) — see
+    /// that method's doc comment for the shared contract.
+    pub fn strokeRoundedRect(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: RGBA) void {
+        if (radius <= 0) {
+            self.strokeRect(x, y, w, h, width, color);
+            return;
+        }
+        const c = self.clip();
+        const x0 = @max(c.x0, ifloor(x));
+        const x1 = @min(c.x1, iceil(x + w));
+        const y0 = @max(c.y0, ifloor(y));
+        const y1 = @min(c.y1, iceil(y + h));
+        const bw_i32 = @max(1, @as(i32, @intFromFloat(@round(width))));
+        const bw: f64 = @floatFromInt(bw_i32);
+
+        const xf: f64 = x;
+        const yf: f64 = y;
+        const wf: f64 = w;
+        const hf: f64 = h;
+        const hw: f64 = wf / 2.0;
+        const hh: f64 = hf / 2.0;
+        const r_outer: f64 = @min(@as(f64, radius), @min(hw, hh));
+        const r_inner: f64 = @max(0.0, r_outer - bw);
+        const inner_hw: f64 = @max(0.0, hw - bw);
+        const inner_hh: f64 = @max(0.0, hh - bw);
+        const cx: f64 = xf + hw;
+        const cy: f64 = yf + hh;
+        const base_alpha: f64 = color.a;
+
+        var py = y0;
+        while (py < y1) : (py += 1) {
+            const py5: f64 = @as(f64, @floatFromInt(py)) + 0.5;
+            const dy_outer = @abs(py5 - cy) - (hh - r_outer);
+            const dy_inner = @abs(py5 - cy) - (inner_hh - r_inner);
+            var px = x0;
+            while (px < x1) : (px += 1) {
+                const px5: f64 = @as(f64, @floatFromInt(px)) + 0.5;
+                const dx_outer = @abs(px5 - cx) - (hw - r_outer);
+                const qx_outer = @max(dx_outer, 0.0);
+                const qy_outer = @max(dy_outer, 0.0);
+                const d_outer = @sqrt(qx_outer * qx_outer + qy_outer * qy_outer) + @min(@max(dx_outer, dy_outer), 0.0) - r_outer;
+                const outer_coverage = @min(1.0, @max(0.0, 0.5 - d_outer));
+                if (outer_coverage <= 0.0) continue;
+
+                const dx_inner = @abs(px5 - cx) - (inner_hw - r_inner);
+                const qx_inner = @max(dx_inner, 0.0);
+                const qy_inner = @max(dy_inner, 0.0);
+                const d_inner = @sqrt(qx_inner * qx_inner + qy_inner * qy_inner) + @min(@max(dx_inner, dy_inner), 0.0) - r_inner;
+                const inner_exclusion = @min(1.0, @max(0.0, 0.5 + d_inner));
+                const coverage = outer_coverage * inner_exclusion;
+                if (coverage <= 0.0) continue;
+                self.blend(px, py, .{ .r = color.r, .g = color.g, .b = color.b, .a = @floatCast(base_alpha * coverage) });
+            }
+        }
+    }
+
     /// Draw one line of text at (x, y) = top-left of the line box. `bold`
     /// renders a second pass offset 1px right (synthetic bold). Returns
     /// the advance width in px.

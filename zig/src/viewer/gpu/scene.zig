@@ -85,10 +85,18 @@ pub const RectPrimitive = struct {
     w: f32,
     h: f32,
     color: Color,
-    /// Stub field for future SDF rounded-corner rendering (per the GPUI
-    /// precedent in specs/research/text-rendering-zed.org); unused by the
-    /// current shader — see zig/CLAUDE.md's GPU section for what's deferred.
+    /// Outer corner radius for the rounded-rect SDF (see wgpu_renderer.zig's
+    /// rect shader). `0` = plain rectangle, rendered identically to before
+    /// this field existed (the shader's SDF degenerates to a plain box test
+    /// at `corner_radius = 0`, but see the CPU-parity note below).
     corner_radius: f32 = 0,
+    /// `0` = filled rect. `> 0` = a border *ring* of this stroke width,
+    /// evaluated as outer-SDF-minus-inner-SDF in the fragment shader (the
+    /// GPU equivalent of `raster.zig`'s `strokeRoundedRect`/`strokeRect`,
+    /// which paint.zig/scene.zig used to emit as four separate filled
+    /// rects). Ring mode works for `corner_radius = 0` too (a square ring),
+    /// so non-rounded borders route through the same field.
+    border_width: f32 = 0,
     clip: ClipRect,
 };
 
@@ -161,6 +169,7 @@ const Builder = struct {
         const rect = node.computed_layout orelse return;
         if (rect.width <= 0 or rect.height <= 0) return;
 
+        const radius = node.props.border_radius orelse 0;
         if (node.props.background) |bg_lit| {
             if (raster.toRGBA(bg_lit)) |bg| try self.scene.pushRect(.{
                 .x = rect.x,
@@ -168,12 +177,13 @@ const Builder = struct {
                 .w = rect.width,
                 .h = rect.height,
                 .color = Color.from(bg),
+                .corner_radius = radius,
                 .clip = clip,
             });
         }
         if (node.props.border) |b| {
             const bc = if (b.color) |c| (raster.toRGBA(c) orelse paint.FALLBACK_BORDER) else paint.FALLBACK_BORDER;
-            try self.pushStrokeRect(rect, b.width orelse 1, Color.from(bc), clip);
+            try self.pushStrokeRect(rect, b.width orelse 1, Color.from(bc), clip, radius);
         }
 
         switch (node.node_type) {
@@ -192,7 +202,7 @@ const Builder = struct {
             .input => try self.buildInput(node, rect, clip),
             .image, .canvas => {
                 const alt = node.props.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
-                try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip);
+                try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip, 0);
                 const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
                 _ = try self.buildGlyphRun(alt, rect.x + 3, rect.y + 3, node.props.size, Color.from(paint.FALLBACK_MUTED), .{}, inner_clip);
             },
@@ -207,12 +217,30 @@ const Builder = struct {
         }
     }
 
-    fn pushStrokeRect(self: *Builder, rect: ComputedLayout, width: f32, color: Color, clip: ClipRect) !void {
+    /// `radius = 0`: four filled edge-rects (unchanged from before rounded
+    /// corners existed — matches `raster.zig`'s `strokeRect` exactly).
+    /// `radius > 0`: a single ring `RectPrimitive` (`border_width > 0`) that
+    /// the rect shader evaluates as outer-SDF-minus-inner-SDF — the GPU
+    /// equivalent of `raster.zig`'s `strokeRoundedRect`.
+    fn pushStrokeRect(self: *Builder, rect: ComputedLayout, width: f32, color: Color, clip: ClipRect, radius: f32) !void {
         const bw = @max(1.0, @round(width));
         const x = rect.x;
         const y = rect.y;
         const w = rect.width;
         const h = rect.height;
+        if (radius > 0) {
+            try self.scene.pushRect(.{
+                .x = x,
+                .y = y,
+                .w = w,
+                .h = h,
+                .color = color,
+                .corner_radius = radius,
+                .border_width = bw,
+                .clip = clip,
+            });
+            return;
+        }
         try self.scene.pushRect(.{ .x = x, .y = y, .w = w, .h = bw, .color = color, .clip = clip }); // top
         try self.scene.pushRect(.{ .x = x, .y = y + h - bw, .w = w, .h = bw, .color = color, .clip = clip }); // bottom
         try self.scene.pushRect(.{ .x = x, .y = y + bw, .w = bw, .h = h - 2 * bw, .color = color, .clip = clip }); // left
@@ -318,7 +346,7 @@ const Builder = struct {
             try self.scene.pushRect(.{ .x = rect.x, .y = rect.y, .w = rect.width, .h = rect.height, .color = Color.from(raised), .clip = clip });
         }
         const border = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
-        try self.pushStrokeRect(rect, 1, Color.from(border), clip);
+        try self.pushStrokeRect(rect, 1, Color.from(border), clip, 0);
 
         const value = node.props.value orelse "";
         const display = if (value.len > 0) value else (node.props.placeholder orelse "");

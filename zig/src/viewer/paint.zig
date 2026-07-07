@@ -98,12 +98,24 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     if (rect.width <= 0 or rect.height <= 0) return;
 
     // Background/border: literal-only (see module doc comment above).
+    const radius = node.props.border_radius orelse 0;
     if (node.props.background) |bg_lit| {
-        if (raster.toRGBA(bg_lit)) |bg| fb.fillRect(rect.x, rect.y, rect.width, rect.height, bg);
+        if (raster.toRGBA(bg_lit)) |bg| {
+            if (radius > 0) {
+                fb.fillRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bg);
+            } else {
+                fb.fillRect(rect.x, rect.y, rect.width, rect.height, bg);
+            }
+        }
     }
     if (node.props.border) |b| {
         const bc = if (b.color) |c| (raster.toRGBA(c) orelse FALLBACK_BORDER) else FALLBACK_BORDER;
-        fb.strokeRect(rect.x, rect.y, rect.width, rect.height, b.width orelse 1, bc);
+        const bw = b.width orelse 1;
+        if (radius > 0) {
+            fb.strokeRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bw, bc);
+        } else {
+            fb.strokeRect(rect.x, rect.y, rect.width, rect.height, bw, bc);
+        }
     }
 
     switch (node.node_type) {

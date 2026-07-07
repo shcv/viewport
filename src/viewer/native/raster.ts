@@ -124,6 +124,121 @@ export class Framebuffer {
   }
 
   /**
+   * Fill a rounded rectangle using an antialiased signed-distance-field
+   * coverage mask (the Inigo Quilez rounded-box SDF). `radius` is clamped
+   * to `min(w, h) / 2` so radii larger than the box degenerate to a
+   * stadium/circle shape instead of overshooting. `radius <= 0` falls back
+   * to the plain (unantialiased) `fillRect` path — this keeps every
+   * existing non-rounded scene byte-identical to before this method
+   * existed.
+   *
+   * Coverage math (must match zig/src/viewer/raster.zig's `fillRoundedRect`
+   * operation-for-operation — this is the cross-implementation parity
+   * contract, see zig/CLAUDE.md's GPU section):
+   *   - box half-extents `hw = w/2`, `hh = h/2`, center `(cx, cy)`.
+   *   - per-pixel-center `(px, py) = (x0 + i + 0.5, y0 + j + 0.5)`.
+   *   - `qx = |px - cx| - (hw - r)`, `qy = |py - cy| - (hh - r)`.
+   *   - `d = length(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - r`
+   *     (signed distance to the rounded-rect boundary; negative inside).
+   *   - `coverage = clamp(0.5 - d, 0, 1)` (half-pixel-wide AA ramp).
+   *   - final alpha = `color.a * coverage`, composited via the same
+   *     `blend()` this class always uses (source-over, output alpha
+   *     pinned to 255) — so a coverage of 1 must produce *exactly* the
+   *     same bytes as `fillRect`'s unantialiased interior pixels; this
+   *     falls out of `blend()` being called either way, not a separate
+   *     code path.
+   * All math is done in f64 (native JS numbers) — Zig's mirror uses f64
+   * explicitly for this reason.
+   */
+  fillRoundedRect(x: number, y: number, w: number, h: number, radius: number, color: RGBA): void {
+    if (radius <= 0) {
+      this.fillRect(x, y, w, h, color);
+      return;
+    }
+    const c = this.clip();
+    const x0 = Math.max(c.x0, Math.floor(x));
+    const y0 = Math.max(c.y0, Math.floor(y));
+    const x1 = Math.min(c.x1, Math.ceil(x + w));
+    const y1 = Math.min(c.y1, Math.ceil(y + h));
+    const hw = w / 2;
+    const hh = h / 2;
+    const r = Math.min(radius, Math.min(hw, hh));
+    const cx = x + hw;
+    const cy = y + hh;
+    const baseAlpha = color.a;
+    for (let py = y0; py < y1; py++) {
+      const py5 = py + 0.5;
+      const dy = Math.abs(py5 - cy) - (hh - r);
+      for (let px = x0; px < x1; px++) {
+        const px5 = px + 0.5;
+        const dx = Math.abs(px5 - cx) - (hw - r);
+        const qxPos = Math.max(dx, 0);
+        const qyPos = Math.max(dy, 0);
+        const d = Math.sqrt(qxPos * qxPos + qyPos * qyPos) + Math.min(Math.max(dx, dy), 0) - r;
+        const coverage = Math.min(1, Math.max(0, 0.5 - d));
+        if (coverage <= 0) continue;
+        this.blend(px, py, { r: color.r, g: color.g, b: color.b, a: baseAlpha * coverage });
+      }
+    }
+  }
+
+  /**
+   * Stroke a rounded-rect border ring via two SDF evaluations (outer minus
+   * inner), inset into the rect by `width`. Mirrors `strokeRect`'s square
+   * counterpart, and `fillRoundedRect`'s coverage math/rounding exactly —
+   * see that method's doc comment for the shared formula both
+   * implementations must match.
+   */
+  strokeRoundedRect(x: number, y: number, w: number, h: number, radius: number, width: number, color: RGBA): void {
+    if (radius <= 0) {
+      this.strokeRect(x, y, w, h, width, color);
+      return;
+    }
+    const c = this.clip();
+    const x0 = Math.max(c.x0, Math.floor(x));
+    const y0 = Math.max(c.y0, Math.floor(y));
+    const x1 = Math.min(c.x1, Math.ceil(x + w));
+    const y1 = Math.min(c.y1, Math.ceil(y + h));
+    const bw = Math.max(1, Math.round(width));
+    const hw = w / 2;
+    const hh = h / 2;
+    const rOuter = Math.min(radius, Math.min(hw, hh));
+    const rInner = Math.max(0, rOuter - bw);
+    const innerHw = Math.max(0, hw - bw);
+    const innerHh = Math.max(0, hh - bw);
+    const cx = x + hw;
+    const cy = y + hh;
+    const baseAlpha = color.a;
+    for (let py = y0; py < y1; py++) {
+      const py5 = py + 0.5;
+      const dyOuter = Math.abs(py5 - cy) - (hh - rOuter);
+      const dyInner = Math.abs(py5 - cy) - (innerHh - rInner);
+      for (let px = x0; px < x1; px++) {
+        const px5 = px + 0.5;
+        const dxOuter = Math.abs(px5 - cx) - (hw - rOuter);
+        const qxOuter = Math.max(dxOuter, 0);
+        const qyOuter = Math.max(dyOuter, 0);
+        const dOuter =
+          Math.sqrt(qxOuter * qxOuter + qyOuter * qyOuter) + Math.min(Math.max(dxOuter, dyOuter), 0) - rOuter;
+        const outerCoverage = Math.min(1, Math.max(0, 0.5 - dOuter));
+        if (outerCoverage <= 0) continue;
+
+        const dxInner = Math.abs(px5 - cx) - (innerHw - rInner);
+        const qxInner = Math.max(dxInner, 0);
+        const qyInner = Math.max(dyInner, 0);
+        const dInner =
+          Math.sqrt(qxInner * qxInner + qyInner * qyInner) + Math.min(Math.max(dxInner, dyInner), 0) - rInner;
+        // Inside the inner region (dInner < 0) has zero ring coverage;
+        // right at/outside its edge, ramp back up to full ring coverage.
+        const innerExclusion = Math.min(1, Math.max(0, 0.5 + dInner));
+        const coverage = outerCoverage * innerExclusion;
+        if (coverage <= 0) continue;
+        this.blend(px, py, { r: color.r, g: color.g, b: color.b, a: baseAlpha * coverage });
+      }
+    }
+  }
+
+  /**
    * Draw one line of text at (x, y) = top-left of the line box.
    * `bold` renders a second pass offset 1px right (synthetic bold).
    * Returns the advance width in px.

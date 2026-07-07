@@ -27,6 +27,11 @@ const RectInstance = extern struct {
     rect: [4]f32, // x, y, w, h
     color: [4]f32, // r, g, b, a (0..1)
     clip: [4]f32, // x0, y0, x1, y1
+    // corner_radius, border_width, unused, unused — packed into one
+    // vec4f slot rather than two separate f32 attributes, since WGSL
+    // vertex attributes are most naturally declared in vec4 chunks and
+    // this avoids a 5th/6th attribute slot for two scalars.
+    style: [4]f32,
 };
 
 const GlyphInstance = extern struct {
@@ -49,6 +54,8 @@ const RECT_SHADER =
     \\  @builtin(position) pos: vec4f,
     \\  @location(0) color: vec4f,
     \\  @location(1) @interpolate(flat) clip: vec4f,
+    \\  @location(2) @interpolate(flat) rect: vec4f,
+    \\  @location(3) @interpolate(flat) style: vec4f,
     \\};
     \\
     \\@vertex
@@ -57,6 +64,7 @@ const RECT_SHADER =
     \\  @location(0) rect: vec4f,
     \\  @location(1) color: vec4f,
     \\  @location(2) clip: vec4f,
+    \\  @location(3) style: vec4f,
     \\) -> VOut {
     \\  // Naga only allows module-scope `const` arrays to be indexed by a
     \\  // constant, not a runtime value (@builtin(vertex_index) is runtime)
@@ -75,7 +83,19 @@ const RECT_SHADER =
     \\  out.pos = vec4f(ndc, 0.0, 1.0);
     \\  out.color = color;
     \\  out.clip = clip;
+    \\  out.rect = rect;
+    \\  out.style = style;
     \\  return out;
+    \\}
+    \\
+    \\// Inigo Quilez rounded-box SDF: signed distance from point p (rect-
+    \\// relative to its center) to a box of half-extents b with corner
+    \\// radius r. Matches raster.zig's `fillRoundedRect`/`strokeRoundedRect`
+    \\// formula exactly (there in f64, here in f32 per the parity strategy —
+    \\// GPU-vs-CPU may differ by <= 1 on AA edge pixels).
+    \\fn roundedBoxSdf(p: vec2f, b: vec2f, r: f32) -> f32 {
+    \\  let q = abs(p) - (b - vec2f(r, r));
+    \\  return length(max(q, vec2f(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
     \\}
     \\
     \\@fragment
@@ -83,7 +103,31 @@ const RECT_SHADER =
     \\  if (in.pos.x < in.clip.x || in.pos.x > in.clip.z || in.pos.y < in.clip.y || in.pos.y > in.clip.w) {
     \\    discard;
     \\  }
-    \\  return vec4f(in.color.rgb, in.color.a);
+    \\  let corner_radius = in.style.x;
+    \\  let border_width = in.style.y;
+    \\  if (corner_radius <= 0.0 && border_width <= 0.0) {
+    \\    return vec4f(in.color.rgb, in.color.a);
+    \\  }
+    \\  let half = in.rect.zw * 0.5;
+    \\  let center = in.rect.xy + half;
+    \\  let p = in.pos.xy - center;
+    \\  let r = min(corner_radius, min(half.x, half.y));
+    \\  var coverage = 1.0;
+    \\  if (corner_radius > 0.0) {
+    \\    let d = roundedBoxSdf(p, half, r);
+    \\    coverage = clamp(0.5 - d, 0.0, 1.0);
+    \\  }
+    \\  if (border_width > 0.0) {
+    \\    let inner_half = max(half - vec2f(border_width, border_width), vec2f(0.0, 0.0));
+    \\    let inner_r = max(r - border_width, 0.0);
+    \\    let d_inner = roundedBoxSdf(p, inner_half, inner_r);
+    \\    let inner_exclusion = clamp(0.5 + d_inner, 0.0, 1.0);
+    \\    coverage = coverage * inner_exclusion;
+    \\  }
+    \\  if (coverage <= 0.0) {
+    \\    discard;
+    \\  }
+    \\  return vec4f(in.color.rgb, in.color.a * coverage);
     \\}
 ;
 
@@ -389,6 +433,7 @@ pub const Renderer = struct {
             .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "rect"), .shaderLocation = 0 },
             .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "color"), .shaderLocation = 1 },
             .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "clip"), .shaderLocation = 2 },
+            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "style"), .shaderLocation = 3 },
         });
         errdefer api.renderPipelineRelease(rect_pipeline);
 
@@ -595,7 +640,12 @@ pub const Renderer = struct {
                 var rect_instances = try arena_alloc.alloc(RectInstance, layer.rects.items.len);
                 defer arena_alloc.free(rect_instances);
                 for (layer.rects.items, 0..) |r, i| {
-                    rect_instances[i] = .{ .rect = .{ r.x, r.y, r.w, r.h }, .color = colorToArray(r.color), .clip = clipToArray(r.clip) };
+                    rect_instances[i] = .{
+                        .rect = .{ r.x, r.y, r.w, r.h },
+                        .color = colorToArray(r.color),
+                        .clip = clipToArray(r.clip),
+                        .style = .{ r.corner_radius, r.border_width, 0, 0 },
+                    };
                 }
                 const buf = try self.uploadInstances(RectInstance, rect_instances);
                 try rect_buffers.append(arena_alloc, buf);
@@ -812,5 +862,82 @@ test "CPU/GPU parity: a small tree paints to matching (or near-matching) pixels"
     // blending should match exactly; allow +/-1 for float-blend rounding-mode
     // differences between the CPU's @round and the GPU driver's ROP (see
     // zig/CLAUDE.md's GPU section).
+    try testing.expect(max_delta <= 1);
+}
+
+test "CPU/GPU parity: rounded corners (fill + border, incl. radius-clamped pill)" {
+    const a = testing.allocator;
+
+    var renderer = Renderer.init(a, 100, 40) catch |err| return skipIfUnavailable(err);
+    defer renderer.deinit();
+
+    var core = try viewer_core_mod.ViewerCore.init(a, noopEmit, null);
+    defer core.deinit();
+
+    var engine = layout_mod.LayoutEngine.init(a);
+    defer engine.deinit();
+
+    // Same shape as tests/golden/pixel-scenes.ts's "rounded-corners" scene:
+    // a modest fill+border radius and a radius exceeding half the box's
+    // height (must clamp to a stadium/pill, not a self-intersecting SDF).
+    const rounded = try makeNode(a, 2, .box, .{
+        .background = "#3355cc",
+        .border = .{ .width = 2, .color = "#112244" },
+        .border_radius = 6,
+        .width = .{ .number = 30 },
+        .height = .{ .number = 30 },
+    });
+    const pill = try makeNode(a, 3, .box, .{
+        .background = "#cc3355",
+        .border = .{ .width = 3, .color = "#440011" },
+        .border_radius = 100,
+        .width = .{ .number = 50 },
+        .height = .{ .number = 20 },
+    });
+    var root = try makeNode(a, 1, .box, .{ .direction = .row, .gap = 6, .padding = .{ .uniform = 4 }, .background = "#ffffff" });
+    defer {
+        root.deinit();
+        a.destroy(root);
+    }
+    try root.addChild(rounded);
+    try root.addChild(pill);
+
+    var result = try engine.layout(root, 100, 40);
+    result.deinit(a);
+
+    var fb = try raster.Framebuffer.init(a, 100, 40);
+    defer fb.deinit();
+    try paint.paint(a, &core, root, &fb);
+
+    var scene = try scene_mod.buildScene(a, &core, root, &renderer.atlas);
+    defer scene.deinit();
+    const gpu_pixels = try renderer.render(&scene);
+    defer a.free(gpu_pixels);
+
+    try testing.expectEqual(fb.data.len, gpu_pixels.len);
+
+    var max_delta: i32 = 0;
+    var mismatches: usize = 0;
+    var first_mismatch: ?usize = null;
+    var i: usize = 0;
+    while (i < fb.data.len) : (i += 1) {
+        const d = @as(i32, fb.data[i]) - @as(i32, gpu_pixels[i]);
+        const ad: i32 = @intCast(@abs(d));
+        if (ad > 0) {
+            mismatches += 1;
+            if (first_mismatch == null) first_mismatch = i;
+        }
+        max_delta = @max(max_delta, ad);
+    }
+
+    if (max_delta > 0) {
+        std.debug.print(
+            "CPU/GPU rounded-corner parity: max per-channel delta {d} at byte offset {?d} ({d} of {d} bytes differ)\n",
+            .{ max_delta, first_mismatch, mismatches, fb.data.len },
+        );
+    }
+    // SDF coverage math runs in f64 on the CPU, f32 in the WGSL shader (see
+    // wgpu_renderer.zig's rect shader / zig/CLAUDE.md's parity strategy) —
+    // AA edge pixels may legitimately differ by +/-1.
     try testing.expect(max_delta <= 1);
 }

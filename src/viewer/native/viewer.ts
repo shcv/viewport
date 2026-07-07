@@ -315,9 +315,14 @@ export class NativeViewer implements ViewerBackend {
 
     // Background: state-resolved through the slot table; real alpha
     // compositing (painter's order) — no terminal-style flattening.
+    const radius = node.props.borderRadius ?? 0;
     const background = this.color(this.core.resolveProp(node, 'background'));
     if (background) {
-      fb.fillRect(rect.x, rect.y, rect.width, rect.height, background);
+      if (radius > 0) {
+        fb.fillRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, background);
+      } else {
+        fb.fillRect(rect.x, rect.y, rect.width, rect.height, background);
+      }
     }
 
     if (node.props.border) {
@@ -325,7 +330,12 @@ export class NativeViewer implements ViewerBackend {
         this.color(
           this.core.slots.resolveProp(node.props.border.color, this.core.statesFor(node)),
         ) ?? FALLBACK_BORDER;
-      fb.strokeRect(rect.x, rect.y, rect.width, rect.height, node.props.border.width ?? 1, bc);
+      const bw = node.props.border.width ?? 1;
+      if (radius > 0) {
+        fb.strokeRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bw, bc);
+      } else {
+        fb.strokeRect(rect.x, rect.y, rect.width, rect.height, bw, bc);
+      }
     }
 
     switch (node.type) {

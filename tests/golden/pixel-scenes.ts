@@ -144,6 +144,51 @@ export const SCENES: SceneSpec[] = [
     },
   },
   {
+    name: 'rounded-corners',
+    width: 200,
+    height: 70,
+    tree: {
+      id: 1,
+      type: 'box',
+      props: { background: '#ffffff', direction: 'row', gap: 8, padding: 8 },
+      children: [
+        // Modest radius: fill + border both rounded, radius well under
+        // half of either dimension.
+        {
+          id: 2,
+          type: 'box',
+          props: {
+            background: '#3355cc',
+            border: { width: 2, color: '#112244' },
+            borderRadius: 6,
+            width: 40,
+            height: 40,
+          },
+        },
+        // Radius > half the height: must clamp to a stadium/pill shape,
+        // not overshoot into a self-intersecting SDF.
+        {
+          id: 3,
+          type: 'box',
+          props: {
+            background: '#cc3355',
+            border: { width: 3, color: '#440011' },
+            borderRadius: 100,
+            width: 60,
+            height: 24,
+          },
+        },
+        // Fill-only, larger radius, no border — exercises the plain
+        // fillRoundedRect path with no ring subtraction.
+        {
+          id: 4,
+          type: 'box',
+          props: { background: '#33aa66', borderRadius: 12, width: 36, height: 36 },
+        },
+      ],
+    },
+  },
+  {
     name: 'input-field',
     width: 160,
     height: 90,

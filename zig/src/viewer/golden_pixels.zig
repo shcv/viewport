@@ -54,9 +54,11 @@ const PropsJson = struct {
     background: ?[]const u8 = null,
     padding: ?f32 = null,
     border: ?BorderJson = null,
+    borderRadius: ?f32 = null,
     direction: ?[]const u8 = null,
     gap: ?f32 = null,
     width: ?f32 = null,
+    height: ?f32 = null,
     flex: ?f32 = null,
     content: ?[]const u8 = null,
     color: ?[]const u8 = null,
@@ -109,9 +111,11 @@ fn toNodeProps(allocator: Allocator, p: PropsJson) !types.NodeProps {
     props.background = p.background;
     if (p.padding) |pad| props.padding = .{ .uniform = pad };
     if (p.border) |b| props.border = .{ .width = b.width, .color = b.color };
+    props.border_radius = p.borderRadius;
     props.direction = mapDirection(p.direction);
     props.gap = p.gap;
     if (p.width) |w| props.width = .{ .number = w };
+    if (p.height) |h| props.height = .{ .number = h };
     props.flex = p.flex;
     props.content = p.content;
     props.color = p.color;
