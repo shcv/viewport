@@ -1362,24 +1362,18 @@ The viewer already implements the viewer-side state model:
 
 ## What Is NOT Implemented (TODOs)
 
-- **`WireMessage` is not wired into `Viewer.processMessage`**: `encoding.zig`
-  can decode a wire frame into a `WireMessage` and convert 8 of its 10
-  variants to `types.ProtocolMessage` via `asProtocolMessage()`, but nothing
-  currently calls `decodeWireFrame` → `processMessage` end-to-end in
-  `viewer.zig` (out of this task's file-ownership scope) or routes
-  `.error_msg`/`.update` anywhere — that plumbing is follow-up work
-- **DEFINE → SlotTable unification**: app DEFINE messages still only
-  populate the legacy `tree.slots` map, not `viewer_core.slots` (so
-  per-node `color`/`background`/`border.color` can't yet come from an
-  app-defined slot — see "Token-color fallback deviation" above)
+- **Viewer emission of `.error_msg`/`.update` as wire frames**:
+  `Viewer.processFrame` (2026-07-07) consumes app→viewer wire frames
+  end-to-end (`decodeWireFrame` → `asProtocolMessage` →
+  `processMessage`, with decoded-message memory in a viewer-owned
+  `wire_arena`; ERROR/UPDATE frames are rejected with
+  `error.UnsupportedWireMessage` since a viewer emits those rather than
+  consumes them) — but the emission direction (draining
+  `pending_cell_updates`/`pending_cell_errors` into encoded UPDATE/ERROR
+  frames for a transport) is still the embedder's job by hand
 - **Viewer dirty tracking for the tree/text-projection path**: still
-  processes eagerly; only the new pixel framebuffer has its own
-  `pixel_dirty` gate
-- **Platform text shaping** (kerning, ligatures, non-Latin scripts,
-  East-Asian width): out of scope for the bitmap font on both the CPU and
-  GPU paths; a later phase (see the GPU section's "Deferred" list)
-- **Cross-implementation pixel parity**: no automated PNG-vs-PNG (decoded
-  RGBA) comparison against the TS native viewer's goldens yet
+  processes eagerly; only the pixel/GPU framebuffers have their own
+  dirty gates
 - **Windowed surface readback**: `--screenshot` on `zig build window`
   renders an equivalent *headless* frame rather than reading the
   presented surface back (the swapchain texture isn't `CopySrc`-usage by

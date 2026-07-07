@@ -16,6 +16,7 @@ const types = @import("../core/types.zig");
 const tree_mod = @import("../core/tree.zig");
 const text_proj = @import("../core/text_projection.zig");
 const wire = @import("../core/wire.zig");
+const encoding = @import("../core/encoding.zig");
 const viewer_core_mod = @import("viewer_core.zig");
 const expr_mod = @import("../core/expr.zig");
 const slots_mod = @import("../core/slots.zig");
@@ -191,6 +192,17 @@ pub const Viewer = struct {
     text_stack: ?TextStack = null,
     platform_backing: ?text_stack_mod.PlatformStack = null,
 
+    /// Backing storage for messages decoded from wire bytes by
+    /// `processWireFrame`. Lazily created on first use; freed in
+    /// `deinit()`. An arena (rather than per-frame free) because
+    /// `processMessage` does not deep-copy everything it retains — DATA
+    /// rows in particular alias the message memory — so decoded messages
+    /// must outlive the call. Memory therefore accumulates with wire
+    /// traffic for the viewer's lifetime; a long-lived embedder that
+    /// needs tighter bounds should decode with its own allocator via
+    /// `core/encoding.zig` and manage message lifetimes itself.
+    wire_arena: ?std.heap.ArenaAllocator = null,
+
     /// Create a new viewer in headless mode.
     pub fn init(allocator: Allocator) !Viewer {
         return initWithTarget(allocator, .{ .headless = {} });
@@ -226,6 +238,7 @@ pub const Viewer = struct {
         if (self.gpu_pixels) |px| self.allocator.free(px);
         if (self.gpu_renderer) |*r| r.deinit();
         if (self.platform_backing) |*p| p.deinit();
+        if (self.wire_arena) |*a| a.deinit();
     }
 
     /// Bind viewer_core's emit callback to this (now address-stable)
@@ -532,16 +545,19 @@ pub const Viewer = struct {
         }
     }
 
-    /// Process a raw wire frame (header + CBOR payload).
-    /// In embeddable mode, prefer using setTree/applyPatches directly.
+    /// Process a raw wire frame (24-byte header + canonical CBOR payload)
+    /// end-to-end: decode via `core/encoding.zig`, then route through
+    /// `processMessage`. Decoded message memory lives in `wire_arena` (see
+    /// its doc comment for why per-frame freeing is not possible).
+    /// Frames carrying viewer→app messages (ERROR/UPDATE, which a viewer
+    /// emits rather than consumes) return `error.UnsupportedWireMessage`.
+    /// In embeddable mode, prefer setTree/applyPatches directly.
     pub fn processFrame(self: *Viewer, frame_data: []const u8) !void {
-        const frame = wire.decodeFrame(frame_data) orelse return error.InvalidFrame;
         self.metrics.bytes_received += frame_data.len;
-
-        // TODO: CBOR decode the payload into a ProtocolMessage
-        // For now, use the embeddable API (direct function calls) instead
-        _ = frame;
-        return error.CborNotImplemented;
+        if (self.wire_arena == null) self.wire_arena = std.heap.ArenaAllocator.init(self.allocator);
+        const decoded = try encoding.decodeWireFrame(self.wire_arena.?.allocator(), frame_data);
+        const msg = decoded.message.asProtocolMessage() orelse return error.UnsupportedWireMessage;
+        try self.processMessage(msg);
     }
 
     // ── Query methods ──────────────────────────────────────────────
@@ -1106,6 +1122,60 @@ test "Viewer processMessage tree" {
     defer allocator.free(text);
 
     try std.testing.expectEqualStrings("via message", text);
+}
+
+test "Viewer processFrame: wire bytes end-to-end (TREE then PATCH)" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    const tree_msg = ProtocolMessage{
+        .tree = .{
+            .root = .{
+                .id = 1,
+                .node_type = .text,
+                .props = .{ .content = "from the wire" },
+                .children = &.{},
+            },
+        },
+    };
+    const tree_frame = try encoding.encodeWireFrame(allocator, encoding.WireMessage.fromProtocolMessage(tree_msg), 42, 1);
+    defer allocator.free(tree_frame);
+    try viewer.processFrame(tree_frame);
+
+    const text = try viewer.getTextProjection();
+    try std.testing.expectEqualStrings("from the wire", text);
+    allocator.free(text);
+
+    var ops = [_]types.PatchOp{
+        .{ .target = 1, .set = .{ .content = "patched over the wire" } },
+    };
+    const patch_msg = ProtocolMessage{ .patch = .{ .ops = &ops } };
+    const patch_frame = try encoding.encodeWireFrame(allocator, encoding.WireMessage.fromProtocolMessage(patch_msg), 42, 2);
+    defer allocator.free(patch_frame);
+    try viewer.processFrame(patch_frame);
+
+    const text2 = try viewer.getTextProjection();
+    defer allocator.free(text2);
+    try std.testing.expectEqualStrings("patched over the wire", text2);
+
+    try std.testing.expectEqual(@as(u64, 2), viewer.getMetrics().messages_processed);
+}
+
+test "Viewer processFrame: viewer-emitted message types are rejected" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    const err_frame = try encoding.encodeWireFrame(allocator, .{ .error_msg = .{
+        .code = "define_invalid",
+        .message = "not for viewers",
+        .slot = null,
+        .node = null,
+    } }, 0, 1);
+    defer allocator.free(err_frame);
+
+    try std.testing.expectError(error.UnsupportedWireMessage, viewer.processFrame(err_frame));
 }
 
 test "Viewer sendInput dispatches to handlers" {
