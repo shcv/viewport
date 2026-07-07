@@ -17,6 +17,9 @@
  * Canonical CBOR payload vectors are deferred to the encoder-hygiene work
  * (specs/roadmap.md §4) — the canonical encoder still has known round-trip
  * defects and pinning them now would freeze bugs.
+ *
+ * Also generates pixels.json (cross-implementation pixel-parity vectors,
+ * see generate-pixels.ts and pixel-scenes.ts) as a side effect of import.
  */
 
 import { writeFileSync } from 'node:fs';
@@ -24,6 +27,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeHeader, encodeFrame } from '../../src/core/wire.js';
 import { MessageType } from '../../src/core/types.js';
+import './generate-pixels.js';
 
 const OUT_DIR = dirname(fileURLToPath(import.meta.url));
 

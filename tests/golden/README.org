@@ -15,22 +15,71 @@ cross-language contract that pins them to identical wire behavior.
   vectors arrive with the encoder-hygiene work (=specs/roadmap.md= §4)
   once the canonical encoder's round-trip defects are fixed. Pinning
   payload bytes before that would freeze bugs.
+- =pixels.json= :: Cross-implementation *pixel*-parity vectors (Zig
+  phase 4). Each scene is a small, viewer-neutral tree — a JSON shape
+  mirroring TypeScript's =VNode= (=id=/=type=/=props=/=children=), using
+  only the prop subset both native renderers paint identically (literal
+  hex colors; no numeric slot refs on =color=/=background=/
+  =border.color= — see =pixel-scenes.ts='s module doc and
+  =zig/CLAUDE.md='s "Token-color fallback deviation") — plus a viewport
+  =width=/=height=, an optional =theme= (~light~/~dark~, defaults
+  ~light~), and the TS native viewer's rendered output as *raw RGBA8
+  bytes*, base64-encoded, row-major, no row padding (~width * height *
+  4~ bytes decoded). Raw RGBA, not PNG, is pinned deliberately: the TS
+  PNG encoder pipes scanlines through Node's real zlib deflate, while
+  =zig/src/viewer/png.zig= (no general-purpose inflate available there)
+  emits stored/uncompressed DEFLATE blocks — same pixels, different
+  files. Comparing decoded RGBA sidesteps needing a second DEFLATE
+  implementation on either side just to check pixels.
 - =generate.ts= :: Deterministic generator; runs the TypeScript
-  reference implementation. Regenerate with
+  reference implementation for the wire vectors and (via
+  =generate-pixels.ts=) the pixel vectors. Regenerate with
   =npx tsx tests/golden/generate.ts=. Regeneration must be
   byte-identical unless the wire format itself changes — that is a spec
-  decision recorded in =specs/protocol.md= and bumps =PROTOCOL_VERSION=.
+  decision recorded in =specs/protocol.md= and bumps =PROTOCOL_VERSION=
+  (pixel vectors instead track font/layout/paint changes in either
+  reference — see =pixel-scenes.ts='s doc comment).
+- =generate-pixels.ts= :: Renders every scene in =pixel-scenes.ts=
+  through the TS native viewer (=src/viewer/native/=) and writes
+  =pixels.json=. Invoked as a side effect of importing it from
+  =generate.ts=; can also be run directly.
+- =pixel-scenes.ts= :: The scene definitions (~8 small trees: plain
+  text, inline text runs, box border/background/padding, row flex +
+  gap, column flex + grow, greedy word wrap, a themed separator
+  exercising the SURFACE/BORDER tokens, and input fields exercising
+  SURFACE_RAISED/TEXT_PRIMARY/TEXT_SECONDARY) plus =renderScene=, which
+  both =generate-pixels.ts= and the TS regression test import — so the
+  tree defs live in exactly one place.
 
 * Consumers
 
-- TypeScript: =tests/unit/golden-vectors.test.ts= (runs under =npm test=)
-- Zig: =zig/src/core/golden.zig= (runs under =zig build test=; the
-  corpus path is injected by =zig/build.zig= as the =golden_paths=
-  options module)
+- TypeScript wire vectors: =tests/unit/golden-vectors.test.ts= (runs
+  under =npm test=)
+- TypeScript pixel vectors: =tests/unit/golden-pixels.test.ts= — guards
+  against regressions/nondeterminism in the TS native viewer itself (it
+  re-renders from =pixel-scenes.ts= and compares to the checked-in
+  corpus; it does not by itself prove cross-implementation parity)
+- Zig wire vectors: =zig/src/core/golden.zig= (runs under
+  =zig build test=; the corpus directory is injected by
+  =zig/build.zig= as the =golden_paths= options module)
+- Zig pixel vectors: =zig/src/viewer/golden_pixels.zig= — parses
+  =pixels.json='s =tree= field directly (no dependency on
+  =pixel-scenes.ts=, which is TS-only), builds the same tree through
+  the Zig =LayoutEngine= + paint pass, and diffs the resulting
+  framebuffer against the corpus's RGBA bytes, reporting the first
+  mismatching pixel's (x, y, expected, actual) on failure. This is the
+  actual cross-implementation parity check.
 - Go: not yet wired in — the Go implementation is still on the v1
-  8-byte header (see =specs/roadmap.md= §6)
+  8-byte header (see =specs/roadmap.md= §6) and has no native pixel
+  viewer
 
 * Adding vectors
 
-Add cases to =generate.ts=, regenerate, and confirm both =npm test= and
-=cd zig && zig build test= stay green. Never hand-edit the JSON files.
+Wire vectors: add cases to =generate.ts=, regenerate, and confirm both
+=npm test= and =cd zig && zig build test= stay green.
+
+Pixel vectors: add a scene to =pixel-scenes.ts= (keep the tree to the
+prop subset both native renderers already support — check
+=zig/src/viewer/paint.zig= + =layout.zig= before reaching for a new
+prop), regenerate, and confirm both suites stay green. Never hand-edit
+the JSON files.

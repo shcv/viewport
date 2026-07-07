@@ -107,4 +107,5 @@ test {
     _ = ansi_render;
     _ = source;
     _ = @import("core/golden.zig");
+    _ = @import("viewer/golden_pixels.zig");
 }
