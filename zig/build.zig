@@ -4,53 +4,60 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // ── Library ──────────────────────────────────────────────────────
+    // ── Shared module for downstream consumers ──────────────────────
 
-    const lib = b.addStaticLibrary(.{
-        .name = "viewport",
+    const viewport_mod = b.addModule("viewport", .{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    b.installArtifact(lib);
 
-    // ── Shared module for downstream consumers ──────────────────────
+    // ── Library ──────────────────────────────────────────────────────
 
-    _ = b.addModule("viewport", .{
-        .root_source_file = b.path("src/main.zig"),
+    const lib = b.addLibrary(.{
+        .name = "viewport",
+        .root_module = viewport_mod,
+        .linkage = .static,
     });
+    b.installArtifact(lib);
 
     // ── Unit tests ──────────────────────────────────────────────────
 
+    // main.zig's `test` block uses refAllDeclsRecursive, so a single test
+    // root covers every sub-module. Per-file test roots would break the
+    // relative `../core/...` imports ("import of file outside module path").
     const test_step = b.step("test", "Run unit tests");
 
-    const test_sources = [_][]const u8{
-        "src/core/types.zig",
-        "src/core/wire.zig",
-        "src/core/tree.zig",
-        "src/core/text_projection.zig",
-        "src/viewer/viewer.zig",
-        "src/source/source.zig",
-        "src/main.zig",
-    };
+    // Golden-vector corpus lives at the repo root (shared with the TS
+    // implementation); pass its absolute path into the test build.
+    const golden_opts = b.addOptions();
+    golden_opts.addOption([]const u8, "dir", b.pathFromRoot("../tests/golden"));
 
-    for (test_sources) |source_file| {
-        const t = b.addTest(.{
-            .root_source_file = b.path(source_file),
-            .target = target,
-            .optimize = optimize,
-        });
-        const run_t = b.addRunArtifact(t);
-        test_step.dependOn(&run_t.step);
-    }
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_mod.addOptions("golden_paths", golden_opts);
+
+    const t = b.addTest(.{
+        .root_module = test_mod,
+    });
+    const run_t = b.addRunArtifact(t);
+    test_step.dependOn(&run_t.step);
 
     // ── Example / smoke test binary ─────────────────────────────────
 
     const exe = b.addExecutable(.{
         .name = "viewport-example",
-        .root_source_file = b.path("src/viewer/example.zig"),
-        .target = target,
-        .optimize = optimize,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/viewer/example.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "viewport", .module = viewport_mod },
+            },
+        }),
     });
     b.installArtifact(exe);
 

@@ -16,7 +16,11 @@ const types = @import("../core/types.zig");
 const tree_mod = @import("../core/tree.zig");
 const text_proj = @import("../core/text_projection.zig");
 const wire = @import("../core/wire.zig");
+const viewer_core_mod = @import("viewer_core.zig");
+const layout_mod = @import("layout.zig");
 const Allocator = std.mem.Allocator;
+const ViewerCore = viewer_core_mod.ViewerCore;
+const LayoutEngine = layout_mod.LayoutEngine;
 
 const RenderTree = types.RenderTree;
 const RenderNode = types.RenderNode;
@@ -49,15 +53,17 @@ const InternalMetrics = struct {
     patches_failed: u32 = 0,
     frame_times_ns: std.ArrayList(u64),
     dirty: bool = false,
+    allocator: Allocator,
 
     fn init(allocator: Allocator) InternalMetrics {
         return .{
-            .frame_times_ns = std.ArrayList(u64).init(allocator),
+            .frame_times_ns = .empty,
+            .allocator = allocator,
         };
     }
 
     fn deinit(self: *InternalMetrics) void {
-        self.frame_times_ns.deinit();
+        self.frame_times_ns.deinit(self.allocator);
     }
 
     fn reset(self: *InternalMetrics) void {
@@ -76,7 +82,7 @@ const InternalMetrics = struct {
     }
 
     fn recordFrameTime(self: *InternalMetrics, elapsed_ns: u64) !void {
-        try self.frame_times_ns.append(elapsed_ns);
+        try self.frame_times_ns.append(self.allocator, elapsed_ns);
         // Keep only the last 1000 frame times
         if (self.frame_times_ns.items.len > 1000) {
             const keep = 500;
@@ -114,20 +120,35 @@ pub const Viewer = struct {
     render_target: RenderTarget,
     message_handlers: std.ArrayList(HandlerEntry),
 
+    /// Cell/subscription/theme machinery (phase 2). `viewer_core.emit_ctx`
+    /// is bound to `self` lazily on first use (see `bindCellEmit`) because
+    /// `self` isn't at its final address until after this struct is
+    /// constructed and moved into the caller's storage.
+    viewer_core: ViewerCore,
+    layout_engine: LayoutEngine,
+    /// Cell updates/errors observed from viewer_core, retained for
+    /// inspection (e.g. tests, MCP bridge). Caller drains and frees.
+    pending_cell_updates: std.ArrayList(viewer_core_mod.CellUpdate),
+    pending_cell_errors: std.ArrayList(viewer_core_mod.ErrorPayload),
+
     /// Create a new viewer in headless mode.
-    pub fn init(allocator: Allocator) Viewer {
+    pub fn init(allocator: Allocator) !Viewer {
         return initWithTarget(allocator, .{ .headless = {} });
     }
 
     /// Create a new viewer with a specific render target.
-    pub fn initWithTarget(allocator: Allocator, target: RenderTarget) Viewer {
+    pub fn initWithTarget(allocator: Allocator, target: RenderTarget) !Viewer {
         return .{
             .allocator = allocator,
             .tree = RenderTree.init(allocator),
             .metrics = InternalMetrics.init(allocator),
             .env = null,
             .render_target = target,
-            .message_handlers = std.ArrayList(HandlerEntry).init(allocator),
+            .message_handlers = .empty,
+            .viewer_core = try ViewerCore.init(allocator, noopEmit, null),
+            .layout_engine = LayoutEngine.init(allocator),
+            .pending_cell_updates = .empty,
+            .pending_cell_errors = .empty,
         };
     }
 
@@ -135,7 +156,21 @@ pub const Viewer = struct {
     pub fn deinit(self: *Viewer) void {
         self.tree.deinit();
         self.metrics.deinit();
-        self.message_handlers.deinit();
+        self.message_handlers.deinit(self.allocator);
+        self.viewer_core.deinit();
+        self.layout_engine.deinit();
+        for (self.pending_cell_updates.items) |*u| u.deinit(self.allocator);
+        self.pending_cell_updates.deinit(self.allocator);
+        self.pending_cell_errors.deinit(self.allocator);
+    }
+
+    /// Bind viewer_core's emit callback to this (now address-stable)
+    /// Viewer instance. Idempotent; called at the top of processMessage
+    /// so SUBSCRIBE routing works regardless of how the caller reached
+    /// this Viewer.
+    fn bindCellEmit(self: *Viewer) void {
+        self.viewer_core.emit_fn = onCellEmit;
+        self.viewer_core.emit_ctx = self;
     }
 
     // ── EmbeddableViewer: direct call methods ──────────────────────
@@ -150,7 +185,7 @@ pub const Viewer = struct {
 
     /// Set the root tree directly (no serialization).
     pub fn setTree(self: *Viewer, root: VNode) !void {
-        const timer = std.time.Timer.start() catch null;
+        var timer = std.time.Timer.start() catch null;
 
         try tree_mod.setTreeRoot(&self.tree, root);
 
@@ -159,7 +194,7 @@ pub const Viewer = struct {
         self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
         self.metrics.dirty = true;
 
-        if (timer) |t| {
+        if (timer) |*t| {
             const elapsed = t.read();
             self.metrics.recordFrameTime(elapsed) catch {};
         }
@@ -167,7 +202,7 @@ pub const Viewer = struct {
 
     /// Apply patches directly.
     pub fn applyPatches(self: *Viewer, ops: []const PatchOp) !void {
-        const timer = std.time.Timer.start() catch null;
+        var timer = std.time.Timer.start() catch null;
 
         const result = try tree_mod.applyPatches(&self.tree, ops);
         self.metrics.patches_applied += result.applied;
@@ -177,7 +212,7 @@ pub const Viewer = struct {
         self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
         self.metrics.dirty = true;
 
-        if (timer) |t| {
+        if (timer) |*t| {
             const elapsed = t.read();
             self.metrics.recordFrameTime(elapsed) catch {};
         }
@@ -205,9 +240,9 @@ pub const Viewer = struct {
     pub fn emitData(self: *Viewer, schema_slot: u32, row: DataRow) !void {
         const result = try self.tree.data_rows.getOrPut(schema_slot);
         if (!result.found_existing) {
-            result.value_ptr.* = types.DataRowList.init(self.allocator);
+            result.value_ptr.* = .empty;
         }
-        try result.value_ptr.append(row);
+        try result.value_ptr.append(self.allocator, row);
         self.metrics.data_row_count += 1;
         self.metrics.messages_processed += 1;
     }
@@ -216,6 +251,14 @@ pub const Viewer = struct {
     pub fn getLayout(self: *const Viewer, node_id: u32) ?ComputedLayout {
         const node = self.tree.node_index.get(node_id) orelse return null;
         return node.computed_layout;
+    }
+
+    /// Run the flex layout engine over the current tree, filling every
+    /// visited node's `computed_layout` (read back via `getLayout`).
+    pub fn computeLayout(self: *Viewer, width: f32, height: f32) !void {
+        const root = self.tree.root orelse return;
+        var result = try self.layout_engine.layout(root, width, height);
+        result.deinit(self.allocator);
     }
 
     /// Render to the target output. Returns whether anything changed.
@@ -247,7 +290,8 @@ pub const Viewer = struct {
 
     /// Process a decoded protocol message, updating internal state.
     pub fn processMessage(self: *Viewer, msg: ProtocolMessage) !void {
-        const timer = std.time.Timer.start() catch null;
+        var timer = std.time.Timer.start() catch null;
+        self.bindCellEmit();
 
         switch (msg) {
             .define => |m| {
@@ -277,9 +321,9 @@ pub const Viewer = struct {
                 const schema_slot = m.schema_ref orelse 0;
                 const result = try self.tree.data_rows.getOrPut(schema_slot);
                 if (!result.found_existing) {
-                    result.value_ptr.* = types.DataRowList.init(self.allocator);
+                    result.value_ptr.* = .empty;
                 }
-                try result.value_ptr.append(m.row);
+                try result.value_ptr.append(self.allocator, m.row);
                 self.metrics.data_row_count += 1;
             },
             .input_msg => |m| {
@@ -291,12 +335,26 @@ pub const Viewer = struct {
             .env => |m| {
                 self.env = m.env_info;
             },
+            .subscribe => |m| {
+                var subs = try self.allocator.alloc(viewer_core_mod.Subscription, m.subscriptions.len);
+                defer self.allocator.free(subs);
+                for (m.subscriptions, 0..) |s, i| {
+                    subs[i] = .{
+                        .slot = s.slot,
+                        .max_rate_hz = s.max_rate_hz,
+                        .debounce_ms = s.debounce_ms,
+                        .coalesce = if (s.coalesce == .latest) .latest else .batch,
+                        .attach = s.attach,
+                    };
+                }
+                try self.viewer_core.handleSubscribe(subs, m.unsubscribe);
+            },
         }
 
         self.metrics.messages_processed += 1;
         self.metrics.dirty = true;
 
-        if (timer) |t| {
+        if (timer) |*t| {
             const elapsed = t.read();
             self.metrics.recordFrameTime(elapsed) catch {};
         }
@@ -382,7 +440,7 @@ pub const Viewer = struct {
 
     /// Register a callback for outbound messages.
     pub fn onMessage(self: *Viewer, handler: MessageHandler, ctx: ?*anyopaque) !void {
-        try self.message_handlers.append(.{ .handler = handler, .ctx = ctx });
+        try self.message_handlers.append(self.allocator, .{ .handler = handler, .ctx = ctx });
     }
 
     // ── Byte tracking ──────────────────────────────────────────────
@@ -400,10 +458,10 @@ pub const Viewer = struct {
             return try self.allocator.dupe(u8, "(empty tree)");
         }
 
-        var lines = std.ArrayList([]u8).init(self.allocator);
+        var lines: std.ArrayList([]u8) = .empty;
         defer {
             for (lines.items) |line| self.allocator.free(line);
-            lines.deinit();
+            lines.deinit(self.allocator);
         }
 
         try renderNodeAnsi(self.allocator, self.tree.root.?, &lines, 0);
@@ -426,6 +484,31 @@ pub const Viewer = struct {
         return bytes;
     }
 };
+
+/// Placeholder emit target used before a Viewer has a stable address
+/// (see `Viewer.bindCellEmit`). Never invoked in practice: nothing calls
+/// into viewer_core between `init()` and the first `processMessage()`.
+fn noopEmit(ctx: ?*anyopaque, msg: viewer_core_mod.OutMessage) void {
+    _ = ctx;
+    _ = msg;
+}
+
+/// Forward viewer_core's cell updates/errors into the Viewer's pending
+/// queues, deep-cloning updates so they outlive the emit() call.
+fn onCellEmit(ctx: ?*anyopaque, msg: viewer_core_mod.OutMessage) void {
+    const self: *Viewer = @ptrCast(@alignCast(ctx.?));
+    switch (msg) {
+        .update => |updates| {
+            for (updates) |u| {
+                const cloned = u.clone(self.allocator) catch continue;
+                self.pending_cell_updates.append(self.allocator, cloned) catch {};
+            }
+        },
+        .error_msg => |e| {
+            self.pending_cell_errors.append(self.allocator, e) catch {};
+        },
+    }
+}
 
 /// Render a single node to ANSI lines.
 fn renderNodeAnsi(
@@ -472,7 +555,7 @@ fn renderNodeAnsi(
             node.props.alt_text orelse "",
         }),
     };
-    try lines.append(line);
+    try lines.append(allocator, line);
 
     for (node.children.items) |child| {
         try renderNodeAnsi(allocator, child, lines, depth + 1);
@@ -516,7 +599,7 @@ pub const ViewerError = error{
 
 test "Viewer init and deinit" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     try std.testing.expect(viewer.tree.root == null);
@@ -525,7 +608,7 @@ test "Viewer init and deinit" {
 
 test "Viewer setTree and getTextProjection" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     var children = [_]VNode{
@@ -549,7 +632,7 @@ test "Viewer setTree and getTextProjection" {
 
 test "Viewer applyPatches" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     var children = [_]VNode{
@@ -576,7 +659,7 @@ test "Viewer applyPatches" {
 
 test "Viewer defineSlot" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     try viewer.defineSlot(1, .{ .color = .{ .role = "primary", .value = "#ff0000" } });
@@ -587,7 +670,7 @@ test "Viewer defineSlot" {
 
 test "Viewer render returns dirty state" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     // Initially not dirty
@@ -609,7 +692,7 @@ test "Viewer render returns dirty state" {
 
 test "Viewer metrics" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     var children = [_]VNode{
@@ -632,7 +715,7 @@ test "Viewer metrics" {
 
 test "Viewer screenshot" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     const root = VNode{
@@ -652,7 +735,7 @@ test "Viewer screenshot" {
 
 test "Viewer initEnv resets state" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     // Set up some state
@@ -677,7 +760,7 @@ test "Viewer initEnv resets state" {
 
 test "Viewer processMessage tree" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     const msg = ProtocolMessage{
@@ -701,7 +784,7 @@ test "Viewer processMessage tree" {
 
 test "Viewer sendInput dispatches to handlers" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     const Context = struct {
@@ -722,7 +805,7 @@ test "Viewer sendInput dispatches to handlers" {
 
 test "Viewer trackBytes" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     viewer.trackBytes(100);
@@ -734,8 +817,54 @@ test "Viewer trackBytes" {
 
 test "Viewer getLayout returns null for unknown node" {
     const allocator = std.testing.allocator;
-    var viewer = Viewer.init(allocator);
+    var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
     try std.testing.expect(viewer.getLayout(999) == null);
+}
+
+test "Viewer computeLayout fills computed_layout, readable via getLayout" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    var children = [_]VNode{
+        .{ .id = 2, .node_type = .box, .props = .{ .width = .{ .number = 40 } }, .children = &.{} },
+    };
+    const root = VNode{
+        .id = 1,
+        .node_type = .box,
+        .props = .{ .direction = .row },
+        .children = &children,
+    };
+    try viewer.setTree(root);
+    try viewer.computeLayout(200, 100);
+
+    const rect = viewer.getLayout(2).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 40), rect.width, 0.01);
+}
+
+test "Viewer routes SUBSCRIBE to viewer_core and observes the immediate answer" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    const subs = [_]types.CellSubscription{
+        .{ .slot = @intFromEnum(@import("../core/slots.zig").PreferenceCell.color_scheme) },
+    };
+    try viewer.processMessage(.{ .subscribe = .{ .subscriptions = &subs } });
+
+    try std.testing.expectEqual(@as(usize, 1), viewer.pending_cell_updates.items.len);
+}
+
+test "Viewer emits an error_msg for a non-subscribable slot" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    const subs = [_]types.CellSubscription{.{ .slot = 5 }};
+    try viewer.processMessage(.{ .subscribe = .{ .subscriptions = &subs } });
+
+    try std.testing.expectEqual(@as(usize, 1), viewer.pending_cell_errors.items.len);
+    try std.testing.expectEqualStrings("subscribe_invalid", viewer.pending_cell_errors.items[0].code);
 }

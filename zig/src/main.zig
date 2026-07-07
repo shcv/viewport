@@ -15,7 +15,13 @@ pub const types = @import("core/types.zig");
 pub const wire = @import("core/wire.zig");
 pub const tree = @import("core/tree.zig");
 pub const text_projection = @import("core/text_projection.zig");
+pub const slots = @import("core/slots.zig");
+pub const color = @import("core/color.zig");
+pub const expr = @import("core/expr.zig");
+pub const slot_table = @import("core/slot_table.zig");
 pub const viewer_mod = @import("viewer/viewer.zig");
+pub const viewer_core = @import("viewer/viewer_core.zig");
+pub const layout = @import("viewer/layout.zig");
 pub const source = @import("source/source.zig");
 
 // ── Convenience re-exports ─────────────────────────────────────────
@@ -42,6 +48,7 @@ pub const FrameHeader = types.FrameHeader;
 
 pub const MAGIC = types.MAGIC;
 pub const PROTOCOL_VERSION = types.PROTOCOL_VERSION;
+pub const SESSION_NONE = types.SESSION_NONE;
 pub const HEADER_SIZE = wire.HEADER_SIZE;
 
 // Wire format functions
@@ -72,6 +79,20 @@ pub const SourceState = source.SourceState;
 // ── Tests ──────────────────────────────────────────────────────────
 
 test {
-    // Run all sub-module tests
-    @import("std").testing.refAllDeclsRecursive(@This());
+    // Reference all sub-modules so their tests are included.
+    // (refAllDeclsRecursive would descend into std.ArrayList and trip its
+    // Writer-interface compile error for non-u8 element types.)
+    _ = types;
+    _ = wire;
+    _ = tree;
+    _ = text_projection;
+    _ = slots;
+    _ = color;
+    _ = expr;
+    _ = slot_table;
+    _ = viewer_mod;
+    _ = viewer_core;
+    _ = layout;
+    _ = source;
+    _ = @import("core/golden.zig");
 }

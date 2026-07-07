@@ -1,20 +1,38 @@
-// wire.zig — Wire format: 8-byte binary frame header + CBOR payload.
+// wire.zig — Wire format: 24-byte binary frame header + CBOR payload.
 //
-// ┌─────────┬─────────┬────────┬─────────────┬──────────────────┐
-// │ magic   │ version │ type   │ length      │ CBOR payload     │
-// │ 2 bytes │ 1 byte  │ 1 byte │ 4 bytes LE  │ variable         │
-// └─────────┴─────────┴────────┴─────────────┴──────────────────┘
+// ┌─────────┬─────────┬────────┬─────────────┬──────────────┬──────────────┬──────────────────┐
+// │ magic   │ version │ type   │ length      │ session      │ seq          │ CBOR payload     │
+// │ 2 bytes │ 1 byte  │ 1 byte │ 4 bytes LE  │ 8 bytes LE   │ 8 bytes LE   │ variable         │
+// └─────────┴─────────┴────────┴─────────────┴──────────────┴──────────────┴──────────────────┘
+//
+// Bytes 0-7 are identical to protocol v1, keeping magic and length at the
+// same offsets. Session and seq are appended at bytes 8-23.
+//
+// - session: 64-bit session ID (48-bit epoch seconds + 16-bit random),
+//   created by the source at connection time. Allows a viewer to
+//   distinguish interleaved messages from multiple sources.
+//
+// - seq: 64-bit monotonic counter within a session. Incremented by
+//   the sender for each state-mutating message, allowing the viewer
+//   to discard superseded updates that arrive late.
+//
+// Must match the TypeScript reference implementation (src/core/wire.ts).
 
 const std = @import("std");
 const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
 
-pub const HEADER_SIZE: usize = 8;
+pub const HEADER_SIZE: usize = 24;
 
 // ── Frame header encode/decode ─────────────────────────────────────
 
 /// Encode a frame header into a buffer.
-pub fn encodeHeader(msg_type: types.MessageType, payload_length: u32) [HEADER_SIZE]u8 {
+pub fn encodeHeader(
+    msg_type: types.MessageType,
+    payload_length: u32,
+    session: u64,
+    seq: u64,
+) [HEADER_SIZE]u8 {
     var buf: [HEADER_SIZE]u8 = undefined;
 
     // Magic bytes (big-endian): 'V' = 0x56, 'P' = 0x50
@@ -29,6 +47,12 @@ pub fn encodeHeader(msg_type: types.MessageType, payload_length: u32) [HEADER_SI
 
     // Payload length (little-endian u32)
     std.mem.writeInt(u32, buf[4..8], payload_length, .little);
+
+    // Session ID (little-endian u64)
+    std.mem.writeInt(u64, buf[8..16], session, .little);
+
+    // Sequence number (little-endian u64)
+    std.mem.writeInt(u64, buf[16..24], seq, .little);
 
     return buf;
 }
@@ -49,20 +73,30 @@ pub fn decodeHeader(data: []const u8) ?types.FrameHeader {
     const msg_type = std.meta.intToEnum(types.MessageType, raw_type) catch return null;
 
     const length = std.mem.readInt(u32, data[4..8], .little);
+    const session = std.mem.readInt(u64, data[8..16], .little);
+    const seq = std.mem.readInt(u64, data[16..24], .little);
 
     return .{
         .magic = magic,
         .version = version,
         .msg_type = msg_type,
         .length = length,
+        .session = session,
+        .seq = seq,
     };
 }
 
 /// Encode a complete frame: header + payload.
 /// Caller owns the returned slice.
-pub fn encodeFrame(allocator: Allocator, msg_type: types.MessageType, payload: []const u8) ![]u8 {
+pub fn encodeFrame(
+    allocator: Allocator,
+    msg_type: types.MessageType,
+    payload: []const u8,
+    session: u64,
+    seq: u64,
+) ![]u8 {
     const frame = try allocator.alloc(u8, HEADER_SIZE + payload.len);
-    const header = encodeHeader(msg_type, @intCast(payload.len));
+    const header = encodeHeader(msg_type, @intCast(payload.len), session, seq);
     @memcpy(frame[0..HEADER_SIZE], &header);
     @memcpy(frame[HEADER_SIZE..], payload);
     return frame;
@@ -96,13 +130,13 @@ pub const FrameReader = struct {
 
     pub fn init(allocator: Allocator) FrameReader {
         return .{
-            .buffer = std.ArrayList(u8).init(allocator),
+            .buffer = .empty,
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *FrameReader) void {
-        self.buffer.deinit();
+        self.buffer.deinit(self.allocator);
     }
 
     /// Feed bytes into the reader. Returns complete frames found.
@@ -111,9 +145,9 @@ pub const FrameReader = struct {
     ///
     /// The caller owns the returned ArrayList of frames and must deinit it.
     pub fn feed(self: *FrameReader, data: []const u8) !std.ArrayList(Frame) {
-        try self.buffer.appendSlice(data);
+        try self.buffer.appendSlice(self.allocator, data);
 
-        var frames = std.ArrayList(Frame).init(self.allocator);
+        var frames: std.ArrayList(Frame) = .empty;
 
         while (self.buffer.items.len >= HEADER_SIZE) {
             const header = decodeHeader(self.buffer.items) orelse {
@@ -129,7 +163,7 @@ pub const FrameReader = struct {
             const payload = try self.allocator.alloc(u8, header.length);
             @memcpy(payload, self.buffer.items[HEADER_SIZE..total_size]);
 
-            try frames.append(.{
+            try frames.append(self.allocator, .{
                 .header = header,
                 .payload = payload,
             });
@@ -189,14 +223,14 @@ pub fn encodeCborPayload(_allocator: Allocator, _msg: types.ProtocolMessage) Cbo
 // ── Tests ──────────────────────────────────────────────────────────
 
 test "encodeHeader produces correct bytes" {
-    const header = encodeHeader(.tree, 256);
+    const header = encodeHeader(.tree, 256, 0x0102030405060708, 42);
 
     // Magic: 0x56, 0x50 (big-endian)
     try std.testing.expectEqual(@as(u8, 0x56), header[0]);
     try std.testing.expectEqual(@as(u8, 0x50), header[1]);
 
-    // Version: 1
-    try std.testing.expectEqual(@as(u8, 1), header[2]);
+    // Version: 2
+    try std.testing.expectEqual(@as(u8, 2), header[2]);
 
     // Type: TREE = 0x02
     try std.testing.expectEqual(@as(u8, 0x02), header[3]);
@@ -206,23 +240,38 @@ test "encodeHeader produces correct bytes" {
     try std.testing.expectEqual(@as(u8, 0x01), header[5]);
     try std.testing.expectEqual(@as(u8, 0x00), header[6]);
     try std.testing.expectEqual(@as(u8, 0x00), header[7]);
+
+    // Session: 0x0102030405060708 little-endian
+    try std.testing.expectEqual(@as(u8, 0x08), header[8]);
+    try std.testing.expectEqual(@as(u8, 0x07), header[9]);
+    try std.testing.expectEqual(@as(u8, 0x01), header[15]);
+
+    // Seq: 42 little-endian
+    try std.testing.expectEqual(@as(u8, 42), header[16]);
+    try std.testing.expectEqual(@as(u8, 0), header[23]);
 }
 
 test "decodeHeader roundtrip" {
     const original_type = types.MessageType.patch;
     const original_len: u32 = 12345;
+    const original_session: u64 = 0xDEADBEEF12345678;
+    const original_seq: u64 = 999;
 
-    const header_bytes = encodeHeader(original_type, original_len);
+    const header_bytes = encodeHeader(original_type, original_len, original_session, original_seq);
     const decoded = decodeHeader(&header_bytes).?;
 
     try std.testing.expectEqual(types.MAGIC, decoded.magic);
     try std.testing.expectEqual(types.PROTOCOL_VERSION, decoded.version);
     try std.testing.expectEqual(original_type, decoded.msg_type);
     try std.testing.expectEqual(original_len, decoded.length);
+    try std.testing.expectEqual(original_session, decoded.session);
+    try std.testing.expectEqual(original_seq, decoded.seq);
 }
 
 test "decodeHeader returns null for bad magic" {
-    var bad_bytes = [_]u8{ 0xFF, 0xFF, 1, 0x02, 0, 0, 0, 0 };
+    var bad_bytes = [_]u8{0} ** HEADER_SIZE;
+    bad_bytes[0] = 0xFF;
+    bad_bytes[1] = 0xFF;
     try std.testing.expect(decodeHeader(&bad_bytes) == null);
 }
 
@@ -234,7 +283,7 @@ test "decodeHeader returns null for short data" {
 test "encodeFrame and decodeFrame roundtrip" {
     const allocator = std.testing.allocator;
     const payload = "hello viewport";
-    const frame = try encodeFrame(allocator, .define, payload);
+    const frame = try encodeFrame(allocator, .define, payload, types.SESSION_NONE, 0);
     defer allocator.free(frame);
 
     const result = decodeFrame(frame).?;
@@ -249,16 +298,16 @@ test "FrameReader streaming" {
     defer reader.deinit();
 
     // Build two frames
-    const frame1 = try encodeFrame(allocator, .tree, "payload1");
+    const frame1 = try encodeFrame(allocator, .tree, "payload1", types.SESSION_NONE, 1);
     defer allocator.free(frame1);
-    const frame2 = try encodeFrame(allocator, .patch, "p2");
+    const frame2 = try encodeFrame(allocator, .patch, "p2", types.SESSION_NONE, 2);
     defer allocator.free(frame2);
 
     // Feed first frame in two parts
     const split = 5;
     {
         var frames = try reader.feed(frame1[0..split]);
-        defer frames.deinit();
+        defer frames.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 0), frames.items.len);
     }
 
@@ -274,7 +323,7 @@ test "FrameReader streaming" {
             for (frames.items) |f| {
                 allocator.free(@constCast(f.payload));
             }
-            frames.deinit();
+            frames.deinit(allocator);
         }
 
         try std.testing.expectEqual(@as(usize, 2), frames.items.len);

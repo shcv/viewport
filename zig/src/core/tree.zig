@@ -110,7 +110,7 @@ pub fn applyPatch(tree: *RenderTree, op: PatchOp) !bool {
         if (from < node.children.items.len and to < node.children.items.len) {
             const child = node.children.orderedRemove(from);
             const insert_at = @min(to, node.children.items.len);
-            try node.children.insert(insert_at, child);
+            try node.children.insert(node.allocator, insert_at, child);
         }
     }
 
@@ -330,16 +330,17 @@ pub fn findByText(root: ?*const RenderNode, text: []const u8) ?*RenderNode {
 
 /// Collect all nodes matching a predicate into caller-provided ArrayList.
 pub fn findNodes(
+    gpa: Allocator,
     root: ?*const RenderNode,
     results: *std.ArrayList(*RenderNode),
     predicate: *const fn (*const RenderNode) bool,
-) !void {
+) error{OutOfMemory}!void {
     const n = root orelse return;
     if (predicate(n)) {
-        try results.append(@constCast(n));
+        try results.append(gpa, @constCast(n));
     }
     for (n.children.items) |child| {
-        try findNodes(child, results, predicate);
+        try findNodes(gpa, child, results, predicate);
     }
 }
 

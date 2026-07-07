@@ -60,7 +60,7 @@ pub fn projectNode(
     render_tree: *const RenderTree,
     options: TextProjectionOptions,
     depth: u32,
-) ![]u8 {
+) error{OutOfMemory}![]u8 {
     // Check for explicit text_alt override
     if (node.props.text_alt) |alt| {
         return try allocator.dupe(u8, alt);
@@ -96,21 +96,21 @@ fn projectBox(
     render_tree: *const RenderTree,
     options: TextProjectionOptions,
     depth: u32,
-) ![]u8 {
+) error{OutOfMemory}![]u8 {
     const dir = node.props.direction orelse .column;
     const sep = if (dir == .row) options.row_separator else options.column_separator;
 
     // Collect child text projections
-    var parts = std.ArrayList([]u8).init(allocator);
+    var parts: std.ArrayList([]u8) = .empty;
     defer {
         for (parts.items) |part| allocator.free(part);
-        parts.deinit();
+        parts.deinit(allocator);
     }
 
     for (node.children.items) |child| {
         const child_text = try projectNode(allocator, child, render_tree, options, depth + 1);
         if (child_text.len > 0) {
-            try parts.append(child_text);
+            try parts.append(allocator, child_text);
         } else {
             allocator.free(child_text);
         }
@@ -125,18 +125,18 @@ fn projectScroll(
     render_tree: *const RenderTree,
     options: TextProjectionOptions,
     depth: u32,
-) ![]u8 {
-    var parts = std.ArrayList([]u8).init(allocator);
+) error{OutOfMemory}![]u8 {
+    var parts: std.ArrayList([]u8) = .empty;
     defer {
         for (parts.items) |part| allocator.free(part);
-        parts.deinit();
+        parts.deinit(allocator);
     }
 
     // Project child nodes
     for (node.children.items) |child| {
         const child_text = try projectNode(allocator, child, render_tree, options, depth + 1);
         if (child_text.len > 0) {
-            try parts.append(child_text);
+            try parts.append(allocator, child_text);
         } else {
             allocator.free(child_text);
         }
@@ -151,7 +151,7 @@ fn projectScroll(
                         if (render_tree.schemas.get(tmpl.schema_ref)) |schema| {
                             const data_text = try projectDataRows(allocator, rows.items, schema);
                             if (data_text.len > 0) {
-                                try parts.append(data_text);
+                                try parts.append(allocator, data_text);
                             } else {
                                 allocator.free(data_text);
                             }
@@ -186,40 +186,40 @@ fn projectSeparator(allocator: Allocator, indent: []const u8) ![]u8 {
 fn projectDataRows(allocator: Allocator, rows: []const DataRow, schema: []const SchemaColumn) ![]u8 {
     if (rows.len == 0) return try allocator.alloc(u8, 0);
 
-    var lines = std.ArrayList([]u8).init(allocator);
+    var lines: std.ArrayList([]u8) = .empty;
     defer {
         for (lines.items) |line| allocator.free(line);
-        lines.deinit();
+        lines.deinit(allocator);
     }
 
     // Header
     {
-        var header_parts = std.ArrayList([]u8).init(allocator);
+        var header_parts: std.ArrayList([]u8) = .empty;
         defer {
             for (header_parts.items) |p| allocator.free(p);
-            header_parts.deinit();
+            header_parts.deinit(allocator);
         }
         for (schema) |col| {
-            try header_parts.append(try allocator.dupe(u8, col.name));
+            try header_parts.append(allocator, try allocator.dupe(u8, col.name));
         }
-        try lines.append(try joinSlices(allocator, header_parts.items, "\t"));
+        try lines.append(allocator, try joinSlices(allocator, header_parts.items, "\t"));
     }
 
     // Data rows
     for (rows) |row| {
-        var cells = std.ArrayList([]u8).init(allocator);
+        var cells: std.ArrayList([]u8) = .empty;
         defer {
             for (cells.items) |c| allocator.free(c);
-            cells.deinit();
+            cells.deinit(allocator);
         }
         for (schema, 0..) |col, i| {
             if (i < row.len) {
-                try cells.append(try formatValue(allocator, row[i], col));
+                try cells.append(allocator, try formatValue(allocator, row[i], col));
             } else {
-                try cells.append(try allocator.dupe(u8, ""));
+                try cells.append(allocator, try allocator.dupe(u8, ""));
             }
         }
-        try lines.append(try joinSlices(allocator, cells.items, "\t"));
+        try lines.append(allocator, try joinSlices(allocator, cells.items, "\t"));
     }
 
     return try joinSlices(allocator, lines.items, "\n");

@@ -9,11 +9,13 @@
 // Run with: zig build run
 
 const std = @import("std");
-const viewport = @import("../main.zig");
+const viewport = @import("viewport");
 
 pub fn main() !void {
-    const stdout = std.io.getStdOut().writer();
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    const stdout = &stdout_writer.interface;
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -21,7 +23,7 @@ pub fn main() !void {
 
     // ── Create viewer ──────────────────────────────────────────────
 
-    var viewer = viewport.Viewer.init(allocator);
+    var viewer = try viewport.Viewer.init(allocator);
     defer viewer.deinit();
 
     try stdout.print("Viewer created (headless mode)\n", .{});
@@ -109,7 +111,7 @@ pub fn main() !void {
 
     try stdout.print("\n--- Wire Format ---\n", .{});
 
-    const header = viewport.encodeHeader(.tree, 42);
+    const header = viewport.encodeHeader(.tree, 42, viewport.SESSION_NONE, 0);
     try stdout.print("  Encoded header: ", .{});
     for (header) |b| {
         try stdout.print("{x:0>2} ", .{b});
@@ -132,4 +134,5 @@ pub fn main() !void {
     try stdout.print("\n--- Screenshot (ANSI) ---\n{s}\n", .{ss.data});
 
     try stdout.print("\n=== Done ===\n", .{});
+    try stdout.flush();
 }

@@ -10,7 +10,10 @@ const Allocator = std.mem.Allocator;
 // ── Wire format constants ──────────────────────────────────────────
 
 pub const MAGIC: u16 = 0x5650; // ASCII 'VP'
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
+
+/// Session ID for messages outside any session (e.g. viewer-initiated).
+pub const SESSION_NONE: u64 = 0;
 
 // ── Message types ──────────────────────────────────────────────────
 
@@ -19,12 +22,18 @@ pub const MessageType = enum(u8) {
     tree = 0x02,
     patch = 0x03,
     data = 0x04,
+    /// RETIRED (input unification, 2026-07-06): 0x05 is reserved; apps
+    /// receive input only via UPDATE on subscribed cells. Kept for decode
+    /// tolerance until wire freeze.
     input = 0x05,
     env = 0x06,
     region = 0x07,
     audio = 0x08,
     canvas = 0x09,
     schema = 0x0a,
+    error_msg = 0x0b,
+    update = 0x0c,
+    subscribe = 0x0d,
 };
 
 // ── Frame header ───────────────────────────────────────────────────
@@ -34,6 +43,8 @@ pub const FrameHeader = struct {
     version: u8,
     msg_type: MessageType,
     length: u32, // payload size in bytes (LE)
+    session: u64 = SESSION_NONE, // 64-bit session ID (LE)
+    seq: u64 = 0, // monotonic counter within a session (LE)
 };
 
 // ── Node types ─────────────────────────────────────────────────────
@@ -252,6 +263,12 @@ pub const NodeProps = struct {
 
     // Text projection override
     text_alt: ?[]const u8 = null,
+
+    /// App-set state keys active on this node (e.g. 'selected', 'disabled',
+    /// 'invalid'). Viewer-set states (hover, focus, pressed, …) are tracked
+    /// by ViewerCore and merged at slot-resolution time; they never appear
+    /// here. See core/slots.zig for the standard state vocabulary.
+    states: ?[]const []const u8 = null,
 };
 
 // ── VNode: the virtual node tree apps produce ──────────────────────
@@ -288,7 +305,7 @@ pub const RenderNode = struct {
             .id = id,
             .node_type = node_type,
             .props = props,
-            .children = std.ArrayList(*RenderNode).init(allocator),
+            .children = .empty,
             .computed_layout = null,
             .allocator = allocator,
         };
@@ -299,11 +316,11 @@ pub const RenderNode = struct {
             child.deinit();
             self.allocator.destroy(child);
         }
-        self.children.deinit();
+        self.children.deinit(self.allocator);
     }
 
     pub fn addChild(self: *RenderNode, child: *RenderNode) !void {
-        try self.children.append(child);
+        try self.children.append(self.allocator, child);
     }
 
     pub fn removeChildAt(self: *RenderNode, index: usize) ?*RenderNode {
@@ -313,7 +330,7 @@ pub const RenderNode = struct {
 
     pub fn insertChildAt(self: *RenderNode, index: usize, child: *RenderNode) !void {
         const clamped = @min(index, self.children.items.len);
-        try self.children.insert(clamped, child);
+        try self.children.insert(self.allocator, clamped, child);
     }
 };
 
@@ -355,7 +372,7 @@ pub const RenderTree = struct {
         // Free data row lists
         var data_iter = self.data_rows.valueIterator();
         while (data_iter.next()) |rows| {
-            rows.deinit();
+            rows.deinit(self.allocator);
         }
         self.data_rows.deinit();
 
@@ -513,6 +530,9 @@ pub const InputKind = enum {
     canvas_pointer,
     canvas_key,
     scroll,
+    pointer_down,
+    pointer_up,
+    pointer_move,
 
     pub fn toString(self: InputKind) []const u8 {
         return switch (self) {
@@ -525,6 +545,24 @@ pub const InputKind = enum {
             .canvas_pointer => "canvas_pointer",
             .canvas_key => "canvas_key",
             .scroll => "scroll",
+            .pointer_down => "pointer_down",
+            .pointer_up => "pointer_up",
+            .pointer_move => "pointer_move",
+        };
+    }
+};
+
+/// `key` event phase (viewer-side input vocabulary, §6.2).
+pub const KeyPhase = enum {
+    press,
+    repeat,
+    release,
+
+    pub fn toString(self: KeyPhase) []const u8 {
+        return switch (self) {
+            .press => "press",
+            .repeat => "repeat",
+            .release => "release",
         };
     }
 };
@@ -537,6 +575,10 @@ pub const InputEvent = struct {
     x: ?f32 = null,
     y: ?f32 = null,
     button: ?u32 = null,
+    /// pointer_down/up/move: bitmask (bit 0 = primary, 1 = secondary, 2 = middle).
+    buttons: ?u32 = null,
+    /// key events: press | repeat | release (defaults to press).
+    phase: ?KeyPhase = null,
     action: ?[]const u8 = null,
     scroll_top: ?f32 = null,
     scroll_left: ?f32 = null,
@@ -567,6 +609,7 @@ pub const ProtocolMessage = union(enum) {
     input_msg: InputMessage,
     env: EnvMessage,
     schema: SchemaMessage,
+    subscribe: SubscribeMessage,
 
     pub fn messageType(self: ProtocolMessage) MessageType {
         return switch (self) {
@@ -577,8 +620,31 @@ pub const ProtocolMessage = union(enum) {
             .input_msg => .input,
             .env => .env,
             .schema => .schema,
+            .subscribe => .subscribe,
         };
     }
+};
+
+// ── SUBSCRIBE (app→viewer cell-carrier registration, §6.0) ─────────
+//
+// Wire-shaped mirror of the richer viewer/viewer_core.zig types (kept
+// here, free of any viewer/-layer import, so core/ stays leaf-level).
+// viewer.zig converts these into viewer_core.Subscription when routing
+// to ViewerCore.handleSubscribe.
+
+pub const CoalesceMode = enum { latest, batch };
+
+pub const CellSubscription = struct {
+    slot: u32,
+    max_rate_hz: ?f64 = null,
+    debounce_ms: ?u32 = null,
+    coalesce: CoalesceMode = .latest,
+    attach: []const u32 = &.{},
+};
+
+pub const SubscribeMessage = struct {
+    subscriptions: []const CellSubscription,
+    unsubscribe: []const u32 = &.{},
 };
 
 pub const DefineMessage = struct {
@@ -677,9 +743,10 @@ test "NodeType roundtrip" {
 }
 
 test "FrameHeader size" {
-    // The wire header is 8 bytes: 2 magic + 1 version + 1 type + 4 length
+    // The wire header is 24 bytes:
+    // 2 magic + 1 version + 1 type + 4 length + 8 session + 8 seq
     try std.testing.expectEqual(@as(u16, 0x5650), MAGIC);
-    try std.testing.expectEqual(@as(u8, 1), PROTOCOL_VERSION);
+    try std.testing.expectEqual(@as(u8, 2), PROTOCOL_VERSION);
 }
 
 test "default NodeProps" {
@@ -697,6 +764,9 @@ test "MessageType values" {
     try std.testing.expectEqual(@as(u8, 0x05), @intFromEnum(MessageType.input));
     try std.testing.expectEqual(@as(u8, 0x06), @intFromEnum(MessageType.env));
     try std.testing.expectEqual(@as(u8, 0x0a), @intFromEnum(MessageType.schema));
+    try std.testing.expectEqual(@as(u8, 0x0b), @intFromEnum(MessageType.error_msg));
+    try std.testing.expectEqual(@as(u8, 0x0c), @intFromEnum(MessageType.update));
+    try std.testing.expectEqual(@as(u8, 0x0d), @intFromEnum(MessageType.subscribe));
 }
 
 test "RenderNode init and deinit" {
