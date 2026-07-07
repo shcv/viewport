@@ -1,7 +1,8 @@
 # Zig Viewport Library
 
 **Status: Viewer substrate (cells, theming, layout) + render path
-(framebuffer/PNG, ANSI, text runs) implemented; source-side stub**
+(framebuffer/PNG, ANSI, text runs) + headless GPU render path (wgpu-native)
+implemented; source-side stub**
 
 ## Overview
 
@@ -37,9 +38,17 @@ src/
     ansi_render.zig          Grid-based ANSI terminal renderer (TerminalBuffer, SGR)
     demo.zig                 `zig build demo` — renders a counter-like tree to a PNG
     example.zig              Smoke test / usage example
+    gpu/                     Headless GPU render path (phase 4, 2026-07-07)
+      scene.zig               Typed primitive scene (rects/glyphs, layers, clip rects)
+      atlas.zig               Alpha-only glyph atlas, shelf-packed from font.zig
+      wgpu_native.zig         Runtime-loaded (dlopen) bindings to vendored wgpu-native
+      wgpu_renderer.zig       Instance/adapter/device → 2 pipelines → offscreen texture → readback
+      demo.zig                `zig build gpu-demo` — same demo tree, rendered via wgpu
   main.zig                  Root module, re-exports all public symbols
 tools/
   gen_font.mjs              Regenerates viewer/font.zig from ../src/viewer/native/font.ts
+vendor/
+  wgpu-native/              Vendored wgpu-native headers (committed) + .so (gitignored, fetch.sh)
 ```
 
 ## Building
@@ -49,6 +58,7 @@ zig build          # Build the library
 zig build test     # Run unit tests
 zig build run      # Run the example
 zig build demo     # Render a counter-like tree to zig-out/demo.png
+zig build gpu-demo # Render the same tree via the wgpu (GPU) path to zig-out/gpu-demo.png
 ```
 
 Requires Zig 0.15.2+ (build API and unmanaged-ArrayList migration done
@@ -279,6 +289,242 @@ Ported from the TypeScript native pixel viewer and ANSI viewer
   app layout (bold title, separator, bordered buttons) on inspection, but
   no automated cross-implementation comparison exists yet.
 
+## GPU Render Path (phase 4, 2026-07-07)
+
+A headless wgpu-native backend, informed by the Zed/GPUI research notes
+(`../specs/research/text-rendering-zed.org`): typed scene → glyph atlas →
+two instanced-draw pipelines → offscreen texture → CPU readback. No window,
+surface, or platform text shaping — see "Deferred" below.
+
+### Architecture
+
+```
+RenderNode tree (laid out)
+        │  scene.buildScene()  — same paint.Ctx resolution as paint.zig,
+        │                        same tree-walk order, reuses paint.runPaint
+        ▼
+gpu/scene.Scene                  — one Layer per stacking context (today:
+  layers: [Layer]                 always exactly one — see below), each
+    rects:   [RectPrimitive]      holding rects then glyphs (GPUI's
+    glyphs:  [GlyphPrimitive]     shadows→rects→glyphs→icons→images order,
+                                  minus primitive kinds Viewport lacks)
+        │
+        │  wgpu_renderer.Renderer.render()
+        ▼
+2 instanced draws per layer (rect pipeline, glyph pipeline)
+  → offscreen RGBA8Unorm texture → copyTextureToBuffer → map → readback
+```
+
+- **`gpu/scene.zig`**: `RectPrimitive` (solid-color quad; `corner_radius`
+  is a stub field for future SDF rounded corners, per GPUI's precedent —
+  unused by the shader today) and `GlyphPrimitive` (destination quad +
+  atlas UV + color). `buildScene` walks the tree exactly like
+  `paint.paintNode` does — same `switch` on `node_type`, same
+  scroll-node-pushes-a-clip-rect behavior — and reuses `paint.Ctx`
+  (exposed `pub` from `paint.zig` for this purpose) plus `paint.runPaint`
+  for per-run text styling, so the CPU and GPU passes cannot disagree on
+  *how* a color/state resolves, only on where the result goes.
+- **One-layer safety argument**: Viewport's layout is flex-only — siblings
+  never overlap — so "all rects, then all glyphs, in tree order" (what one
+  `Layer` gives you) paints identically to interleaving them per node the
+  way `paintNode` does. A future absolute/overlay positioning feature would
+  need multiple `Layer`s (one per stacking context) to keep that
+  guarantee; the type already supports a `Scene` with several layers, only
+  `buildScene` currently ever produces one.
+- **Clipping**: each primitive carries the pixel-space clip rect active
+  when it was emitted (`ClipRect`, intersected the same way
+  `raster.Framebuffer`'s clip stack is). Rather than changing GPU scissor
+  state per primitive (which would force one draw call per distinct clip
+  rect), the clip rect rides along as a per-instance attribute and the
+  fragment shader `discard`s outside it — preserving "one instanced draw
+  call per primitive type" per layer regardless of how many different
+  clip regions are in play.
+- **`gpu/atlas.zig`**: alpha-only (R8) texture, shelf/row bin-packed from
+  every printable-ASCII character `font.hasGlyph` covers, plus one shared
+  region for the fallback glyph. The packer (`ShelfPacker`) is generic over
+  item size — today every glyph is the same `GLYPH_W x GLYPH_H` cell, so it
+  degenerates to a grid, but nothing assumes uniform size. The lookup
+  `Key` carries a `variant: u8` byte, always `0` today — reserved for the
+  platform-shaping follow-up's subpixel-offset rasterization variants (up
+  to 16 per glyph, per the Zed research notes), so that lands as a key-space
+  change, not an atlas-format change.
+- **Why one glyph *quad* per character, not one quad per ink pixel**:
+  `raster.zig`'s CPU `drawText` blits each 5×7 grid's ink pixels as
+  individual `scale × scale` filled squares. The GPU path instead emits one
+  textured quad per glyph, sized to the full `GLYPH_W*scale x
+  GLYPH_H*scale` cell, and lets **nearest-neighbor** texture sampling do the
+  upscaling — which reproduces the identical blocky look, because nearest-
+  sampling a low-res bitmap stretched by an integer factor *is* "repeat
+  each source pixel into a scale×scale block". This is why the sampler is
+  configured `Nearest`/`Nearest`/`Nearest`, not for aesthetics but for
+  pixel parity (see the parity test below).
+- **`gpu/wgpu_native.zig`**: types come from `@cImport`-ing the vendored C
+  headers (`vendor/wgpu-native/include/`) — correct struct layouts for
+  free, since WebGPU's descriptors are numerous and deeply nested and
+  hand-transcribing them risks silent ABI bugs. Functions are **not**
+  linked at build time, though: `Api.load()` resolves every function
+  pointer at runtime via `std.DynLib` (`dlopen`), keyed by name
+  (`"wgpu" ++ TitleCase(field_name)`). This is why `zig build`/`zig build
+  test` never depend on `vendor/wgpu-native/lib/` existing — only
+  *running* a GPU test or `gpu-demo` does, and both treat a missing
+  library exactly like a missing GPU adapter (see below).
+- **`gpu/wgpu_renderer.zig`**: `Renderer.init` creates an instance (with
+  `InstanceExtras.backends = Primary | Secondary`, i.e. "try every backend
+  wgpu-native knows about"), synchronously requests an adapter and device
+  (native backends resolve these callback-based APIs inline — no real
+  async I/O to wait on, see `wgpu_native.requestAdapterSync` /
+  `requestDeviceSync`), builds the glyph atlas texture + sampler once, and
+  compiles two WGSL pipelines (rect, glyph) sharing a `group(0)` uniform
+  (viewport size, for pixel→NDC conversion in the vertex shader); the glyph
+  pipeline adds a `group(1)` texture+sampler bind group. Both pipelines
+  generate their quad's 6 vertices procedurally from `@builtin(vertex_index)`
+  in a function-local `var` array (see "gotcha" below) — no per-vertex
+  buffer, only a per-*instance* one (`stepMode: .instance`), so a whole
+  layer's rects (or glyphs) draw in one `draw(6, instanceCount)` call.
+  `render()` uploads one instance buffer per primitive kind per layer, runs
+  one render pass (clear to `scene.clear_color`, then draw), and reads the
+  result back: `copyTextureToBuffer` (row-padded to the required 256-byte
+  `bytesPerRow` alignment) → `bufferMapAsync` + `wgpuDevicePoll` spin
+  (native map-async completion needs polling, unlike adapter/device
+  requests) → `bufferGetMappedRange` → de-padded into a tightly-packed
+  RGBA8 buffer, the same layout `raster.Framebuffer.data` and
+  `png.encodePng` use.
+- **Blend state**: color channels use standard straight-alpha source-over
+  (`SrcAlpha, OneMinusSrcAlpha`); the **alpha** channel uses
+  `(Zero, One)` — i.e. "keep whatever the clear left it at" (always
+  `1.0`/opaque) — matching `raster.Framebuffer.blend()`'s CPU invariant
+  that output alpha is always `255`, never accumulated.
+- **`gpu/demo.zig`** (`zig build gpu-demo`) builds the identical tree
+  `../demo.zig` does, runs it through `Viewer.computeLayout` +
+  `scene.buildScene` + `Renderer.render`, and writes a PNG via the same
+  `png.zig` encoder. On this dev machine, its output is **byte-identical**
+  to `zig build demo`'s (`cmp` reports no difference; see the parity test
+  below for the mechanism).
+
+### Dependency: vendored wgpu-native v22.1.0.5
+
+See `vendor/wgpu-native/VERSION.md` for the full pinning rationale. Short
+version: the latest wgpu-native releases (v25+) require `GLIBC_2.43`
+symbols in their prebuilt `.so` (a few libm trig functions, pulled in via a
+GL-backend dependency) — newer than most currently-installed glibcs.
+v22.1.0.5 tops out at `GLIBC_2.28` and predates the `WGPUStringView`-based
+string-ABI churn in the WebGPU spec, so its header uses plain `char const
+*` labels: a simpler, more stable target for these bindings. Only
+`include/` (headers) is committed; `lib/libwgpu_native.so` is gitignored —
+run `vendor/wgpu-native/fetch.sh` to (re-)download it. Its absence doesn't
+fail `zig build`/`zig build test` (see `wgpu_native.zig` above); GPU tests
+and `gpu-demo` just report `error.LibraryNotFound` / skip.
+
+An existing Zig-bindings package (`bronter/wgpu_native_zig`) was tried
+first and rejected — not because it doesn't exist, but because getting a
+*working, live-GPU-exercising* setup needed more than swapping in a
+binding library; see "What blocked the packaged binding" below for why
+this repo ended up with small hand-written bindings instead.
+
+### Running GPU tests / `gpu-demo` locally
+
+`zig build test` always passes — without a real GPU/driver available, the
+GPU-specific tests report `error.SkipZigTest` rather than failing (see
+`wgpu_renderer.zig`'s `skipIfUnavailable`). To actually exercise a GPU:
+
+1. Fetch the vendored library once: `zig/vendor/wgpu-native/fetch.sh`.
+2. Make sure a Vulkan (or other wgpu-native-supported) backend is
+   reachable at runtime — on a normal Linux install this needs nothing
+   extra (the system's own Vulkan loader + ICD are already consistent with
+   whatever libc built your Zig toolchain). `zig build test` /
+   `zig build gpu-demo` should then just work.
+3. **This dev sandbox is not a normal Linux install**: its Zig toolchain
+   comes from Guix (glibc 2.41), while the host's Vulkan/Mesa stack is an
+   Arch Linux system install (glibc 2.43) — two incompatible glibcs on one
+   machine. Loading the system Mesa driver into a Guix-glibc process
+   crashes (see "What blocked the packaged binding" below). The fix used
+   here: get a *Guix-native* Mesa (`guix build mesa`, which built/
+   substituted cleanly, needing nothing installed to the permanent
+   profile) and point the Vulkan loader at it, keeping the whole chain on
+   one consistent glibc:
+   ```sh
+   GCC_LIB=$(dirname "$(guix build gcc:lib 2>/dev/null | tail -1)")/lib  # or: guix build gcc-toolchain -> find libgcc_s.so.1 under it
+   VK_LIB=$(guix build vulkan-loader | tail -1)/lib
+   MESA=$(guix build mesa | tail -1)
+   LD_LIBRARY_PATH="$GCC_LIB:$VK_LIB" VK_ICD_FILENAMES="$MESA/share/vulkan/icd.d/radeon_icd.x86_64.json" \
+     zig build test        # or: zig build gpu-demo
+   ```
+   (swap `radeon_icd` for the ICD matching your GPU vendor — `mesa`'s
+   `share/vulkan/icd.d/` has one per driver). This is a **local dev-
+   environment workaround**, not something baked into the shipped Zig
+   code — a normal single-glibc Linux system needs none of it.
+
+### What blocked the packaged binding (`bronter/wgpu_native_zig`)
+
+In order, on this sandbox:
+
+1. Its bindings are pinned to Zig 0.14 API and use `callconv(.C)`
+   (capital `C`), renamed to `callconv(.c)` in 0.15 — 221 occurrences,
+   mechanically patchable, but a sign of real staleness against 0.15.2.
+2. After patching, it pins wgpu-native **v25.0.2.1**, whose `.a` requires
+   `GLIBC_2.43` (`asinf`/`acosf`/`sinhf`/`coshf`) — unavailable from this
+   sandbox's Guix-provided Zig toolchain (glibc 2.41). Forcing
+   `LD_LIBRARY_PATH` to include the *system* (Arch, glibc 2.43) libm got
+   further but then **segfaulted** inside `dlopen` itself
+   (`invalid mode for dlopen(): Invalid argument`) — mixing a
+   Guix-glibc-linked binary's runtime with system-glibc shared objects is
+   unsound, not just a version-check formality.
+3. Switching to wgpu-native **v22.1.0.5** (`GLIBC_2.28` floor, satisfied by
+   Guix's own glibc — see VERSION.md) plus a `std.DynLib`-based loader
+   (rather than static linking) got instance creation and even a real
+   `wgpuInstanceRequestAdapter` round trip working — but adapter
+   enumeration itself failed (`status=Unavailable`) because the Vulkan
+   *driver* (`libvulkan_radeon.so`, Mesa) lives only under the system's
+   `/usr/lib`, and loading it (plus its ~20 transitive dependencies —
+   LLVM, DRM, X11/Wayland, SPIRV-Tools, ...) into the Guix-glibc process
+   reproduced the same `dlopen` segfault as step 2.
+4. Building a Guix-native Mesa (`guix build mesa`) sidestepped the whole
+   problem by keeping every runtime library on one consistent glibc — see
+   "Running GPU tests" above. At that point a real adapter enumerated:
+   `AMD Radeon RX 9070 XT (RADV GFX1201)`, driver `radv`, `Mesa 26.0.2`,
+   backend `Vulkan`.
+
+None of this is a wgpu-native or Zig defect — it's a two-glibc sandbox
+being unusually hostile to runtime library loading. On a normal machine
+(one glibc), step 3's approach (v22.1.0.5 + `std.DynLib`) is expected to
+just work, which is why that's what shipped rather than reverting to a
+vendored static link.
+
+### CPU/GPU pixel parity
+
+`wgpu_renderer.zig`'s "CPU/GPU parity" test lays out a small tree once,
+then renders it through both `paint.paint` (CPU) and
+`Renderer.render(scene.buildScene(...))` (GPU) against the *same*
+`ViewerCore`/tree, and diffs every byte. On this machine (RADV/GFX1201):
+**zero byte difference** — not just within tolerance, bit-for-bit
+identical — and `zig build demo` / `zig build gpu-demo`'s output PNGs for
+the full counter-app tree are also byte-identical (`cmp` agrees, matching
+SHA-256). This isn't guaranteed by the architecture in general (float
+blending on GPU hardware vs. `@round`-based CPU math could legitimately
+differ by ±1 in a rounding-mode edge case — the test asserts `max_delta <=
+1` and prints where/how much it differs if it ever isn't 0), but for the
+solid-color/opaque-ink cases exercised so far, RADV's blend unit and this
+CPU path agree exactly.
+
+### Deferred
+
+- **Platform text shaping** (FreeType/HarfBuzz, kerning, ligatures,
+  non-Latin scripts, East-Asian width) — explicitly out of scope for this
+  phase; the bitmap font covers printable ASCII only, same as the CPU path.
+- **Subpixel-positioned glyph variants** (up to 16 per glyph, per the Zed
+  research notes) — `atlas.Key.variant` exists for this but is always `0`;
+  arrives with platform shaping, since the bitmap font has no such notion.
+- **SDF rounded corners** — `RectPrimitive.corner_radius` is a stub field;
+  the shader ignores it (plain rectangles only).
+- **A windowed surface** — this is a headless/offscreen-only renderer
+  (readback via `copyTextureToBuffer`); no `wgpuSurface*` calls anywhere.
+- **`Viewer.render()`/`.screenshot()` integration** — see "What Is NOT
+  Implemented" below; the renderer works standalone but isn't wired into
+  the `RenderTarget.texture` case yet.
+- **RGB-subpixel (ClearType-style) rendering** — a config knob the Zed
+  notes mention for standard-DPI displays; not applicable without platform
+  shaping either.
+
 ## Local State Architecture
 
 The source-side `SourceState` (stub) mirrors the TypeScript implementation:
@@ -311,6 +557,9 @@ The viewer already implements the viewer-side state model:
   separator/image-alt painting, deterministic
 - Grid-based ANSI renderer (`.ansi` and default targets):
   `screenshot()` returns real rendered text, not a tree dump
+- Headless GPU render path (`gpu/`): typed scene builder, shelf-packed
+  glyph atlas, wgpu-native bindings + offscreen instanced-draw renderer,
+  byte-exact CPU/GPU parity on this dev machine (see the GPU section above)
 - Metrics collection
 - SourceState stub interface
 
@@ -325,10 +574,15 @@ The viewer already implements the viewer-side state model:
 - **Viewer dirty tracking for the tree/text-projection path**: still
   processes eagerly; only the new pixel framebuffer has its own
   `pixel_dirty` gate
-- **GPU/wgpu rendering backend**: `RenderTarget.texture` is still a stub;
-  deferred to the Zed-informed work (see `../specs/roadmap.md`)
+- **`RenderTarget.texture` (the `Viewer`-level GPU target)**: the headless
+  GPU render path exists and works (`gpu/wgpu_renderer.zig`, see the GPU
+  section below) but isn't yet wired into `Viewer.render()`/`screenshot()`
+  the way `.framebuffer` and `.ansi` are — it's used standalone (`zig build
+  gpu-demo`, its own tests) rather than through the `Viewer` API. Wiring it
+  in is mechanical (same shape as the framebuffer target) but deferred.
 - **Platform text shaping** (kerning, ligatures, non-Latin scripts,
-  East-Asian width): out of scope for the bitmap font; deferred alongside GPU
+  East-Asian width): out of scope for the bitmap font on both the CPU and
+  GPU paths; a later phase (see the GPU section's "Deferred" list)
 - **Cross-implementation pixel parity**: no automated PNG-vs-PNG (decoded
   RGBA) comparison against the TS native viewer's goldens yet
 

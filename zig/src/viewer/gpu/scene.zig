@@ -1,0 +1,480 @@
+// scene.zig — typed primitive scene, GPU analogue of ../paint.zig's
+// framebuffer paint pass (see specs/research/text-rendering-zed.org for the
+// GPUI precedent this borrows from).
+//
+// `buildScene` walks an already-laid-out tree (same `computed_layout` a
+// `LayoutEngine.layout()` call fills in — the exact input `paint()` takes)
+// and, instead of blitting pixels into a `Framebuffer`, emits typed
+// primitives: `RectPrimitive` for backgrounds/borders/separators/underlines
+// /strikethroughs, `GlyphPrimitive` for text (one quad per *glyph*, not per
+// ink pixel — the atlas + nearest-neighbor sampling reproduces the bitmap
+// font's blocky look from a single textured quad per character; see
+// `gpu/atlas.zig`). It reuses `paint.Ctx` for state/token/color-ref
+// resolution and `paint.runPaint` for per-run styling, so the two backends
+// cannot disagree on *how* something resolves — only on where the result
+// goes.
+//
+// Painter's-algorithm layering: everything lands in one `Layer` today,
+// drawn rects-then-glyphs (GPUI's shadows→rects→glyphs→icons→images type
+// order, minus the primitive kinds Viewport doesn't have yet). That's only
+// safe because Viewport's layout is flex-only — siblings never overlap —
+// so "all rects, then all glyphs, in tree order" paints identically to
+// interleaving them per node the way `paintNode` does. A future absolute/
+// overlay positioning feature would need multiple `Layer`s (one per
+// stacking context) to keep that guarantee.
+//
+// Clipping matches `Framebuffer`'s clip-rect stack (`raster.zig`) exactly:
+// scroll regions and wrapped text push an intersected clip rect; each
+// primitive carries the clip rect active when it was emitted, so the GPU
+// fragment shader can discard outside it (see wgpu_renderer.zig) the same
+// way `Framebuffer.blend` silently no-ops outside its clip.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("../../core/types.zig");
+const text_runs = @import("../../core/text_runs.zig");
+const layout_mod = @import("../layout.zig");
+const raster = @import("../raster.zig");
+const font = @import("../font.zig");
+const paint = @import("../paint.zig");
+const viewer_core_mod = @import("../viewer_core.zig");
+const atlas_mod = @import("atlas.zig");
+
+const RenderNode = types.RenderNode;
+const ComputedLayout = types.ComputedLayout;
+const TextRun = types.TextRun;
+const RGBA = raster.RGBA;
+const ViewerCore = viewer_core_mod.ViewerCore;
+const Ctx = paint.Ctx;
+const Atlas = atlas_mod.Atlas;
+
+pub const Color = struct {
+    r: u8 = 0,
+    g: u8 = 0,
+    b: u8 = 0,
+    a: f32 = 1,
+
+    fn from(c: RGBA) Color {
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
+    }
+};
+
+/// Pixel-space clip rect. `FULL` is "no clipping" (a viewport-sized scene
+/// will always be inside it).
+pub const ClipRect = struct {
+    x0: f32 = -1e30,
+    y0: f32 = -1e30,
+    x1: f32 = 1e30,
+    y1: f32 = 1e30,
+
+    pub const FULL: ClipRect = .{};
+
+    fn intersect(self: ClipRect, x: f32, y: f32, w: f32, h: f32) ClipRect {
+        return .{
+            .x0 = @max(self.x0, x),
+            .y0 = @max(self.y0, y),
+            .x1 = @min(self.x1, x + w),
+            .y1 = @min(self.y1, y + h),
+        };
+    }
+};
+
+pub const RectPrimitive = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Color,
+    /// Stub field for future SDF rounded-corner rendering (per the GPUI
+    /// precedent in specs/research/text-rendering-zed.org); unused by the
+    /// current shader — see zig/CLAUDE.md's GPU section for what's deferred.
+    corner_radius: f32 = 0,
+    clip: ClipRect,
+};
+
+pub const GlyphPrimitive = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv: atlas_mod.UvRect,
+    color: Color,
+    clip: ClipRect,
+};
+
+pub const Layer = struct {
+    rects: std.ArrayList(RectPrimitive) = .empty,
+    glyphs: std.ArrayList(GlyphPrimitive) = .empty,
+
+    fn deinit(self: *Layer, allocator: Allocator) void {
+        self.rects.deinit(allocator);
+        self.glyphs.deinit(allocator);
+    }
+};
+
+pub const Scene = struct {
+    allocator: Allocator,
+    /// Resolved SURFACE (or fallback) — the color the render target should
+    /// be cleared to before drawing any layer, matching `paint()`'s
+    /// `fb.clear(surface)`.
+    clear_color: Color,
+    layers: std.ArrayList(Layer) = .empty,
+
+    pub fn deinit(self: *Scene) void {
+        for (self.layers.items) |*layer| layer.deinit(self.allocator);
+        self.layers.deinit(self.allocator);
+    }
+
+    fn lastLayer(self: *Scene) !*Layer {
+        if (self.layers.items.len == 0) try self.layers.append(self.allocator, .{});
+        return &self.layers.items[self.layers.items.len - 1];
+    }
+
+    fn pushRect(self: *Scene, r: RectPrimitive) !void {
+        const layer = try self.lastLayer();
+        try layer.rects.append(self.allocator, r);
+    }
+
+    fn pushGlyph(self: *Scene, g: GlyphPrimitive) !void {
+        const layer = try self.lastLayer();
+        try layer.glyphs.append(self.allocator, g);
+    }
+
+    /// Total rect/glyph counts across all layers — handy for tests/logging.
+    pub fn counts(self: *const Scene) struct { rects: usize, glyphs: usize } {
+        var r: usize = 0;
+        var g: usize = 0;
+        for (self.layers.items) |layer| {
+            r += layer.rects.items.len;
+            g += layer.glyphs.items.len;
+        }
+        return .{ .rects = r, .glyphs = g };
+    }
+};
+
+const Builder = struct {
+    ctx: Ctx,
+    atlas: *const Atlas,
+    scene: *Scene,
+
+    fn build(self: *Builder, node: *RenderNode, clip: ClipRect) !void {
+        const rect = node.computed_layout orelse return;
+        if (rect.width <= 0 or rect.height <= 0) return;
+
+        if (node.props.background) |bg_lit| {
+            if (raster.toRGBA(bg_lit)) |bg| try self.scene.pushRect(.{
+                .x = rect.x,
+                .y = rect.y,
+                .w = rect.width,
+                .h = rect.height,
+                .color = Color.from(bg),
+                .clip = clip,
+            });
+        }
+        if (node.props.border) |b| {
+            const bc = if (b.color) |c| (raster.toRGBA(c) orelse paint.FALLBACK_BORDER) else paint.FALLBACK_BORDER;
+            try self.pushStrokeRect(rect, b.width orelse 1, Color.from(bc), clip);
+        }
+
+        switch (node.node_type) {
+            .text => try self.buildText(node, rect, clip),
+            .separator => {
+                const c = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
+                try self.scene.pushRect(.{
+                    .x = rect.x,
+                    .y = rect.y + @floor(rect.height / 2),
+                    .w = rect.width,
+                    .h = 1,
+                    .color = Color.from(c),
+                    .clip = clip,
+                });
+            },
+            .input => try self.buildInput(node, rect, clip),
+            .image, .canvas => {
+                const alt = node.props.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
+                try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip);
+                const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
+                _ = try self.buildGlyphRun(alt, rect.x + 3, rect.y + 3, node.props.size, Color.from(paint.FALLBACK_MUTED), .{}, inner_clip);
+            },
+            .box, .scroll => {},
+        }
+
+        if (node.node_type == .scroll) {
+            const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
+            for (node.children.items) |child| try self.build(child, inner_clip);
+        } else {
+            for (node.children.items) |child| try self.build(child, clip);
+        }
+    }
+
+    fn pushStrokeRect(self: *Builder, rect: ComputedLayout, width: f32, color: Color, clip: ClipRect) !void {
+        const bw = @max(1.0, @round(width));
+        const x = rect.x;
+        const y = rect.y;
+        const w = rect.width;
+        const h = rect.height;
+        try self.scene.pushRect(.{ .x = x, .y = y, .w = w, .h = bw, .color = color, .clip = clip }); // top
+        try self.scene.pushRect(.{ .x = x, .y = y + h - bw, .w = w, .h = bw, .color = color, .clip = clip }); // bottom
+        try self.scene.pushRect(.{ .x = x, .y = y + bw, .w = bw, .h = h - 2 * bw, .color = color, .clip = clip }); // left
+        try self.scene.pushRect(.{ .x = x + w - bw, .y = y + bw, .w = bw, .h = h - 2 * bw, .color = color, .clip = clip }); // right
+    }
+
+    fn buildText(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
+        const content = try text_runs.textOf(self.ctx.arena, node.props);
+        if (content.len == 0) return;
+        const size = node.props.size;
+        const scale = font.scaleFor(size);
+        const lines = try layout_mod.wrapTextWithOffsets(self.ctx.arena, content, rect.width, size);
+        const text_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
+
+        var y = rect.y;
+        for (lines) |line| {
+            var x = rect.x;
+            const align_center = node.props.text_align == .center;
+            const align_right = node.props.text_align == .right;
+            if (align_center or align_right) {
+                const line_w = font.textWidth(line.text, scale);
+                const slack = rect.width - line_w;
+                x += if (align_center) @max(0, slack / 2) else @max(0, slack);
+            }
+            x = @round(x);
+
+            if (node.props.runs) |runs| {
+                const segs = try text_runs.sliceRuns(self.ctx.arena, runs, line.start, line.start + line.text.len);
+                for (segs) |seg| {
+                    const style = paint.runPaint(&self.ctx, node, seg.run);
+                    x += try self.buildGlyphRun(seg.text, x, y, size, Color.from(style.color), .{
+                        .bold = style.bold,
+                        .underline = style.underline,
+                        .strikethrough = style.strikethrough,
+                    }, text_clip);
+                }
+            } else {
+                const style = paint.runPaint(&self.ctx, node, .{ .text = "" });
+                _ = try self.buildGlyphRun(line.text, x, y, size, Color.from(style.color), .{
+                    .bold = style.bold,
+                    .underline = style.underline,
+                    .strikethrough = style.strikethrough,
+                }, text_clip);
+            }
+
+            y += font.LINE_HEIGHT * scale;
+            if (y > rect.y + rect.height) break;
+        }
+    }
+
+    const RunOpts = struct { bold: bool = false, underline: bool = false, strikethrough: bool = false };
+
+    /// One glyph quad per character (destination cell = GLYPH_W*scale x
+    /// GLYPH_H*scale, atlas UV from `self.atlas`) — the GPU-side equivalent
+    /// of `Framebuffer.drawText`'s per-ink-pixel blit, collapsed to a
+    /// single instanced primitive per glyph because nearest-neighbor
+    /// texture sampling of the same bitmap reproduces identical output.
+    /// Returns the advance width, like `drawText` does.
+    fn buildGlyphRun(self: *Builder, text: []const u8, x: f32, y: f32, size: ?f32, color: Color, opts: RunOpts, clip: ClipRect) !f32 {
+        const s = font.scaleFor(size);
+        const cx0: f32 = @round(x);
+        var cx = cx0;
+        const top: f32 = @round(y) + font.ASCENT_PAD * s;
+        const cell_w = @as(f32, @floatFromInt(font.GLYPH_W)) * s;
+        const cell_h = @as(f32, @floatFromInt(font.GLYPH_H)) * s;
+
+        var it = (std.unicode.Utf8View.init(text) catch return 0).iterator();
+        while (it.nextCodepointSlice()) |ch| {
+            const drop: f32 = if (font.isDescender(ch)) 2 * s else 0;
+            const uv = self.atlas.lookupUv(ch);
+            try self.scene.pushGlyph(.{ .x = cx, .y = top + drop, .w = cell_w, .h = cell_h, .uv = uv, .color = color, .clip = clip });
+            if (opts.bold) {
+                try self.scene.pushGlyph(.{ .x = cx + 1, .y = top + drop, .w = cell_w, .h = cell_h, .uv = uv, .color = color, .clip = clip });
+            }
+            cx += font.ADVANCE * s;
+        }
+        const advance = cx - cx0;
+        if (opts.underline) {
+            try self.scene.pushRect(.{
+                .x = x,
+                .y = y + (font.ASCENT_PAD + @as(f32, @floatFromInt(font.GLYPH_H))) * s + 1,
+                .w = advance,
+                .h = s,
+                .color = color,
+                .clip = clip,
+            });
+        }
+        if (opts.strikethrough) {
+            try self.scene.pushRect(.{
+                .x = x,
+                .y = y + (font.ASCENT_PAD + @floor(@as(f32, @floatFromInt(font.GLYPH_H)) / 2)) * s,
+                .w = advance,
+                .h = s,
+                .color = color,
+                .clip = clip,
+            });
+        }
+        return advance;
+    }
+
+    fn buildInput(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
+        if (self.ctx.resolveToken(.surface_raised, &.{})) |raised| {
+            try self.scene.pushRect(.{ .x = rect.x, .y = rect.y, .w = rect.width, .h = rect.height, .color = Color.from(raised), .clip = clip });
+        }
+        const border = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
+        try self.pushStrokeRect(rect, 1, Color.from(border), clip);
+
+        const value = node.props.value orelse "";
+        const display = if (value.len > 0) value else (node.props.placeholder orelse "");
+        const color: RGBA = blk: {
+            if (value.len > 0) {
+                if (node.props.color) |lit| {
+                    if (raster.toRGBA(lit)) |c| break :blk c;
+                }
+                if (self.ctx.resolveToken(.text_primary, &.{})) |c| break :blk c;
+                break :blk paint.FALLBACK_TEXT;
+            }
+            if (self.ctx.resolveToken(.text_secondary, &.{})) |c| break :blk c;
+            break :blk paint.FALLBACK_MUTED;
+        };
+
+        const inner_clip = clip.intersect(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
+        _ = try self.buildGlyphRun(display, rect.x + 5, rect.y + 3, node.props.size, Color.from(color), .{}, inner_clip);
+    }
+};
+
+/// Build a `Scene` from an already-laid-out tree — the GPU-path analogue of
+/// `paint.paint()`. `viewport_w`/`viewport_h` only affect `clear_color`
+/// resolution's arena lifetime bookkeeping (the surface color itself
+/// doesn't depend on size); pass the same dimensions the layout was
+/// computed for.
+pub fn buildScene(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *const Atlas) !Scene {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    var ctx = Ctx{ .arena = arena_state.allocator(), .core = core };
+
+    const surface = ctx.resolveToken(.surface, &.{}) orelse paint.FALLBACK_SURFACE;
+    var scene = Scene{ .allocator = allocator, .clear_color = Color.from(surface) };
+    errdefer scene.deinit();
+
+    if (root) |r| {
+        var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene };
+        try builder.build(r, ClipRect.FULL);
+    }
+    return scene;
+}
+
+// ── Tests ──────────────────────────────────────────────────────────
+
+const testing = std.testing;
+const layout_engine_mod = layout_mod;
+
+fn noopEmit(ctx: ?*anyopaque, msg: viewer_core_mod.OutMessage) void {
+    _ = ctx;
+    _ = msg;
+}
+
+fn makeNode(allocator: Allocator, id: u32, node_type: types.NodeType, props: types.NodeProps) !*RenderNode {
+    const node = try allocator.create(RenderNode);
+    node.* = RenderNode.init(allocator, id, node_type, props);
+    return node;
+}
+
+test "buildScene on a null root produces an empty scene with a resolved clear color" {
+    const a = testing.allocator;
+    var core = try ViewerCore.init(a, noopEmit, null);
+    defer core.deinit();
+    var atlas = try Atlas.build(a, 128);
+    defer atlas.deinit();
+
+    var scene = try buildScene(a, &core, null, &atlas);
+    defer scene.deinit();
+
+    const c = scene.counts();
+    try testing.expectEqual(@as(usize, 0), c.rects);
+    try testing.expectEqual(@as(usize, 0), c.glyphs);
+}
+
+test "buildScene emits one rect for a background box and glyph quads for its text child" {
+    const a = testing.allocator;
+    var core = try ViewerCore.init(a, noopEmit, null);
+    defer core.deinit();
+    var atlas = try Atlas.build(a, 128);
+    defer atlas.deinit();
+
+    var engine = layout_engine_mod.LayoutEngine.init(a);
+    defer engine.deinit();
+
+    const child = try makeNode(a, 2, .text, .{ .content = "Hi", .color = "#112233" });
+    var root = try makeNode(a, 1, .box, .{ .direction = .column, .background = "#ffffff" });
+    defer {
+        root.deinit();
+        a.destroy(root);
+    }
+    try root.addChild(child);
+
+    var result = try engine.layout(root, 100, 50);
+    result.deinit(a);
+
+    var scene = try buildScene(a, &core, root, &atlas);
+    defer scene.deinit();
+
+    const c = scene.counts();
+    try testing.expectEqual(@as(usize, 1), c.rects); // just the background
+    try testing.expectEqual(@as(usize, 2), c.glyphs); // 'H', 'i'
+}
+
+test "scroll node clips its children's primitives" {
+    const a = testing.allocator;
+    var core = try ViewerCore.init(a, noopEmit, null);
+    defer core.deinit();
+    var atlas = try Atlas.build(a, 128);
+    defer atlas.deinit();
+
+    var engine = layout_engine_mod.LayoutEngine.init(a);
+    defer engine.deinit();
+
+    const child = try makeNode(a, 2, .box, .{ .background = "#ff0000", .width = .{ .number = 500 }, .height = .{ .number = 10 } });
+    var root = try makeNode(a, 1, .scroll, .{ .width = .{ .number = 20 }, .height = .{ .number = 20 } });
+    defer {
+        root.deinit();
+        a.destroy(root);
+    }
+    try root.addChild(child);
+
+    var result = try engine.layout(root, 20, 20);
+    result.deinit(a);
+
+    var scene = try buildScene(a, &core, root, &atlas);
+    defer scene.deinit();
+
+    try testing.expectEqual(@as(usize, 1), scene.layers.items.len);
+    const r = scene.layers.items[0].rects.items[0];
+    // Clip must be intersected down to the scroll viewport, not left FULL.
+    try testing.expect(r.clip.x1 <= 20);
+    try testing.expect(r.clip.y1 <= 20);
+}
+
+test "bold text emits two offset glyph quads per character" {
+    const a = testing.allocator;
+    var core = try ViewerCore.init(a, noopEmit, null);
+    defer core.deinit();
+    var atlas = try Atlas.build(a, 128);
+    defer atlas.deinit();
+
+    var engine = layout_engine_mod.LayoutEngine.init(a);
+    defer engine.deinit();
+
+    var root = try makeNode(a, 1, .text, .{ .content = "A", .weight = .bold });
+    defer {
+        root.deinit();
+        a.destroy(root);
+    }
+    var result = try engine.layout(root, 40, 20);
+    result.deinit(a);
+
+    var scene = try buildScene(a, &core, root, &atlas);
+    defer scene.deinit();
+
+    try testing.expectEqual(@as(usize, 2), scene.counts().glyphs);
+    const g0 = scene.layers.items[0].glyphs.items[0];
+    const g1 = scene.layers.items[0].glyphs.items[1];
+    try testing.expectEqual(g0.y, g1.y);
+    try testing.expectEqual(g0.x + 1, g1.x);
+}

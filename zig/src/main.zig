@@ -29,6 +29,10 @@ pub const png = @import("viewer/png.zig");
 pub const paint = @import("viewer/paint.zig");
 pub const ansi_render = @import("viewer/ansi_render.zig");
 pub const source = @import("source/source.zig");
+pub const gpu_scene = @import("viewer/gpu/scene.zig");
+pub const gpu_atlas = @import("viewer/gpu/atlas.zig");
+pub const gpu_wgpu_native = @import("viewer/gpu/wgpu_native.zig");
+pub const gpu_wgpu_renderer = @import("viewer/gpu/wgpu_renderer.zig");
 
 // ── Convenience re-exports ─────────────────────────────────────────
 
@@ -106,6 +110,10 @@ test {
     _ = paint;
     _ = ansi_render;
     _ = source;
+    _ = gpu_scene;
+    _ = gpu_atlas;
+    _ = gpu_wgpu_native;
+    _ = gpu_wgpu_renderer;
     _ = @import("core/golden.zig");
     _ = @import("viewer/golden_pixels.zig");
 }

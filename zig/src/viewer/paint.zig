@@ -40,28 +40,36 @@ const RGBA = raster.RGBA;
 const ViewerCore = viewer_core_mod.ViewerCore;
 const TokenSlot = slots_mod.TokenSlot;
 
-const FALLBACK_SURFACE: RGBA = .{ .r = 255, .g = 255, .b = 255, .a = 1 };
-const FALLBACK_TEXT: RGBA = .{ .r = 20, .g = 20, .b = 20, .a = 1 };
-const FALLBACK_MUTED: RGBA = .{ .r = 130, .g = 130, .b = 130, .a = 1 };
-const FALLBACK_BORDER: RGBA = .{ .r = 160, .g = 160, .b = 160, .a = 1 };
+pub const FALLBACK_SURFACE: RGBA = .{ .r = 255, .g = 255, .b = 255, .a = 1 };
+pub const FALLBACK_TEXT: RGBA = .{ .r = 20, .g = 20, .b = 20, .a = 1 };
+pub const FALLBACK_MUTED: RGBA = .{ .r = 130, .g = 130, .b = 130, .a = 1 };
+pub const FALLBACK_BORDER: RGBA = .{ .r = 160, .g = 160, .b = 160, .a = 1 };
 
-const Ctx = struct {
+/// Shared per-paint resolution context: arena for scratch allocations plus
+/// the `ViewerCore` slot table. Exposed (`pub`) so `gpu/scene.zig` can reuse
+/// the exact same state/token/color-ref resolution — and, by walking the
+/// tree with the same helpers, the same node visiting order — as this CPU
+/// paint pass. The GPU scene builder is the "collect primitives" analogue
+/// of `paintNode` below; keeping this one canonical implementation means
+/// the two backends can't drift on *how* a color or state resolves, only on
+/// *where the result goes* (framebuffer pixels vs. scene primitives).
+pub const Ctx = struct {
     arena: Allocator,
     core: *ViewerCore,
 
-    fn statesFor(self: *Ctx, node: *const RenderNode) []const []const u8 {
+    pub fn statesFor(self: *Ctx, node: *const RenderNode) []const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         self.core.statesFor(node.id, node.props.states orelse &.{}, &out, self.arena) catch return &.{};
         return out.items;
     }
 
-    fn resolveToken(self: *Ctx, token: TokenSlot, states: []const []const u8) ?RGBA {
+    pub fn resolveToken(self: *Ctx, token: TokenSlot, states: []const []const u8) ?RGBA {
         const resolved = self.core.slots.resolve(self.arena, @intFromEnum(token), states) catch return null;
         if (resolved != .string) return null;
         return raster.toRGBA(resolved.string);
     }
 
-    fn resolveColorRef(self: *Ctx, ref: types.ColorRef, states: []const []const u8) ?RGBA {
+    pub fn resolveColorRef(self: *Ctx, ref: types.ColorRef, states: []const []const u8) ?RGBA {
         return switch (ref) {
             .literal => |s| raster.toRGBA(s),
             .slot => |slot| blk: {
@@ -124,14 +132,14 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     }
 }
 
-const RunStyle = struct { color: RGBA, bold: bool, underline: bool, strikethrough: bool };
+pub const RunStyle = struct { color: RGBA, bold: bool, underline: bool, strikethrough: bool };
 
 /// Style for one run, falling back to the node's own text props for
 /// anything the run doesn't override (mirrors ../../../src/viewer/native/
 /// viewer.ts's `runPaint`). Pass a zero-value `TextRun` for a node with
 /// no `runs` array — its `.color`/`.weight`/`.decoration` being null
 /// means "use node.props" exactly as if there were no per-run override.
-fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
+pub fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
     const states = ctx.statesFor(node);
     const color: ?RGBA = if (run.color) |cref|
         ctx.resolveColorRef(cref, states)
