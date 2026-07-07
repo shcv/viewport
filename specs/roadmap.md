@@ -525,9 +525,28 @@ in design-decisions.md, analysis in `specs/research/`:
    deflate — same pixels as TS, not byte-identical files), paint pass
    with per-run styling and determinism + golden-hash tests, grid-based
    ANSI renderer with 24-bit SGR, `zig build demo` renders a real PNG;
-   152 Zig tests green. Phase 4 is the GPU/wgpu + platform text-shaping
-   stack (the Zed-informed work) plus DEFINE→SlotTable unification and
-   cross-implementation pixel-parity testing.
+   152 Zig tests green. **Phase 4 (GPU + unification + parity) DONE
+   2026-07-07** except platform text shaping (deferred — it intersects
+   the text-layer-2 design question): (a) headless wgpu render path
+   (`zig/src/viewer/gpu/` — typed scene per the Zed model reusing the
+   CPU paint walk, shelf-packed R8 glyph atlas with color-by-multiply,
+   rect+glyph WGSL pipelines with instanced draws, offscreen render +
+   readback; wgpu-native v22.1.0.5 vendored headers + sha256-pinned
+   fetch script, runtime dlopen so builds never need the .so, tests
+   skip without an adapter) — GPU output is **byte-identical** to the
+   CPU paint path (`zig build demo` and `zig build gpu-demo` produce
+   the same PNG, verified on RADV); (b) DEFINE→SlotTable unification —
+   the Zig viewer has one slot store; SlotValue gained a `.cell`
+   variant mirroring TS, app DEFINEs enforce the ≥256 reserved range,
+   slot_count sources from the unified table; (c) cross-implementation
+   pixel-parity corpus (`tests/golden/pixels.json`, 8 scenes, raw RGBA)
+   verified by both TS (`tests/unit/golden-pixels.test.ts`) and Zig
+   (`golden_pixels.zig`) — TS and Zig matched byte-for-byte on first
+   attempt. 173 Zig tests green (GPU-active; 4 skip without one).
+   Remaining Zig work: platform text shaping (FreeType/HarfBuzz —
+   after text layer 2), subpixel glyph variants, SDF rounded corners,
+   windowed surface, wiring the GPU renderer into
+   `Viewer.render()`/`screenshot()`, and Zig CBOR (item 5).
 3. ~~Text model layer 1 (inline runs)~~ — **DONE 2026-07-06**:
    `TextRun` (`{text, color?, weight?, italic?, decoration?}`) as an
    additive `runs?: TextRun[]` on NodeProps (`content` stays canonical

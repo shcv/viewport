@@ -443,7 +443,7 @@ GPU-specific tests report `error.SkipZigTest` rather than failing (see
    profile) and point the Vulkan loader at it, keeping the whole chain on
    one consistent glibc:
    ```sh
-   GCC_LIB=$(dirname "$(guix build gcc:lib 2>/dev/null | tail -1)")/lib  # or: guix build gcc-toolchain -> find libgcc_s.so.1 under it
+   GCC_LIB=$(guix build gcc-toolchain | grep -v -e -debug -e -static | tail -1)/lib   # the main output has libgcc_s.so.1 (`gcc:lib` is not a buildable package name here)
    VK_LIB=$(guix build vulkan-loader | tail -1)/lib
    MESA=$(guix build mesa | tail -1)
    LD_LIBRARY_PATH="$GCC_LIB:$VK_LIB" VK_ICD_FILENAMES="$MESA/share/vulkan/icd.d/radeon_icd.x86_64.json" \
