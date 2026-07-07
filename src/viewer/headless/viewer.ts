@@ -28,6 +28,8 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
+import { textOf } from '../../core/text-runs.js';
+import { ViewerCore } from '../viewer-core.js';
 
 export class HeadlessViewer implements ViewerBackend {
   readonly name = 'Headless Viewer';
@@ -36,6 +38,11 @@ export class HeadlessViewer implements ViewerBackend {
   private messageHandlers: Array<(msg: ProtocolMessage) => void> = [];
   private metrics: InternalMetrics = createMetrics();
   private env: EnvInfo | null = null;
+
+  /** Slot/cell/state machinery (themes, expression cells, input cells). */
+  readonly core = new ViewerCore((msg) => {
+    for (const handler of this.messageHandlers) handler(msg);
+  });
 
   init(env: EnvInfo): void {
     this.env = env;
@@ -52,11 +59,18 @@ export class HeadlessViewer implements ViewerBackend {
       case MessageType.DEFINE: {
         const prev = this.tree.slotVersions.get(msg.slot);
         if (prev !== undefined && version > 0n && prev > version) break;
+        // Atomic validation (reserved ranges, expressions, DAG). On
+        // failure the core emits ERROR and the slot keeps its old value.
+        if (!this.core.handleDefine(msg)) break;
         this.tree.slots.set(msg.slot, msg.value);
         this.tree.slotVersions.set(msg.slot, version);
         this.metrics.slotCount = this.tree.slots.size;
         break;
       }
+
+      case MessageType.SUBSCRIBE:
+        this.core.handleSubscribe(msg);
+        break;
 
       case MessageType.TREE:
         setTreeRoot(this.tree, msg.root, version);
@@ -96,13 +110,6 @@ export class HeadlessViewer implements ViewerBackend {
         this.metrics.dataRowCount++;
         break;
       }
-
-      case MessageType.INPUT:
-        // Forward input to registered handlers
-        for (const handler of this.messageHandlers) {
-          handler(msg);
-        }
-        break;
 
       case MessageType.ENV:
         this.env = msg.env;
@@ -157,10 +164,9 @@ export class HeadlessViewer implements ViewerBackend {
   }
 
   sendInput(event: InputEvent): void {
-    const msg: ProtocolMessage = { type: MessageType.INPUT, event };
-    for (const handler of this.messageHandlers) {
-      handler(msg);
-    }
+    // Cell writes are the only event primitive: the event maps onto
+    // standard input-cell writes, and subscribed cells emit UPDATE.
+    this.core.processInputEvent(event);
   }
 
   onMessage(handler: (msg: ProtocolMessage) => void): void {
@@ -168,6 +174,7 @@ export class HeadlessViewer implements ViewerBackend {
   }
 
   destroy(): void {
+    this.core.dispose();
     this.messageHandlers = [];
     this.tree = createRenderTree();
     this.metrics = createMetrics();
@@ -191,7 +198,7 @@ export class HeadlessViewer implements ViewerBackend {
 
       switch (node.type) {
         case 'text':
-          lines.push(`${indent}${node.props.content ?? ''}`);
+          lines.push(`${indent}${textOf(node.props)}`);
           break;
         case 'box':
           lines.push(`${indent}[box${idStr} ${node.props.direction ?? 'col'}]`);

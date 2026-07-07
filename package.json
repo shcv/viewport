@@ -11,6 +11,8 @@
     "harness:bench": "tsx src/harness/cli.ts --benchmark",
     "harness:matrix": "tsx src/harness/cli.ts --matrix",
     "automation:demo": "tsx src/automation/demo.ts",
+    "slice": "tsx src/slice/run.ts",
+    "native:demo": "tsx src/viewer/native/demo.ts",
     "mcp": "tsx src/mcp-server/index.ts"
   },
   "dependencies": {

@@ -16,12 +16,18 @@ export enum MessageType {
   TREE = 0x02,
   PATCH = 0x03,
   DATA = 0x04,
+  /** RETIRED (input unification, 2026-07-06): 0x05 is reserved; apps
+   *  receive input only via UPDATE on subscribed cells. Kept for decode
+   *  tolerance until wire freeze. */
   INPUT = 0x05,
   ENV = 0x06,
   REGION = 0x07,
   AUDIO = 0x08,
   CANVAS = 0x09,
   SCHEMA = 0x0a,
+  ERROR = 0x0b,
+  UPDATE = 0x0c,
+  SUBSCRIBE = 0x0d,
 }
 
 export interface FrameHeader {
@@ -87,6 +93,26 @@ export interface ShadowStyle {
   color: string;
 }
 
+// ── Text runs (inline styled spans) ─────────────────────────────────
+//
+// Layer 1 of the text model (specs/design-decisions.md → Open Questions
+// → "Text layout model (pretext-level)" → Inline model). A text node's
+// `content: string` stays valid and canonical for plain text; `runs` is
+// an additive alternative for a single line that mixes styling — e.g. a
+// diff line with red/green segments, or a label + colored value. Styling
+// fields mirror the node-level text props they can override (`color`,
+// `weight`, `italic`, `decoration`) so a run only needs to state what
+// differs from the node's own styling.
+
+export interface TextRun {
+  text: string;
+  /** Color literal or slot ref, same grammar as NodeProps.color. */
+  color?: string | number;
+  weight?: 'normal' | 'bold' | 'light';
+  italic?: boolean;
+  decoration?: 'none' | 'underline' | 'strikethrough';
+}
+
 // ── VNode: the virtual node tree apps produce ──────────────────────
 
 export interface VNode {
@@ -95,6 +121,39 @@ export interface VNode {
   props: NodeProps;
   children?: VNode[];
   textAlt?: string; // override text projection
+}
+
+// ── Cell values (expressions, compound state values) ───────────────
+//
+// A slot may hold a *cell value*: a literal, an expression (active slot),
+// or a compound state-keyed value. See design-decisions.md → "Active slots"
+// and "Slot values: compound values and the state axis".
+//
+//   literal    — string | number | boolean
+//   expression — [opcode, ...args] s-expr tuple; ['ref', slot] references
+//                another slot. Opcodes are strings in the CBOR interim
+//                encoding; an integer opcode registry lands with the
+//                custom canonical format at wire freeze.
+//   compound   — { states: { stateKey: CellValue, ... } }. Key order is
+//                precedence; 'default' is the one-level fallback.
+
+export type Expr = [string, ...ExprArg[]];
+export type ExprArg = number | string | boolean | Expr;
+
+export interface CompoundValue {
+  states: Record<string, CellValue>;
+}
+
+export type CellValue = number | string | boolean | Expr | CompoundValue;
+
+/** True if a cell value is an expression tuple (vs a literal array — cells never hold plain arrays). */
+export function isExpr(v: CellValue): v is Expr {
+  return Array.isArray(v) && typeof v[0] === 'string';
+}
+
+/** True if a cell value is a compound (state-keyed) value. */
+export function isCompound(v: CellValue): v is CompoundValue {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && 'states' in v;
 }
 
 /**
@@ -132,6 +191,14 @@ export interface NodeProps {
 
   // Text
   content?: string;
+  /**
+   * Inline styled spans — an additive alternative to `content` for a
+   * single line that mixes styling (see TextRun). When present, `runs`
+   * is authoritative for a text node's content; `content` is ignored.
+   * Runs concatenate to plain text for projection purposes; per-run
+   * styling not set falls back to this node's own text props.
+   */
+  runs?: TextRun[];
   fontFamily?: 'proportional' | 'monospace';
   size?: number;
   weight?: 'normal' | 'bold' | 'light';
@@ -164,6 +231,14 @@ export interface NodeProps {
   // Interactive behaviors
   interactive?: 'clickable' | 'focusable';
   tabIndex?: number;
+
+  /**
+   * App-set state keys active on this node (e.g. 'selected', 'disabled',
+   * 'invalid'). Viewer-set states (hover, focus, pressed, …) are tracked
+   * by the viewer and merged at slot-resolution time; they never appear
+   * here. See core/slots.ts for the standard state vocabulary.
+   */
+  states?: string[];
 
   // Style slot reference
   style?: number; // slot ref
@@ -212,6 +287,16 @@ export interface SchemaSlot {
   columns: SchemaColumn[];
 }
 
+/**
+ * A cell slot: holds a CellValue — literal, expression (active slot), or
+ * compound state-keyed value. This is the slot kind behind theming tokens,
+ * derived cells, input cells, and preference cells.
+ */
+export interface CellSlot {
+  kind: 'cell';
+  value: CellValue;
+}
+
 export type SlotValue =
   | StyleSlot
   | ColorSlot
@@ -219,6 +304,7 @@ export type SlotValue =
   | TransitionSlot
   | TextSizeSlot
   | SchemaSlot
+  | CellSlot
   | { kind: string; [key: string]: unknown };
 
 // ── Schema ─────────────────────────────────────────────────────────
@@ -266,10 +352,19 @@ export interface DataMessage {
   row: unknown[] | Record<string, unknown>;
 }
 
+/**
+ * A viewer-side input event — the argument to ViewerBackend.sendInput()
+ * (automation, harness, real event sources). Since input unification
+ * (2026-07-06) this NEVER crosses the wire to the app: the viewer maps it
+ * onto standard input-cell writes and subscribed apps receive UPDATE.
+ */
 export interface InputEvent {
   target?: number;
   kind:
     | 'click'
+    | 'pointer_down'
+    | 'pointer_up'
+    | 'pointer_move'
     | 'hover'
     | 'focus'
     | 'blur'
@@ -279,15 +374,23 @@ export interface InputEvent {
     | 'canvas_key'
     | 'scroll';
   key?: string;
+  /** Key occurrence phase; default 'press'. Feeds the KEY cell's phase field. */
+  phase?: 'press' | 'repeat' | 'release';
   value?: string;
   x?: number;
   y?: number;
   button?: number;
+  /** Pressed-buttons bitmask for pointer events (bit 0 = primary). */
+  buttons?: number;
   action?: string;
   scrollTop?: number;
   scrollLeft?: number;
 }
 
+/**
+ * RETIRED wire message (input unification, 2026-07-06). Nothing emits
+ * INPUT anymore; the type remains for decode tolerance until wire freeze.
+ */
 export interface InputMessage {
   type: MessageType.INPUT;
   event: InputEvent;
@@ -295,9 +398,19 @@ export interface InputMessage {
 
 export interface EnvInfo {
   viewportVersion: number;
+  /**
+   * The unit the viewer's layout engine positions in: character cells for
+   * terminal viewers, density-independent logical pixels otherwise.
+   * displayWidth/Height are expressed in this unit. Default: 'px'.
+   */
+  sizeUnit?: 'cell' | 'px';
   displayWidth: number;
   displayHeight: number;
+  /** Device pixels per layout unit. */
   pixelDensity: number;
+  /** Physical dimensions in millimeters, when the viewer knows them. */
+  physicalWidthMm?: number;
+  physicalHeightMm?: number;
   gpu: boolean;
   gpuApi?: string;
   colorDepth: number;
@@ -317,6 +430,92 @@ export interface SchemaMessage {
   columns: SchemaColumn[];
 }
 
+// ── ERROR / UPDATE / SUBSCRIBE (handshake completion + event model) ─
+
+/**
+ * ERROR — reports a protocol-level failure to the peer. The primary
+ * near-term use is atomic DEFINE failure (expression-cell cycle or
+ * validation errors): the slot keeps its previous value and the viewer
+ * reports why. Codes are stable machine-readable strings.
+ */
+export interface ErrorMessage {
+  type: MessageType.ERROR;
+  /** Stable machine-readable code, e.g. 'define_cycle', 'define_invalid', 'slot_reserved'. */
+  code: string;
+  /** Human-readable detail. */
+  message: string;
+  /** The slot the error refers to, if any. */
+  slot?: number;
+  /** The node the error refers to, if any. */
+  node?: number;
+}
+
+/**
+ * A single cell write. Updates are discrete and ordered; an update fires
+ * on write (two clicks at the same position are two updates). `seq` is a
+ * per-cell monotonic occurrence counter — metadata distinct from the
+ * frame-header seq.
+ */
+export interface CellUpdate {
+  slot: number;
+  value: unknown;
+  seq: number;
+  /**
+   * Attach-on-occurrence snapshots: current values of the cells named in
+   * the subscription's `attach` list, keyed by slot, captured at write
+   * time. Pull semantics with zero polling — e.g. a click subscription
+   * attaching pointer-position gets the pointer state at click time.
+   */
+  attach?: Record<number, unknown>;
+}
+
+/**
+ * UPDATE — the viewer→app carrier for cell writes. Sent only for cells
+ * the app subscribed to. DEFINE remains app→viewer only; slot ranges
+ * determine write authority (see core/slots.ts).
+ */
+export interface UpdateMessage {
+  type: MessageType.UPDATE;
+  updates: CellUpdate[];
+}
+
+export interface Subscription {
+  slot: number;
+  /**
+   * Max delivery rate for continuous cells (leading + trailing throttle).
+   * Occurrence cells are never rate-limited or dropped.
+   */
+  maxRateHz?: number;
+  /**
+   * Trailing debounce for continuous cells: deliver only after the value
+   * has been quiet for this long (e.g. settled scroll position). Takes
+   * precedence over maxRateHz when both are set.
+   */
+  debounceMs?: number;
+  /**
+   * What a rate-bounded delivery carries: 'latest' (default) drops
+   * intermediate values; 'batch' delivers every value since the last
+   * tick, in order. Occurrence cells are implicitly batch.
+   */
+  coalesce?: 'latest' | 'batch';
+  /**
+   * Attach-on-occurrence: slots whose current values are snapshotted
+   * into each delivery's `attach` map (see CellUpdate.attach).
+   */
+  attach?: number[];
+}
+
+/**
+ * SUBSCRIBE — app→viewer: declare interest in viewer-owned cells (input
+ * cells, preference cells). The viewer answers preference subscriptions
+ * under user policy, and thereafter delivers writes as UPDATE messages.
+ */
+export interface SubscribeMessage {
+  type: MessageType.SUBSCRIBE;
+  subscriptions: Subscription[];
+  unsubscribe?: number[];
+}
+
 export type ProtocolMessage =
   | DefineMessage
   | TreeMessage
@@ -324,7 +523,10 @@ export type ProtocolMessage =
   | DataMessage
   | InputMessage
   | EnvMessage
-  | SchemaMessage;
+  | SchemaMessage
+  | ErrorMessage
+  | UpdateMessage
+  | SubscribeMessage;
 
 // ── Render tree (materialized state in viewer) ─────────────────────
 
@@ -462,11 +664,29 @@ export interface AppConnection {
   /** Emit a data record (positional array or dict). */
   emitData(schemaSlot: number, row: unknown[] | Record<string, unknown>): void;
 
-  /** Register input event handler. */
-  onInput(handler: (event: InputEvent) => void): void;
-
   /** Register resize handler. */
   onResize(handler: (width: number, height: number) => void): void;
+
+  /**
+   * Subscribe to viewer-owned cells (input cells 128–191, preference
+   * cells 192–255). Subscribing to a preference cell is the elicitation:
+   * the viewer answers under user policy. This is the ONLY way apps
+   * receive input (input unification, 2026-07-06): the legacy INPUT
+   * message is retired.
+   */
+  subscribe(cells: Array<number | Subscription>): void;
+
+  /** Register a handler for UPDATE cell writes from the viewer. */
+  onCellUpdate(handler: (update: CellUpdate) => void): void;
+
+  /** Register a handler for ERROR messages from the viewer. */
+  onError?(handler: (error: { code: string; message: string; slot?: number }) => void): void;
+
+  /** Register a handler for ENV messages (continuous advisory signal). */
+  onEnv?(handler: (env: EnvInfo) => void): void;
+
+  /** The most recent ENV received, if any. */
+  readonly env?: EnvInfo | null;
 
   /** Current viewport dimensions. */
   readonly width: number;

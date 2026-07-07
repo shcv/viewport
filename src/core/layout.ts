@@ -20,6 +20,7 @@
  */
 
 import type { RenderNode, RenderTree, ComputedLayout, NodeProps } from './types.js';
+import { textOf } from './text-runs.js';
 
 export interface LayoutConstraints {
   /** Available width for this subtree. */
@@ -339,7 +340,7 @@ function resolveSpacing(val: number | [number, number] | [number, number, number
 function estimateContentSize(node: RenderNode, isMainRow: boolean, parentW: number, parentH: number): number {
   switch (node.type) {
     case 'text': {
-      const content = node.props.content ?? '';
+      const content = textOf(node.props);
       if (isMainRow) {
         // Width: rough character estimate (8px per char)
         const maxLineLen = Math.max(...content.split('\n').map((l) => l.length), 1);

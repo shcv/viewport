@@ -4,3 +4,5 @@ dist/
 .vitest/
 coverage/
 snapshots/output/
+zig/.zig-cache/
+zig/zig-out/

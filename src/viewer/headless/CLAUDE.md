@@ -14,7 +14,8 @@ embeddable viewer implementations, see `viewer-zig/` and `viewer-go/`.
 
 ## Key Features
 
-- Processes all message types (DEFINE, TREE, PATCH, SCHEMA, DATA, INPUT, ENV)
+- Processes all message types (DEFINE, TREE, PATCH, SCHEMA, DATA, SUBSCRIBE, ENV)
+- Maps injected input events onto standard cell writes; subscribed cells emit UPDATE (the only app-facing input path)
 - Maintains indexed render tree for O(1) node lookup
 - Produces text projection using `../../core/text-projection.ts`
 - Tracks frame times, byte counts, node counts

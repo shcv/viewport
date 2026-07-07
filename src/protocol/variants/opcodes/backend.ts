@@ -26,6 +26,9 @@ const OP_DATA = 4;
 const OP_SCHEMA = 5;
 const OP_INPUT = 6;
 const OP_ENV = 7;
+const OP_ERROR = 8;
+const OP_UPDATE = 9;
+const OP_SUBSCRIBE = 10;
 
 // Property abbreviation map (encode direction: full → short)
 const ENCODE_ABBREV: Record<string, string> = {
@@ -36,7 +39,7 @@ const ENCODE_ABBREV: Record<string, string> = {
   shadow: 'sh', width: 'W', height: 'H', flex: 'f',
   minWidth: 'mW', minHeight: 'mH', maxWidth: 'MW', maxHeight: 'MH',
   fontFamily: 'ff', size: 'sz', weight: 'wt', color: 'cl',
-  decoration: 'dc', textAlign: 'ta', italic: 'it',
+  decoration: 'dc', textAlign: 'ta', italic: 'it', runs: 'rn',
   value: 'v', placeholder: 'ph', multiline: 'ml', disabled: 'di',
   virtualHeight: 'vH', virtualWidth: 'vW', scrollTop: 'sT',
   scrollLeft: 'sL', schema: 'sc', interactive: 'ia',
@@ -114,6 +117,29 @@ export class OpcodeBackend implements ProtocolBackend {
       case MessageType.ENV:
         return [OP_ENV, msg.env];
 
+      // Cell-carrier messages ride as raw positional tuples (no key
+      // abbreviation): cell values are open-shaped objects and this is
+      // the comparison variant, not the canonical encoding.
+      case MessageType.ERROR:
+        return [OP_ERROR, msg.code, msg.message, msg.slot ?? null, msg.node ?? null];
+
+      case MessageType.UPDATE:
+        return [OP_UPDATE, msg.updates.map((u) => [u.slot, u.value, u.seq, u.attach ?? null])];
+
+      case MessageType.SUBSCRIBE:
+        // Policy tuple: [slot, maxRateHz, debounceMs, coalesce, attach]
+        return [
+          OP_SUBSCRIBE,
+          msg.subscriptions.map((s) => [
+            s.slot,
+            s.maxRateHz ?? null,
+            s.debounceMs ?? null,
+            s.coalesce ?? null,
+            s.attach ?? null,
+          ]),
+          msg.unsubscribe ?? [],
+        ];
+
       default:
         return [msg.type, msg];
     }
@@ -167,6 +193,46 @@ export class OpcodeBackend implements ProtocolBackend {
           type: MessageType.ENV,
           env: tuple[1] as any,
         };
+
+      case OP_ERROR:
+        return {
+          type: MessageType.ERROR,
+          code: tuple[1] as string,
+          message: tuple[2] as string,
+          ...(tuple[3] !== null ? { slot: tuple[3] as number } : {}),
+          ...(tuple[4] !== null ? { node: tuple[4] as number } : {}),
+        };
+
+      case OP_UPDATE:
+        return {
+          type: MessageType.UPDATE,
+          updates: (tuple[1] as [number, unknown, number, Record<number, unknown> | null][]).map(
+            ([slot, value, seq, attach]) => ({
+              slot,
+              value,
+              seq,
+              ...(attach != null ? { attach } : {}),
+            }),
+          ),
+        };
+
+      case OP_SUBSCRIBE: {
+        const unsubscribe = tuple[2] as number[];
+        type SubTuple = [number, number | null, number | null, string | null, number[] | null];
+        return {
+          type: MessageType.SUBSCRIBE,
+          subscriptions: (tuple[1] as SubTuple[]).map(
+            ([slot, maxRateHz, debounceMs, coalesce, attach]) => ({
+              slot,
+              ...(maxRateHz != null ? { maxRateHz } : {}),
+              ...(debounceMs != null ? { debounceMs } : {}),
+              ...(coalesce != null ? { coalesce: coalesce as 'latest' | 'batch' } : {}),
+              ...(attach != null ? { attach } : {}),
+            }),
+          ),
+          ...(unsubscribe.length > 0 ? { unsubscribe } : {}),
+        };
+      }
 
       default:
         throw new Error(`Unknown opcode: ${op}`);

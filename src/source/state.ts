@@ -13,6 +13,15 @@
  *
  *   app mutations → pending (coalesced)
  *   flush()       → bundle messages → transport sends → update published
+ *
+ * Coalescing rules (correctness over compression):
+ *   - Patches are an ordered list. A pure `set` op merges into the most
+ *     recent op for the same target only when that op is itself a pure
+ *     `set`; structural ops (insert/remove/move/replace/remove-node) are
+ *     never merged and never reordered — including across targets.
+ *   - setTree() clears patches issued *before* it (obsoleted by the full
+ *     tree); patches issued *after* it in the same pending window are
+ *     preserved and flushed after the TREE message.
  */
 
 import type {
@@ -21,7 +30,7 @@ import type {
   PatchOp,
   SlotValue,
   SchemaColumn,
-  NodeProps,
+  Subscription,
 } from '../core/types.js';
 import { MessageType } from '../core/types.js';
 
@@ -39,16 +48,20 @@ export interface PublishedSnapshot {
 
 /** Pending operations accumulated since last flush. */
 interface PendingOps {
-  /** If set, a full tree replacement is pending (overrides any pending patches). */
+  /** If set, a full tree replacement is pending. */
   tree: VNode | null;
-  /** Accumulated patch ops, keyed by target ID for coalescing. */
-  patches: Map<number, PatchOp>;
+  /** Ordered patch ops (see coalescing rules above). */
+  patches: PatchOp[];
   /** Pending slot definitions, keyed by slot ID (last-write-wins). */
   slots: Map<number, SlotValue>;
   /** Pending schema definitions, keyed by slot ID (last-write-wins). */
   schemas: Map<number, SchemaColumn[]>;
   /** Pending data rows (not coalesced — order matters). */
   dataRows: Array<{ schemaSlot: number; row: unknown[] | Record<string, unknown> }>;
+  /** Pending cell subscriptions (last-write-wins per slot). */
+  subscriptions: Map<number, Subscription>;
+  /** Pending unsubscribes. */
+  unsubscribes: Set<number>;
   /** Whether there are any pending changes at all. */
   dirty: boolean;
 }
@@ -56,12 +69,25 @@ interface PendingOps {
 function createPending(): PendingOps {
   return {
     tree: null,
-    patches: new Map(),
+    patches: [],
     slots: new Map(),
     schemas: new Map(),
     dataRows: [],
+    subscriptions: new Map(),
+    unsubscribes: new Set(),
     dirty: false,
   };
+}
+
+function isPureSet(op: PatchOp): boolean {
+  return (
+    op.set !== undefined &&
+    !op.childrenInsert &&
+    !op.childrenRemove &&
+    !op.childrenMove &&
+    !op.remove &&
+    !op.replace
+  );
 }
 
 /**
@@ -77,30 +103,39 @@ export class SourceState {
   private pending: PendingOps = createPending();
 
   /**
-   * Set the full tree. Replaces any pending patches (a full tree
-   * makes individual patches obsolete).
+   * Set the full tree. Patches issued before this call are obsoleted by
+   * the full tree and dropped; patches issued after it are kept.
    */
   setTree(root: VNode): void {
     this.pending.tree = root;
-    // A full tree replacement makes pending patches irrelevant
-    this.pending.patches.clear();
+    this.pending.patches = [];
     this.pending.dirty = true;
   }
 
   /**
-   * Apply patch operations. If the same target has a pending patch,
-   * the new op's set properties are merged (last-write-wins per property).
-   * Non-set ops (insert, remove, move, replace) are not coalesced.
+   * Apply patch operations. Pure `set` ops merge into the most recent
+   * pending op for the same target when that op is also a pure `set`
+   * (last-write-wins per property). Structural ops are appended in order
+   * and never coalesced.
    */
   patch(ops: PatchOp[]): void {
     for (const op of ops) {
-      const existing = this.pending.patches.get(op.target);
-      if (existing && op.set && existing.set && !op.childrenInsert && !op.childrenRemove && !op.childrenMove && !op.remove && !op.replace) {
-        // Coalesce: merge set properties (last-write-wins per key)
-        existing.set = { ...existing.set, ...op.set };
+      // A pure set merges into the most recent op for the same target,
+      // but only when that op is itself a pure set — merging past a
+      // structural op would reorder effects on the node.
+      let mergeable: PatchOp | undefined;
+      if (isPureSet(op)) {
+        for (let i = this.pending.patches.length - 1; i >= 0; i--) {
+          if (this.pending.patches[i].target === op.target) {
+            mergeable = this.pending.patches[i];
+            break;
+          }
+        }
+      }
+      if (mergeable && isPureSet(mergeable)) {
+        mergeable.set = { ...mergeable.set, ...op.set };
       } else {
-        // Non-coalesceable or first patch for this target
-        this.pending.patches.set(op.target, { ...op });
+        this.pending.patches.push({ ...op });
       }
     }
     this.pending.dirty = true;
@@ -121,6 +156,24 @@ export class SourceState {
   /** Emit a data row. Data rows are not coalesced (order matters). */
   emitData(schemaSlot: number, row: unknown[] | Record<string, unknown>): void {
     this.pending.dataRows.push({ schemaSlot, row });
+    this.pending.dirty = true;
+  }
+
+  /** Subscribe to viewer-owned cells. */
+  subscribe(subs: Subscription[]): void {
+    for (const sub of subs) {
+      this.pending.subscriptions.set(sub.slot, sub);
+      this.pending.unsubscribes.delete(sub.slot);
+    }
+    this.pending.dirty = true;
+  }
+
+  /** Unsubscribe from viewer-owned cells. */
+  unsubscribe(slots: number[]): void {
+    for (const slot of slots) {
+      this.pending.unsubscribes.add(slot);
+      this.pending.subscriptions.delete(slot);
+    }
     this.pending.dirty = true;
   }
 
@@ -148,13 +201,25 @@ export class SourceState {
       this.published.schemas.set(slot, columns);
     }
 
-    // Full tree or patches (never both — setTree clears patches)
+    // Subscriptions (before tree: input on the first frame must not race
+    // an unsent subscription)
+    if (this.pending.subscriptions.size > 0 || this.pending.unsubscribes.size > 0) {
+      messages.push({
+        type: MessageType.SUBSCRIBE,
+        subscriptions: Array.from(this.pending.subscriptions.values()),
+        ...(this.pending.unsubscribes.size > 0
+          ? { unsubscribe: Array.from(this.pending.unsubscribes) }
+          : {}),
+      });
+    }
+
+    // Full tree, then any patches issued after it in this window
     if (this.pending.tree !== null) {
       messages.push({ type: MessageType.TREE, root: this.pending.tree });
       this.published.tree = this.pending.tree;
-    } else if (this.pending.patches.size > 0) {
-      const ops = Array.from(this.pending.patches.values());
-      messages.push({ type: MessageType.PATCH, ops });
+    }
+    if (this.pending.patches.length > 0) {
+      messages.push({ type: MessageType.PATCH, ops: this.pending.patches });
     }
 
     // Data rows (in order)

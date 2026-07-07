@@ -1,0 +1,36 @@
+#+TITLE: Golden-Vector Conformance Corpus
+
+Wire-format vectors shared by every Viewport implementation. Each
+implementation must reproduce these bytes exactly; the corpus is the
+cross-language contract that pins them to identical wire behavior.
+
+* Files
+
+- =frame-headers.json= :: 24-byte v2 frame headers. Fields: message
+  type, payload length, session, seq (session/seq as =0x=-prefixed hex
+  strings, since u64 exceeds JSON-safe integers) and the expected
+  24-byte header as lowercase hex.
+- =frames.json= :: Full frames (header + opaque payload bytes). The
+  payloads are arbitrary bytes, /not/ CBOR — canonical CBOR payload
+  vectors arrive with the encoder-hygiene work (=specs/roadmap.md= §4)
+  once the canonical encoder's round-trip defects are fixed. Pinning
+  payload bytes before that would freeze bugs.
+- =generate.ts= :: Deterministic generator; runs the TypeScript
+  reference implementation. Regenerate with
+  =npx tsx tests/golden/generate.ts=. Regeneration must be
+  byte-identical unless the wire format itself changes — that is a spec
+  decision recorded in =specs/protocol.md= and bumps =PROTOCOL_VERSION=.
+
+* Consumers
+
+- TypeScript: =tests/unit/golden-vectors.test.ts= (runs under =npm test=)
+- Zig: =zig/src/core/golden.zig= (runs under =zig build test=; the
+  corpus path is injected by =zig/build.zig= as the =golden_paths=
+  options module)
+- Go: not yet wired in — the Go implementation is still on the v1
+  8-byte header (see =specs/roadmap.md= §6)
+
+* Adding vectors
+
+Add cases to =generate.ts=, regenerate, and confirm both =npm test= and
+=cd zig && zig build test= stay green. Never hand-edit the JSON files.

@@ -9,31 +9,41 @@ This document records design decisions, their rationale, and current status.
 
 ## Settled Decisions
 
-These decisions are considered stable.
+These decisions are considered stable in **direction**. "Settled" does **not** mean
+"implemented": several settled items below have no working code or no concrete wire
+schema yet — notably canvas / WebGPU (protocol §8), audio (§9), declarative
+transitions, standard slots (0–127), and mosh-style remote state sync. Their direction
+is settled; the concrete protocol surface for those is tracked under Open Questions.
 
-### Wire format: CBOR with 24-byte binary frame header
+### Wire framing: 24-byte binary frame header
 
-**Decision:** CBOR (RFC 8949) as the payload encoding, with a fixed 24-byte binary
-frame header for fast dispatch, session identification, and message ordering.
+**Decision:** A fixed 24-byte binary frame header for fast dispatch, session
+identification, and message ordering, wrapping an encoded payload.
 
 **Header layout (v2):**
 ```
 magic(2) + version(1) + type(1) + length(4 LE) + session(8 LE) + seq(8 LE) = 24 bytes
 ```
 
-**Rationale:** CBOR is compact, self-describing, has libraries in every language, and
-handles integer-keyed maps naturally (useful for compact wire representation). The frame
-header enables dispatch without deserializing the payload. Zero-copy formats (Cap'n Proto,
-FlatBuffers) were rejected because data crosses trust boundaries and messages are small
-enough that verification cost dominates anyway.
+**Rationale:** The frame header enables dispatch, session routing, and per-node
+staleness checks without deserializing the payload. It was expanded from 8 to 24 bytes
+in v2 to add the session ID and sequence number; bytes 0-7 are identical to v1, keeping
+magic and length at the same offsets for backward-compatible frame scanning.
 
-The header was expanded from 8 to 24 bytes in v2 to add session ID and sequence number
-fields. Bytes 0-7 are identical to v1, keeping magic and length at the same offsets for
-backward-compatible frame scanning.
+**Version namespace:** There is a single protocol version, carried in the header
+version byte (currently **2**). The `VIEWPORT_VERSION` env var and the `ENV` message's
+`viewport_version` field report this same value. The mandatory baseline is not itself
+negotiated; optional richer behaviors are advertised as capabilities
+(`VIEWPORT_FEATURES` / `ENV` capability fields) that apps use only to decide whether to
+emit optional message types, always degrading gracefully.
 
-**Note:** The original design document referenced msgpack. CBOR was chosen during
-implementation for its RFC standardization and better integer-key support. All
-implementations use CBOR.
+**Payload encoding is a separate, now-open decision** — see *Payload encoding* under
+Open Questions. The header, message-type set, tree/patch model, and integer
+property-key scheme are all independent of the payload encoding. (Zero-copy formats
+such as Cap'n Proto and FlatBuffers were rejected early because data crosses trust
+boundaries and messages are small enough that verification cost dominates; msgpack was
+passed over in favor of CBOR during initial implementation. That evaluation is now
+being revisited.)
 
 ### Session framing: 64-bit session ID + 64-bit sequence number
 
@@ -54,7 +64,7 @@ transports or through proxies).
 - A viewer may have multiple sources connected simultaneously. The session ID lets it
   distinguish interleaved messages without additional framing or multiplexing.
 - The sequence number enables idempotent delivery and late-arrival discard.
-- Keeping session+seq in the fixed header (not in the CBOR payload) means the transport
+- Keeping session+seq in the fixed header (not in the encoded payload) means the transport
   layer can inspect them without deserializing the payload — useful for proxies, routers,
   and debugging tools.
 
@@ -147,6 +157,537 @@ no scripting runtime.
 rendering server. Latency compensation that requires app-specific logic is handled by
 the proxy pattern at the application layer (see below).
 
+### Rendering responsibility: reflow-only viewer, app/proxy owns structural adaptation
+
+**Decision:** A clear division of labor across the content → layout → pixels spectrum:
+
+- **The app owns** semantic content, tree structure, declared layout *intent*
+  (direction, flex, gap, align, min/max, wrap), and *content-amount* decisions
+  (how many rows to stream, whether to include a heavy panel).
+- **The viewer owns** turning that intent into geometry, fine reflow, rasterization,
+  and reporting size/capabilities.
+
+**Responsive adaptation is reflow-only.** The viewer adapts to size *automatically*
+only through its layout primitives (flex grow/shrink, wrap, min/max, scroll/clip —
+grid later). Any *structural* change (nav → overflow menu, column ↔ row, table ↔
+cards, pagination depth) is decided by the app, or by its local proxy for
+zero-latency adaptation over remote links. The viewer never evaluates conditional /
+breakpoint layout — that is the declarative-becomes-scripting slope already rejected
+for interaction (see *Latency compensation* and *Viewer identity*).
+
+**Rationale:** Keeps the viewer thin and free of a conditional-layout engine while
+still delivering real responsive behavior: common cases fall out of flexbox reflow,
+and hard cases live in app/proxy code that actually understands the app's semantics.
+Bounded viewer-side responsive primitives (e.g. grid auto-fit, a priority
+overflow-menu widget) are deliberately deferred — added only if building shows the
+app/proxy round-trip is genuinely too clumsy. **Starting point: reflow-only, and see
+how far it goes.**
+
+### Startup: optimistic, non-blocking; ENV is a continuous advisory signal
+
+**Decision:** An app renders its first TREE immediately on connect (using dimension
+hints from the `VIEWPORT` environment), without waiting for a handshake. The viewer
+sends `ENV` promptly on connect and thereafter whenever the environment changes
+(resize, capability change). `ENV` is *guaranteed but advisory*: it informs the app's
+content and structural decisions but never blocks rendering. It carries raw display
+facts — dimensions, density, capabilities; see *ENV size reporting* below for what is
+(and deliberately is not) on the wire.
+
+**Rationale:** Most of what an app emits — content, structure, layout intent — does
+not depend on the display size, so blocking first paint on `ENV` only adds latency
+and a failure mode (a slow or silent viewer). Making `ENV` a continuous stream folds
+resize into the same channel and reconciles the two prior spec sentences
+(transport.md §6.1 "viewer sends ENV, app sends TREE" and protocol.md §10 "not
+negotiation"): ENV is always delivered, never awaited. This resolves the startup
+*ordering*; error / version-mismatch / close semantics remain open below.
+
+### ENV size reporting: raw facts on the wire; size-class vocabulary in the spec, not the protocol
+
+**Decision (2026-07):** `ENV` reports raw display facts only:
+
+- **Size in layout units** — the units the viewer's layout engine positions in
+  (character cells for terminal viewers; density-independent "logical" pixels
+  otherwise), with the unit itself declared (`size_unit`).
+- **Pixel density** (device pixels per layout unit).
+- **Physical dimensions** (millimeters), optional, when the viewer knows them.
+  (Physical size still does not capture viewing distance; logical units remain the
+  practical approximation of apparent size.)
+- **Capabilities** (existing fields).
+
+There is **no size-class field on the wire.** The spec instead defines a
+*recommended, non-normative* derivation from raw dimensions to named per-axis
+classes (iOS-flavored vocabulary — e.g. `compact` / `regular` / `expanded` per width
+and height axis) as an SDK helper and shared design vocabulary for docs, test
+matrices, and tooling. Threshold values are SDK/documentation-level and will be
+pinned empirically as reflow work proceeds; they do not affect the wire freeze.
+
+**Resize cadence:** during continuous resize the viewer coalesces `ENV` sends (e.g.
+at most one per rendered frame); no protocol-level hysteresis is needed.
+
+**Rationale:**
+
+- A class deterministically derived from raw dimensions carries zero information
+  beyond them; any consumer (SDK, agent, proxy) can compute it locally from a
+  spec-defined formula. Keeping it off the wire avoids enshrining a taxonomy that
+  apps with different needs would have to work around — the goal is to keep the
+  web-learned parts that worked (a shared breakpoint vocabulary designers
+  understand) while dropping the rigidity.
+- Thrash-stability does not require a wire-level class: an app breakpoint predicate
+  over raw dimensions only flips when a threshold is crossed. Resize churn is a
+  *send-cadence* concern, handled by viewer-side coalescing.
+- Apps whose needs don't fit the standard classes simply read raw dimensions.
+
+**Rejected alternatives:**
+
+- *Size class as a wire field.* Redundant with raw dimensions — unless the viewer
+  deliberately diverges it (user "force compact", accessibility density), but that
+  is a presentation *preference*, a different fact from geometry; conflating the two
+  is a web media-query mistake not worth repeating. Preference handling is settled
+  under *Presentation authority* below: app-elicited, never ambient — and density is
+  typically a private viewer-side token substitution the app never sees at all.
+- *App-declared breakpoints registered with the viewer.* Negotiation-shaped,
+  requires per-app state in the viewer, and produces opaque bucket indices that
+  third-party consumers (agents, proxies) cannot interpret — hostile to the
+  tri-consumption wedge.
+- *Width-only single class (Material-style).* Ignores height; terminals and panes
+  are height-scarce in ways a width class misses. (Subsumed anyway: the recommended
+  derivation is per-axis, and it lives outside the wire.)
+
+### Presentation authority: cooperative theming via slots; no cascade, no viewer rewriting
+
+**Decision (2026-07):**
+
+- **Semantic tokens are viewer-populated standard slots (0–127).** The
+  standard-slot table (protocol.md §3.1) is the theming surface: the viewer's theme
+  populates standard tokens; apps opt into platform integration *per property* by
+  referencing them (`{background: @0}`), and keep full fidelity by writing literal
+  values. The standard token vocabulary will be derived from a survey of existing
+  apps and design systems (see Open Questions → *Presentation: remaining
+  sub-decisions*); the rest of the slot space stays open for app customization.
+- **Token values are viewer-private; substitution is local (2026-07-03).**
+  Standard-slot values are populated and resolved inside the viewer and never
+  cross the wire in either direction; `DEFINE` remains app→viewer only. Apps
+  reference tokens blindly (`{background: @0}`) the way terminal apps use the
+  16-color palette without ever seeing the user's RGB values — which is also what
+  makes per-slot user overrides invisible to apps and therefore risk-free, and
+  makes a theme change a local re-resolve + re-render, not wire traffic. Theming
+  is *private viewer-side constant substitution* — the user customizing their own
+  viewer, which no protocol could prevent and ours facilitates. Many apparent
+  "preferences" (font scale, density) collapse into this pattern: they are viewer
+  substitutions on text-size/spacing tokens, not information the app needs.
+- **Preferences are app-elicited, not ambient (2026-07-03; supersedes the earlier
+  "preferences block in ENV").** When an app genuinely plans to *act* on
+  preference information (color scheme to compute derived colors, reduced motion
+  to change behavior), it must request it explicitly, through the same
+  communication/input machinery the protocol uses elsewhere; the viewer answers
+  under user policy (answer from config, prompt, decline). No preference data
+  flows to an app that did not ask. Whether a small standard vocabulary of
+  elicitable preferences exists (so viewers can auto-answer and apps don't each
+  rebuild a dark-mode toggle) or elicitation stays fully app-defined is open —
+  see Open Questions → *Presentation: remaining sub-decisions*.
+- **User overrides are per-slot, at the user's own risk, with no cascade.** A user
+  (via their viewer) may override any slot — standard token or app-defined — as a
+  total, atomic substitution of that slot's value. No selectors, no specificity, no
+  blending. Overrides are therefore trackable per app, transclusions can't bleed
+  styling into other content, and provenance stays answerable: a node's styling is
+  its literal props plus its slot refs, and each slot's value is exactly one of
+  {app value, viewer theme, user override}.
+- **User influence has exactly two tiers, at different pipeline points
+  (2026-07-03).** (1) *Preferences* — selecting among modes the app offers
+  (light/dark, reduced motion; some standard, some app-specific), acting
+  *upstream* through the app via elicitation: they change what the app sends.
+  (2) *Direct overrides* — the per-slot value substitution above (the
+  user-stylesheet analog), acting *downstream* in the viewer at resolution time.
+  Because the tiers operate at different points — one is input to the app, the
+  other a substitution in the viewer — no priority negotiation between them is
+  possible: there is no cascade and no `!important` tug-of-war to referee; if
+  both are active they compose sequentially (app renders its mode, viewer
+  substitutes overridden slots). The reserved forced-accessibility mode is not a
+  third styling tier — it is the separately-specified bounded case, the only
+  mechanism ever permitted to touch literal values.
+- **The viewer never rewrites literal app-specified values.** Heuristic restyling
+  (Dark Reader / Chrome auto-dark) is rejected. A *bounded, user-invoked
+  forced-accessibility mode* (the `forced-colors` analog: spec-defined constrained
+  substitution, flagged in ENV, detectable by apps) is explicitly **reserved** as a
+  later accessibility item — apps may rely on any future override mode being
+  bounded and detectable, never heuristic.
+- **Defaults are app-specified; standard defaults are an explicit library, not
+  implicit viewer behavior.** The protocol defines only bare rendering semantics
+  for unstyled nodes (text renders in the environment default font; boxes lay out
+  by their layout props). There is no UA-stylesheet analog of opinionated implicit
+  defaults. Good-looking defaults come from an explicitly loaded standard library
+  (SDK level — e.g. the app-sdk component set) that itself references standard
+  tokens, so ecosystem themeability is nudged, not mandated.
+
+**Rationale:** This is the union of the theming mechanisms that actually worked —
+native toolkits' semantic tokens (apps using tokens get dark mode free) and the
+terminal's 16-color palette (the most successful user-theming system in developer
+tooling, broken only when truecolor let apps hard-code RGB past it) — while
+rejecting the ones that failed: CSS cascade origin negotiation (user stylesheets
+are dead; arbitrary co-styling of arbitrary content is combinatorially fragile) and
+heuristic recoloring of uncooperative apps. Because Viewport styling is flat with
+slot references and no cascade, override substitution is atomic — the
+combinatorial-interaction problem is structurally absent. Keeping token values
+viewer-private follows the terminal precedent a second time (apps never see the
+palette) and keeps the dataflow one-way: an ambient viewer→app preference push is
+browser-fingerprint surface, and most of what an app might read is a viewer-side
+substitute for a constant it never needed; explicit elicitation preserves the
+genuine uses while making them observable and consentable. The explicit-defaults
+stance learns from the web's UA-stylesheet mistake: bad implicit defaults that
+every serious app pays to reset (the reset/normalize.css industry).
+
+**Rejected alternatives:**
+
+- *Viewer override authority / heuristic restyling.* Auto-dark jank as a protocol
+  feature; apps could never trust their output.
+- *Pure app control, no theming.* Abandons dark mode, platform coherence, and the
+  terminal's most-loved feature; the demand returns as fragile external hacks.
+- *Cascade/origin levels for user styling.* The web's own failed mechanism for this
+  exact negotiation.
+- *Opinionated implicit viewer defaults (UA-stylesheet analog).* Bad defaults are
+  work to remember to override; defaults belong in an explicit, versioned library.
+- *Ambient preference/value push (ENV preferences block; viewer-sent DEFINE).*
+  Apps receive data most of them never use; every ambient field is fingerprint
+  surface; and a viewer-sent DEFINE muddies §2's message directions. Explicit
+  elicitation keeps the legitimate uses (derived colors, motion adaptation)
+  without the ambient flow.
+
+### Slot values: compound values and the state axis
+
+**Decision (2026-07-05):**
+
+- **The slot model stays flat** (`slot → value`); the state dimension lives in a
+  new **compound (k/v object) value kind**, not in the protocol core. A compound
+  slot value maps state keys to values: `{default: …, hover: …, my-state: …}`.
+  Nodes carry a set of active state keys; the viewer resolves a slot reference by
+  lookup against the node's states, falling back to `default`. That fallback is
+  the entire "cascade": one level, specified once.
+- **The state vocabulary is open, with a small standard set.** The ownership rule
+  makes this safe: *viewer-set* state bits (hover, focus, active/pressed,
+  backdrop/inactive-window) must come from the standard names — the viewer can
+  only set bits whose meaning it knows. *App-set* state bits (selected, disabled,
+  current-item, anything app-specific) are unrestricted, because the same party
+  defines and consumes the key. State support is opt-in per slot (most slots
+  never need a hover variant).
+- **Precedence is local: key order within the compound value.** When multiple
+  active states match, earlier keys win. The slot's author declares priority;
+  no global specificity system exists.
+
+**Rationale:** Viewer-side state resolution is required for zero-latency
+hover/focus feedback over remote connections (same principle as declarative
+transitions: app declares, viewer executes). The open vocabulary preserves
+simplicity and flexibility; the ownership rule preserves interop where it
+matters (users theme standard states; app-specific states were never themeable
+under atomic per-slot override anyway). Precedent: Qt's ColorGroup axis, the TUI
+suffix idiom (`.inactive`, `-current`), Fluent's opt-in state variants. The
+rejected shape is VS Code's per-component state-suffix sprawl (`role-state` role
+names invented independently, ~350 ungoverned tokens).
+
+**Consequences:** `text-disabled` and `selection` from the token survey
+reclassify as states (or accent-derived cells), not independent roles.
+
+### Active slots: pure expression cells
+
+**Decision (2026-07-05):**
+
+- **A slot may hold an expression instead of a literal** — a pure function of
+  other slots (spreadsheet cells / propagator style). The viewer evaluates and
+  re-evaluates on dependency change; dirty propagation extends the existing
+  dirty-tracking model (slot update → dependent cells → referencing nodes).
+- **Values only, never structure.** Cells compute slot values; they can never
+  produce tree nodes, children, visibility, or patches. This is the reflow-only
+  boundary applied to computation: viewer-side computation is presentational;
+  structure is the app's job. This line is what keeps cells from becoming
+  React-in-the-viewer / a second app-logic runtime.
+- **Pure and total by construction.** Expressions are a fixed, typed, versioned
+  opcode vocabulary (arithmetic, clamp, mix/lighten/darken/alpha,
+  contrast-against, conditional select — exact set open): no loops, no lambdas,
+  no I/O, no time, no environment beyond the slot table. Non-termination is
+  impossible; evaluation is deterministic and identical across viewer
+  implementations (golden vectors in the conformance corpus).
+- **Acyclicity is enforced at DEFINE time.** A DEFINE that would create a
+  dependency cycle **fails atomically** — the slot keeps its previous value —
+  and reports via the ERROR message (see Handshake completion) back to the app.
+  (Rejected: "cells may only reference lower slot numbers" — single-pass simple,
+  but couples a slot's stable identity to its topological position; adding a
+  dependency later would force renumbering, breaking existing references. SDKs
+  may still allocate in dependency order as a convention.)
+- **Standard derived cells ship in the reserved range.** `text-on-accent` becomes
+  an explicit standard expression (contrast-against accent), inspectable and
+  overridable — not spec prose about a contrast formula viewers implicitly share.
+  Overriding `accent` propagates to derived cells automatically; overriding the
+  cell pins it. Both are ordinary atomic slot substitutions.
+- **This settles the composition question** (Presentation: remaining
+  sub-decisions): app slots *can* reference standard tokens — an app theme
+  derived from the platform theme is just app cells referencing slots 0–127.
+
+**Rationale:** Styling systems keep independently reinventing exactly this —
+GTK3's `shade()`/`mix()`/`alpha()` over named colors, CSS `color-mix()` and
+relative color syntax, Radix's accent-derived focus/selection, Material's
+seed-derived tonal scales. A pull-based pure-function DAG *strengthens* the
+provenance invariant: dependencies are explicit, so "why is this value X" is a
+graph walk. Nothing is pushed; causes are always traceable. For tri-consumption,
+a derivation is strictly more semantic information than a precomputed value.
+
+**What of the browser's JS is being rejected, and what kept:** rejected —
+unbounded computation (termination/resource attacks), ambient authority and
+effects (the capability creep that turned a document viewer into an app
+platform), opacity (minified logic that defeats inspection), closures over
+hidden mutable state (invisible dataflow), and splitting app logic across the
+wire. Kept — cheap derivation of presentation values next to the display
+(latency), and user-space extensibility without protocol revisions.
+
+**Representation (settled 2026-07-05):** s-expressions — nested
+`[opcode, …args]` tuples in the canonical encoding grammar, so expressions
+decode with the same machinery as protocol messages and stay directly
+inspectable (provenance and tri-consumption both want derivations readable
+from the slot table). Stack bytecode was rejected as a wire form (opaque,
+needs a stack verifier, hostile to third-party consumers — viewers may compile
+tuples to bytecode internally; the spec defines semantics, not a VM). Source
+strings were rejected (parser in every viewer, canonicalization burden; SDKs
+provide human syntax and emit tuples). Structured values reuse the same
+grammar: maps with named children, slot-ID references for shared/DAG-shaped
+substructure — no separate tree machinery for slot values.
+
+**Open sub-decisions:** exact opcode vocabulary contents; indirect application
+of slot-held expressions (near-lambdas; an `apply` opcode is reserved but
+deferred); the color space for color math (naïve sRGB vs. oklch — CSS and GTK
+both retrofitted this); evaluation limits (expression depth, graph size —
+folds into the viewer resource-limit item).
+
+### Event model: cell updates are the only event primitive
+
+**Decision (2026-07-05):**
+
+- The protocol has exactly one event kind: **a cell (slot) updated**. App-side
+  "event handlers" are dependencies on cells the app subscribed to; there is no
+  separate JS-style named-event vocabulary at the protocol level. Input values
+  (cursor position, last click, key state) are accessible *as cells*.
+- **Updates are discrete and ordered.** An update fires on *write*, not on value
+  change (two clicks at the same position are two updates), and updates are
+  delivered in transport order — one ordered stream, so interleaving across
+  cells (typing vs. clicking) is globally preserved.
+- **Continuous quantities are debounced into discrete ticks.** Pointer position,
+  scroll, hover target update at a bounded, subscription-configurable rate
+  (e.g. at most once per rendered frame); occurrence-shaped cells (click,
+  keypress) update once per occurrence and are never coalesced. Coalescing is
+  per-cell *policy*; delivery semantics are uniform.
+- **Input cells are subscribed explicitly.** Viewer→app flow exists only for
+  cells the app subscribed to — an app that never asks for pointer position
+  never receives it. This is the same explicitness contract as elicited
+  preferences, and preference elicitation is expected to *be* a subscription to
+  a viewer-owned preference cell (leading candidate; surface open).
+
+**Rationale:** One mechanism unifies dataflow, subscriptions, and input, and it
+makes input *inspectable state* — an agent or test harness reads the same cells
+the app does (tri-consumption). The FRP failure mode this avoids: Elm abandoned
+continuous signals for discrete ordered messages, and this model *is* discrete
+ordered messages — cells here are not behaviors-with-time-semantics; the update
+is the event. Spreadsheet purity (cells) and interactive input (events) are
+reconciled by making the write the occurrence.
+
+**Consequences / open mechanics:** the carrier and occurrence-metadata shape
+are now settled and implemented — `SUBSCRIBE`/`UPDATE` with per-range
+direction rules and per-cell `seq` (see *Standard vocabularies + cell
+carrier* and protocol.md §6.0). Still open: text-input/IME beyond
+`text-commit` (live preedit needs a reverse-direction geometry query — a
+data-flow primitive the cell model lacks), focus routing across regions,
+occurrence timestamps, rate/backpressure policy for remote transports, and
+whether subscription suppresses the duplicate legacy INPUT delivery.
+
+### Authority boundary: single-app presentation; user-offered objects
+
+**Decision (2026-07-05):**
+
+- **All I/O and network connectivity belong to the app.** The viewer performs no
+  I/O on the app's behalf — it never reads the filesystem or opens connections.
+  The viewer's only outward flow is input the user chooses to provide.
+- **User-side resources enter by viewer-mediated offer.** Files, images, video
+  and similar objects reach the app only when the user explicitly offers them
+  through the viewer (the file-picker consent model — the browser's one
+  unambiguous success here), whether spontaneously or in answer to an app
+  request. This requires typed object/stream representations and
+  elicitation/request support — an open design area alongside §8/§9
+  (canvas/audio) transfer mechanics.
+- **There is no XSS analog.** A session is a single app's presentation layer;
+  compositing places sessions side by side but never blends environments —
+  slot tables, cell graphs, and state are strictly per-session. Within a
+  session, cells reading their own slot table is not ambient authority in the
+  dangerous sense: the reachable authority is the app's own presentation state
+  plus viewer-standard tokens, and nothing else is addressable.
+
+**Rationale:** This closes the remaining browser-JS hazard (ambient authority)
+structurally rather than by sandboxing effort: the dangerous capabilities
+(network from presentation logic, filesystem reach, cross-origin state) simply
+have no protocol surface. What remains is the genuinely necessary flow — the
+user handing an object to the app — and that gets an explicit, consent-shaped
+mechanism instead of an ambient one.
+
+**Open:** typed object vocabulary (file, image, media stream), transfer
+mechanics (in-frame blobs vs. out-of-band channels), the offer/request surface,
+and how it composes with the elicitation mechanism.
+
+### Standard vocabularies + cell carrier (adopted 2026-07-06, MVP build)
+
+The MVP build adopted the draft vocabularies from the two survey rounds
+(`specs/research/token-vocabulary-survey.org`, `vocabulary-proposals.org`) and
+settled the mechanics they needed. All of this is implemented in the TS
+reference (slot table, expression evaluator, viewer core, demo apps, e2e
+tests); normative tables live in protocol.md §2.1, §3.1–3.4, §6.0, §6.4.
+
+- **Slot-space layout:** 0–63 theme tokens / 64–127 standard non-color
+  (reserved) / 128–191 input cells / 192–255 preference cells / 256+ app
+  slots. Write authority follows from the range; an app DEFINE below 256
+  fails atomically with `ERROR(slot_reserved)`. (Supersedes the earlier
+  "apps own ≥128" sketch.)
+- **Token vocabulary:** Tier-1 seven roles (surface, surface-raised,
+  text-primary, text-secondary, border, accent, error) at slots 0–6; the
+  status quartet standardized as a group (warning/success/info join error at
+  7–9); `text-on-accent` and `focus-ring` as standard derived cells (10–11).
+  Tier 1 stays color-only; type-scale/radius/elevation are reserved range
+  64–127 pending the text-model and elevation threads. Naming rule: role/
+  intent, never appearance or hue guarantee.
+- **State vocabulary:** viewer-set {hover, focus, focus-visible, pressed,
+  window-active, dragged}; app-set {disabled, selected, current, checked,
+  expanded, invalid, toggled, indeterminate, required, busy, read-only}.
+  `disabled` is a suppressor (kills hover/pressed/focus-visible regardless of
+  key order); everything else resolves by compound key order. App states
+  travel in the node `states` prop via ordinary TREE/PATCH.
+- **Cell value grammar:** one slot kind `cell` holding literal | expression |
+  compound `{states: {...}}` (one level; nested compounds rejected). The
+  active-state context propagates through the entire resolution chain —
+  expression refs resolve under the referencing node's states.
+- **Opcode vocabulary:** the corpus-derived core set (see protocol.md §3.3).
+  OKLCH is the working space for all color math (HSL's muddy-gray mixing and
+  fake lightness are the documented defects to avoid); gamut mapping is
+  chroma-reduction binary search, not RGB clipping. No implicit coercion
+  (CEL-style). `if`/`and`/`or`/`select` are lazy so guards work.
+- **Invalid-sentinel semantics (was open):** any evaluation error produces a
+  propagating invalid; the slot resolves to its **last-good value for that
+  state context**, else null (render unstyled). Last-good over
+  declared-default because it needs no extra authoring surface and favors
+  visual continuity; the cache clears on theme swap so stale theme values
+  can't shadow the new resolution. Evaluation caps: depth 32, 512 ops.
+- **Contrast algorithm:** a named, swappable parameter (the CSS
+  `contrast-color()` hedge) — `wcag2` implemented and default; APCA/WCAG3
+  addable without touching expressions. (Resolves the contested item from
+  the survey in the direction it recommended.)
+- **Cell carrier (was open under Event model):** `SUBSCRIBE` (0x0D, app→
+  viewer) + `UPDATE` (0x0C, viewer→app) with per-range direction rules,
+  rather than making DEFINE bidirectional — slot ownership stays legible and
+  DEFINE stays app→viewer. Subscribing to a preference cell IS the
+  elicitation (answered immediately under user policy); subscribing to a
+  continuous input cell with a current value delivers that value at once.
+  Occurrence metadata: per-cell monotonic `seq` on every value; timestamps
+  deferred.
+- **Preference vocabulary:** standard cells color-scheme, reduced-motion,
+  contrast, forced-colors, reduced-transparency, bold-text, text-scale
+  (bucketed ordinal, never a raw float). Per-preference answer policy
+  (truthful/prompt/canonical-decline), not one global switch.
+- **ERROR message (0x0B):** codes `define_cycle`, `define_invalid`,
+  `slot_reserved`, `subscribe_invalid`; atomic DEFINE failure is the
+  flagship use. Version-mismatch and malformed-frame behavior remain open.
+- **Legacy INPUT:** ~~retained as a compatibility carrier … suppression
+  open~~ — superseded 2026-07-06 by *Input unification* (below):
+  subscriptions become the only app-facing input path and INPUT is retired,
+  resolving the dual-delivery question by removing the duplication.
+- **Terminal alpha compositing (found by the demo apps):** translucent slot
+  values (e.g. `set-alpha` accent tints) cannot render on a cell grid;
+  terminal-class viewers flatten alpha against the nearest ancestor
+  background at paint time. Recorded as viewer-class behavior, candidates
+  for the conformance corpus.
+
+### Input unification: subscriptions are the only input path (adopted 2026-07-06)
+
+**Decision (direction):** unify app-facing input on the cell/subscription
+model. Legacy `INPUT` is retired as the way apps receive input; every input
+signal apps consume is a subscribed cell delivered via `UPDATE`. The SDK
+makes the standard subscriptions trivial (e.g. an `onClick(node, fn)` helper
+subscribes the CLICK cell once and routes by target), so simple apps never
+see the machinery.
+
+**Rationale:** one well-tested primitive instead of two half-owned ones; the
+dual-delivery/double-handling question disappears by construction rather
+than by suppression policy; apps declare exactly what input they want, which
+is also what makes the cost model legible (an app that doesn't subscribe to
+pointer position never pays for it). The protocol is pre-freeze with no
+external apps, so a hard cutover beats a deprecation window.
+
+**Rejected alternatives:** per-cell suppression of the mirrored INPUT kinds
+(keeps two carriers alive forever, plus a normative cell↔kind mapping);
+global cells-only mode flag (all-or-nothing, kills incremental migration);
+documented dual delivery (bakes a dedupe footgun into the default path).
+
+**Mechanics settled and implemented 2026-07-06** (user confirmed the
+surface; see *Subscription surface* below): per-subscription policy
+(`maxRateHz` / `debounceMs` / `coalesce: latest|batch`),
+attach-on-occurrence for pull consumption, all former INPUT kinds mapped to
+existing cells, 0x05 reserved, canvas input deferred with canvas. The
+retirement is complete in the TS reference: no viewer emits INPUT, no
+connection delivers it, and all nine test apps are cell-driven via the SDK
+router (`cellInput(conn).onClick/onKey/onTextCommit/…`).
+
+**Performance stance** (see `specs/research/input-scaling.org` for the full
+analysis): the model avoids the per-widget-watcher failure mode by
+construction — input cells are global with a `target` field (subscription
+count is O(cell kinds), not O(widgets)); interaction styling
+(hover/pressed) resolves viewer-locally and never crosses the wire;
+subscription is explicit opt-in with viewer-enforced `maxRateHz`. The
+guiding principle: **high-frequency loops live inside the viewer** (hover,
+scroll, pan, drag, editing, animation); apps hear occurrences and
+rate-bounded samples. Committed follow-ups from the analysis: a cell
+profiler / dependency-graph observability surface, spatial-index
+hit-testing and incremental layout as viewer-internal scaling work, and
+camera-container + declarative-drag as the interactive primitives that keep
+Miro-class apps on the tree instead of the canvas escape hatch.
+
+### Input mechanics: pointer phases, hit-testing, deterministic native rendering (adopted 2026-07-06)
+
+The gap-closing session settled the input mechanics the state vocabulary
+needed and the rendering substrate that makes hit-testing possible. All
+implemented in the TS reference (ViewerCore, native pixel viewer, automation,
+MCP); normative text in protocol.md §3.4 and §6.2.
+
+- **Pointer phases:** three new INPUT kinds — `pointer_down`, `pointer_up`,
+  `pointer_move` — carrying a `buttons` bitmask. Chosen over (a) a single
+  `pointer` kind with an `action` field (canvas_pointer's shape; rejected
+  because phase drives viewer state machines, so it belongs in the dispatch
+  key) and (b) synthesizing phases from click (impossible — click is the
+  *output* of the press state machine, not its input).
+- **Click synthesis:** press released **on the same node** synthesizes
+  `click` (and the CLICK cell write); released elsewhere cancels. This is
+  the native-toolkit behavior everywhere (Win32, Cocoa, GTK, DOM), and it
+  makes `pressed` styling honest — the state users see tracks whether
+  release would activate.
+- **`pressed`:** viewer-set on pointer_down's target, cleared on pointer_up
+  anywhere. **`focus-visible`:** set iff focus is acquired while input
+  modality is `keyboard` (the CSS `:focus-visible` heuristic), cleared on
+  blur — implemented directly in ViewerCore rather than as a derived cell
+  over focus + input-modality (the §3.4 sketch); a derived-cell formulation
+  can replace it later without protocol change since the state name is the
+  contract, not the mechanism.
+- **Input modality:** tracked from the event stream (key → keyboard,
+  pointer/click → pointer); changes write the `input-modality` cell (136)
+  for subscribers. KEY cell values carry `phase: press|repeat|release`.
+- **Hit-testing:** viewers with real geometry resolve missing pointer-event
+  targets — deepest node containing the point in paint order, then nearest
+  interactive ancestor (`clickable`/`focusable`) for activation events.
+  `target` stays optional-not-removed on INPUT: geometry-free viewers
+  (headless, text projection) still need explicit targets, and app-supplied
+  targets stay authoritative when present.
+- **Deterministic native rendering (byte-stable golden images):** the
+  native pixel viewer (`src/viewer/native/`) uses an embedded bitmap font
+  and pure-CPU rasterization so identical trees render to identical bytes
+  across machines. This is a deliberate property, not a limitation: golden
+  PNG comparison in tests is exact (no perceptual-diff machinery), and the
+  viewer doubles as the conforming-reflow reference. Platform-font,
+  subpixel-AA rendering belongs to the Zig/GPU viewers, which will need
+  perceptual comparison.
+- **GPU acceleration is a viewer implementation detail**, not a protocol
+  feature: the layout/raster split keeps the rasterizer swappable, and a
+  wgpu backend belongs in the Zig standalone viewer. Orthogonal to the
+  deliberately-deferred WebGPU *capability* (canvas escape hatch).
+
 ### Canvas: WebGPU with vector 2D fallback
 
 **Decision:** WebGPU (WGSL shaders) for full GPU control, vector 2D command set for
@@ -201,6 +742,66 @@ layout per row. The display hints that matter (human_bytes, relative_time, etc.)
 already on the schema columns. Collapsing the two concepts removes a layer of
 indirection without losing functionality.
 
+### Text model layer 1: inline runs (adopted 2026-07-06)
+
+**Decision:** A text node's content is either a plain `content: string` (unchanged,
+canonical for uniformly-styled text) or an array of styled spans, `runs: TextRun[]` —
+additive and mutually exclusive; `runs` wins when both are present. Each run is
+`{text: string, color?, weight?, italic?, decoration?}`, reusing exactly the fields
+`NodeProps` already carries for whole-node text styling (`color` is the same
+literal-or-slot-ref grammar as `NodeProps.color`, so runs reuse the standard token
+vocabulary — see *Presentation authority* — instead of inventing a parallel one). A run
+states only what differs from its node's own styling; anything it omits falls back to
+the node's own text props.
+
+- **Wire encoding:** `runs` gets its own integer property key (`NodeKey.RUNS = 53`,
+  `src/core/prop-keys.ts`) in the canonical scheme, and rides as an ordinary
+  opaque array-of-objects value in the comparison variants (tree-patch spreads
+  props verbatim; slot-graph and opcodes pass unknown prop values through
+  unchanged). No per-field integer sub-schema inside a `TextRun` — the same
+  precedent as the existing `border`/`shadow` structured props (opaque past
+  their own top-level key). `PATCH {set: {runs: [...]}}` replaces the array
+  atomically, exactly like any other prop.
+- **Text projection:** a runs-node's projection is its runs' `text` fields
+  concatenated; styling drops, the same as any other node's projection is a
+  content-only view (§7) — adding styling markup there would break the
+  "clean copy-paste" purpose text projection exists for.
+- **Rendering:** wrapping and line layout are unchanged — they operate on the
+  joined plain text, and a run is *sliced* (not re-wrapped) at whatever
+  character offset a line boundary lands on, so a run never has to align to a
+  word or wrap boundary. The native pixel viewer paints each run in its own
+  resolved color/weight; the ANSI viewer applies the same per-run slicing to
+  its own (word-wrap-free) hard-line splitting. This is layer 1 — the inline
+  *model*, not new typesetting; line-breaking, justification, and text flow
+  remain open (layers 2–3 below).
+
+**Rejected alternatives:**
+
+- *`content: string | TextRun[]`* (a union on the existing field) — an additive
+  `runs?` field avoids a type-narrowing pass at every call site that assumes
+  `content` is a string (wrapping, projection, quality checks), and keeps
+  precedence explicit (`runs` wins) instead of blurring which form is
+  authoritative when both could be set.
+- *Per-run integer-keyed structured encoding* — deferred as premature: runs are
+  few per line (string-key overhead is noise at this scale), and freezing a
+  sub-schema before the paragraph/typesetting layer (layer 2) is designed risks
+  needing new fields (links, code spans, inline images) it didn't anticipate.
+- *Wrap-aware run boundaries* (forcing wrap points onto run boundaries) — an
+  implicit authoring constraint apps shouldn't have to satisfy; offset-based
+  slicing (`core/text-runs.ts` → `sliceRuns`) handles a run straddling a wrap
+  point without it.
+
+**Consequences:** git-log's diff pane and status-board's service rows (the two
+proving grounds) now use runs — the diff pane as one run per line, colored by
+its `+`/`-`/`@@` marker through the standard status tokens (never a literal
+color), and each service row collapsed from three separate text nodes into one
+text node with three runs (glyph, name, status), reading as one clean line in
+text projection instead of tab-joined fragments.
+
+This resolves layer 1 of *Text layout model (pretext-level)* below (moved from
+Open Questions); layers 2 (paragraph/typesetting) and 3 (text flow & linked
+regions) remain open there.
+
 ### Latency compensation: Application-layer proxy, not protocol/viewer concern
 
 **Decision:** Latency compensation beyond what the viewer handles natively (text editing,
@@ -238,6 +839,214 @@ built using the Viewport protocol, not a feature of the viewer.
 
 ## Open Questions
 
+> This list is intentionally expanded from earlier drafts, which undercounted the open
+> surface. These are the genuinely unresolved protocol decisions; they will be worked
+> one at a time toward a stable release. (This release milestone is distinct from the
+> wire *version* byte, which is already 2.)
+
+### Payload encoding (reopened)
+
+The payload encoding is **no longer settled.** CBOR (RFC 8949) is the current
+implementation choice, selected partly to get a canonical/deterministic wire form
+"for free." In practice CBOR does not reliably provide that:
+
+- "Canonical CBOR" is not one thing. RFC 7049 canonical, CTAP2 canonical, and
+  RFC 8949 §4.2 core-deterministic disagree — most visibly on map-key ordering
+  (bytewise vs length-first). Two conformant encoders can emit different bytes for the
+  same value.
+- Determinism is not enforced on decode. A decoder accepts non-canonical input, so
+  received bytes can't be assumed canonical and round-tripping doesn't re-canonicalize.
+- Floats, integers, tags, and indefinite-length items each admit multiple encodings
+  unless a strict profile forbids them, and libraries vary in what they emit/accept.
+
+**Resolved sub-question (2026-07-05):** canonical/deterministic encoding **is a
+hard requirement**, and the answer is **(c)** — full CBOR complexity is not needed
+and proper canonicalization is wanted. The custom format should be TLV-flavored
+and kept deliberately simple: one valid encoding per value by construction
+(fixed-width choices, defined map-key ordering, no indefinite lengths, no tags).
+A practical accelerant: the cross-language reality (Zig CBOR unimplemented, Go on
+string-keyed maps, both on the abandoned v1 header) means the realignment work in
+roadmap §6 would otherwise implement CBOR three times only to replace it.
+
+**Direction (2026-07, confirmed 2026-07-05):** The target is **(c) a custom canonical binary
+encoding** (unrelated to comparison variant "Protocol C", the CBOR opcode-tuple
+encoding in the table above) purpose-built for the tree/patch model and integer key
+scheme — it is
+canonical by construction (one encoding per value, no map-order ambiguity), a natural
+fit for the integer-keyed node/patch structures (avoiding CBOR's map-vs-object
+impedance), and it makes byte-equal cross-language golden vectors and frame signing
+straightforward. We are not committing to its concrete layout yet: the near-term build
+continues on CBOR so that the rest of the system (real transport, INPUT round-trip,
+tri-consumption slice) comes together and *informs* what the custom format actually
+needs — which message types and props are hot, how big frames get, what fields want
+stable ordering — before the layout is frozen.
+
+**Interim decision (2026-07):** Keep CBOR for now and rely on **tree-level**
+canonicalization only — canonical form is obtained by normalizing and hashing the
+*decoded* tree (as the harness already does for cross-variant equivalence), not by
+requiring deterministic wire bytes. This is sufficient for the near-term vertical slice
+(human render + text projection + agent drive), none of which needs byte-stable frames.
+Until the custom format lands, code must not assume equal trees produce equal bytes. The
+two known CBOR round-trip defects (nested-prop / dict-row `Map`-vs-object under
+`useMaps:true`, and silent drop of unregistered node props) are fixed as part of the
+near-term work; the unknown-field-passthrough policy chosen there should carry forward
+into the custom format (see *Extensibility & forward-compatibility* above).
+
+### Extensibility & forward-compatibility
+
+Unknown/future node props and message types need a defined policy. Today the encoder
+silently *drops* unregistered node props (yet preserves unknown slot-value keys — an
+inconsistency), and "unknown messages forwarded verbatim" (architecture §3.4) is
+undefined given every frame carries session/seq state. Decide: unknown-field
+passthrough, reserved vendor/experimental key and message-type ranges, and slot
+deletion (the reserved `OP_DEL`).
+
+### Handshake, negotiation, versioning, errors
+
+The startup *ordering* is settled — see *Startup: optimistic, non-blocking* under
+Settled Decisions — and the `ERROR` message type now exists (0x0B, with codes for
+atomic DEFINE/SUBSCRIBE failures; see *Standard vocabularies + cell carrier*).
+Still open: header decoders ignore the version byte, a malformed frame is an
+uncaught exception rather than an error path, and the version-mismatch behavior
+(reject vs route) and the baseline-mandatory + capability-advertisement
+negotiation model (see *Wire framing*) are unconfirmed.
+
+### Presentation: remaining sub-decisions
+
+The presentation-authority contract is settled, and the vocabularies are now
+**adopted and implemented** — see *Standard vocabularies + cell carrier*
+(tokens, states, opcodes, preferences, input cells, slot-range layout).
+Still open within the presentation surface:
+
+- **Tier semantics.** Is degrade behavior spec-defined per slot (what a
+  viewer without elevation/radius support does with Tier-2 tokens)? Becomes
+  concrete when slots 64–127 get assignments.
+- **Brand vs. accent** (*contested*, survey round 2): does a brand-sensitive
+  app get any brand-color escape hatch, or is uniformity-over-brand an
+  accepted tradeoff of the viewer-private token model? Needs a philosophical
+  decision, not a new slot.
+- **Region/context-scoped slot resolution** (*contested*): sidebar-style
+  chrome wanting `surface` to resolve differently per region. The
+  status-board demo composes this with app cells (SLOT_SIDEBAR_BG derived
+  from surface), which worked — evidence the app-composition answer may
+  suffice; not yet closed.
+- **Chart/data-viz color as a distinct kind** (array-valued slot or
+  generative `tone-at` opcode) — no concrete shape drafted.
+- **Elevation scale** as a standard derived cell family (expression over
+  surface parameterized by depth and the light/dark axis) — direction agreed
+  in round 2, not yet designed.
+
+### Text layout model (pretext-level)
+
+**Goal:** First-class, high-quality text layout — the level of chenglou's *pretext*
+(Knuth-Plass paragraph breaking, multi-column flow, obstacle-aware wrapping,
+width-tight sizing) rather than HTML/CSS's weak text flow, which is a long-standing
+complaint. Viewport should not inherit it. Build with this in mind from the start.
+
+**Key enabling insight (from pretext):** text measurement and layout is *pure
+computation*, not a DOM/measure round-trip. This fits the reflow-only boundary
+exactly (the viewer computes text geometry deterministically from declared intent)
+and it also lets the *app* run the same deterministic measurement to make
+content-amount decisions (how many rows fit, where to paginate) without a viewer
+round-trip.
+
+**Open design surface, three layers (worked as its own thread; layer 1 is the
+foundation):**
+
+1. **Inline model — resolved 2026-07-06.** ~~Replace the flat `text.content: string`
+   with a real inline-run model~~ — see *Text model layer 1: inline runs* above
+   (Resolved Decisions) and protocol.md §4.1a. Scope actually shipped: styled spans
+   (text + color/weight/italic/decoration). Links, code chips, and inline images are
+   not yet modeled — they need their own shape (an inline node reference? a run
+   `kind` discriminant?) and are left for a later pass, possibly alongside layer 2.
+2. **Paragraph / typesetting.** Declarative quality hints the viewer executes:
+   line-break algorithm (greedy vs Knuth-Plass), justification, hyphenation, hanging
+   punctuation / optical margins, widows/orphans.
+3. **Text flow & linked regions** (the specifically-flagged gap). A model for
+   declaring a *flow* of content separate from the ordered *regions* it fills, so
+   text flows from one container into the next (print/InDesign linked frames / the
+   abandoned CSS Regions). Candidate models: (a) named flows + region references
+   (content defined once, regions pull from it in order); (b) region continuation
+   chains (`continuesInto`); (c) single-node internal multi-column only (a subset,
+   no cross-node flow). True cross-region flow is wanted, so (a) leads; (c) is a
+   common special case of it.
+
+### Region / session management
+
+`REGION` (0x07) has no payload schema. Decide the operation set
+(split/resize/move/close/tab/detach/reattach/focus), each operation's direction, and —
+the hard part — whether the multi-app composite layout is viewer-internal or a
+protocol-level tree an app can read and manipulate.
+
+### Subscription surface: policy, attach, unification mechanics (settled 2026-07-06)
+
+Settled (user confirmed the shape) and implemented the same day; normative
+text in protocol.md §6.0. Moved here from Open Questions.
+
+- **Per-subscription policy:** `{slot, maxRateHz?, debounceMs?, coalesce?:
+  'latest'|'batch', attach?: [slots…]}`. `maxRateHz` is a leading+trailing
+  throttle; `debounceMs` is a trailing debounce and takes precedence when
+  both are set (they answer different questions: bounded stream vs settled
+  value); `coalesce` picks what a rate-bounded delivery carries — `latest`
+  (default) or the whole held `batch` in order. The **viewer** enforces
+  policy, so an app cannot demand an unbounded stream. Occurrence cells
+  ignore all of it: never rate-limited, dropped, or coalesced (the
+  event-model invariant).
+- **Push vs pull = attach-on-occurrence:** a subscription may declare
+  `attach: [slots…]`; each delivery snapshots those cells' current values
+  into `CellUpdate.attach` at write time. Pull consumption with zero
+  polling and no query round-trip (a click handler samples pointer
+  position at click time without a 60 Hz stream). Rejected: an app-side
+  "sample now" query primitive (adds a latency-bound round-trip for a
+  value the viewer already has at delivery time).
+- **Former INPUT kinds** map onto existing cells: click→131, key→132,
+  value_change→133 (text-commit), scroll→134, focus/blur→128. **Canvas
+  input** (`canvas_pointer`/`canvas_key`: high-rate, per-node, raw) is
+  deferred with the canvas subsystem — its carrier is decided there, not
+  pre-designed now.
+- **Type byte 0x05 reserved** (decode tolerance until wire freeze, never
+  emitted). InputEvent survives as the *viewer-side* event vocabulary
+  (`sendInput` for automation/platform sources), not a wire type.
+- **Viewer plumbing invariant:** input events always write their cells
+  (subscribed or not), so continuous cells hold current values and a late
+  subscriber gets the current state immediately at subscribe time.
+- **SDK:** `cellInput(conn)` router — `onClick`/`onKey`/`onTextCommit`/
+  `onScroll`/`onFocusChange`/`onPointerMove`/`onCell` with target-id and
+  key-name routing, lazy per-cell subscription, and policy passthrough —
+  so the standard subscriptions are one-liners and the easy path is the
+  correct one.
+
+### Focus / keyboard / input depth
+
+No wire message sets focus; "modal region" is undefined; keybinding precedence
+(viewer-standard slots vs app `DEFINE` keybinds vs OS), canvas `key` vs `canvas_key`
+routing, and IME composition-vs-commit semantics across the app/viewer boundary are all
+unspecified.
+
+### App-layer proxy surface
+
+The proxy-advertisement field (architecture §6.3) is undefined and currently described
+on the wrong message (`ENV` is viewer→app; a proxy URL is app-advertised). The
+predicted-vs-authoritative reconciliation also collides with per-node seq versioning
+and needs its own lane.
+
+### Viewer resource limits & trust boundary
+
+A "thin viewer" hosting multiple, possibly untrusted, apps needs enforced caps (node
+count, tree depth, slot count, DATA memory, patch rate) and inter-region isolation.
+Only transport-level auth is specified today.
+
+### Flow control & append-stream semantics
+
+No backpressure/flow-control for high-rate DATA/PATCH, and DATA currently uses a
+newer-version-wins gate on an append-only ordered stream (which drops rows under
+reorder). Define append semantics under loss/reorder for the mosh-style transport.
+
+### Tier 0 ANSI shim & Tier 1 framing
+
+The Tier 0 ANSI→render-tree mapping (cursor/grid/scrollback/attributes) and the Tier 1
+mixed plain-text + `VP`-frame stdout escaping/resync rules are unspecified.
+
 ### Interactive primitives
 
 Which interactive behaviors should be viewer-built-ins vs app-level?
@@ -246,7 +1055,20 @@ Current built-ins: clickable, focusable, input (text editing).
 
 Open questions:
 - Dropdown/select behavior: enough demand for a built-in?
-- Drag-and-drop: probably not for v1.
+- Drag-and-drop: probably not in the initial stable release. But
+  **declarative drag** is now the named candidate (2026-07-06, from the
+  scaling analysis): app marks a node draggable with constraints
+  (axis/bounds/snap); the viewer moves it locally, sets the `dragged`
+  state, and emits a drag-end occurrence with the final position. Zero
+  wire traffic during the gesture — the same shape as scroll, transitions,
+  and text editing. The pointer-phase machinery is its prerequisite (done).
+- **Camera / transform container** (2026-07-06, from the scaling
+  analysis): a pannable/zoomable 2D container where the viewer owns the
+  transform — the 2D sibling of `scroll`. Pan/zoom on a 10k-widget board
+  costs zero protocol messages; the app subscribes to a camera cell at a
+  coarse rate for virtualization/LOD. This is what keeps Miro-class apps
+  on the tree (tri-consumption intact) instead of the canvas escape hatch.
+  See `specs/research/input-scaling.org`.
 - Tooltips/popovers: viewer-rendered or app-rendered?
 
 ### Layout engine selection

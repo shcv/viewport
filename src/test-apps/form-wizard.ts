@@ -5,7 +5,7 @@
  * (step transitions), form state, validation feedback.
  */
 
-import { defineApp, box, text, column, row, input, clickable, separator } from '../app-sdk/index.js';
+import { defineApp, box, text, column, row, input, clickable, separator, cellInput } from '../app-sdk/index.js';
 import type { AppConnection } from '../core/types.js';
 
 const ID = {
@@ -258,62 +258,62 @@ export const formWizardApp = defineApp({
 
     buildTree();
 
-    conn.onInput((event) => {
-      if (event.kind === 'value_change') {
-        switch (event.target) {
-          case ID.S1_NAME_INPUT:
-            form.name = event.value ?? '';
-            break;
-          case ID.S1_EMAIL_INPUT:
-            form.email = event.value ?? '';
-            break;
+    const inputCells = cellInput(conn);
+
+    inputCells.onTextCommit((commit) => {
+      switch (commit.target) {
+        case ID.S1_NAME_INPUT:
+          form.name = commit.text;
+          break;
+        case ID.S1_EMAIL_INPUT:
+          form.email = commit.text;
+          break;
+      }
+    });
+
+    inputCells.onClick((click) => {
+      const t = click.target ?? 0;
+
+      // Navigation
+      if (t === ID.BACK_BTN || t === ID.BACK_LABEL) {
+        if (step > 0) { step--; buildTree(); }
+        return;
+      }
+      if (t === ID.NEXT_BTN || t === ID.NEXT_LABEL) {
+        if (step === 2) {
+          submitted = true;
+          buildTree();
+        } else if (validate()) {
+          step++;
+          buildTree();
+        } else {
+          buildTree(); // show errors
+        }
+        return;
+      }
+
+      // Role options
+      for (let i = 0; i < ROLES.length; i++) {
+        if (t === ID.S2_ROLE_OPTIONS + i) {
+          form.role = ROLES[i];
+          buildTree();
+          return;
         }
       }
 
-      if (event.kind === 'click') {
-        const t = event.target ?? 0;
-
-        // Navigation
-        if (t === ID.BACK_BTN || t === ID.BACK_LABEL) {
-          if (step > 0) { step--; buildTree(); }
-          return;
-        }
-        if (t === ID.NEXT_BTN || t === ID.NEXT_LABEL) {
-          if (step === 2) {
-            submitted = true;
-            buildTree();
-          } else if (validate()) {
-            step++;
-            buildTree();
-          } else {
-            buildTree(); // show errors
-          }
-          return;
-        }
-
-        // Role options
-        for (let i = 0; i < ROLES.length; i++) {
-          if (t === ID.S2_ROLE_OPTIONS + i) {
-            form.role = ROLES[i];
-            buildTree();
-            return;
-          }
-        }
-
-        // Theme options
-        for (let i = 0; i < THEMES.length; i++) {
-          if (t === ID.S2_THEME_OPTIONS + i) {
-            form.theme = THEMES[i];
-            buildTree();
-            return;
-          }
-        }
-
-        // Notifications toggle
-        if (t === ID.S2_NOTIFY_TOGGLE) {
-          form.notifications = !form.notifications;
+      // Theme options
+      for (let i = 0; i < THEMES.length; i++) {
+        if (t === ID.S2_THEME_OPTIONS + i) {
+          form.theme = THEMES[i];
           buildTree();
+          return;
         }
+      }
+
+      // Notifications toggle
+      if (t === ID.S2_NOTIFY_TOGGLE) {
+        form.notifications = !form.notifications;
+        buildTree();
       }
     });
 

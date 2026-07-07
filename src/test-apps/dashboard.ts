@@ -5,7 +5,7 @@
  * patching (simulated), canvas alt-text, nested boxes.
  */
 
-import { defineApp, box, text, column, row, separator, canvas } from '../app-sdk/index.js';
+import { defineApp, box, text, column, row, separator, canvas, cellInput } from '../app-sdk/index.js';
 import type { AppConnection } from '../core/types.js';
 
 const ID = {
@@ -265,40 +265,38 @@ export const dashboardApp = defineApp({
 
     buildTree();
 
-    // Simulate periodic updates via input events
-    conn.onInput((event) => {
-      if (event.kind === 'key' && event.key === 'r') {
-        // Simulate a data refresh with incremental patches
-        tickCount++;
-        const newCpu = 20 + Math.sin(tickCount * 0.3) * 30 + Math.random() * 10;
-        state.cpu = Math.max(0, Math.min(100, newCpu));
-        state.memory.used = 7 + Math.random() * 4;
-        state.network.up = Math.random() * 5;
-        state.network.down = Math.random() * 30;
+    // Simulate periodic updates via the KEY cell ('r' = data refresh)
+    cellInput(conn).onKey('r', () => {
+      // Simulate a data refresh with incremental patches
+      tickCount++;
+      const newCpu = 20 + Math.sin(tickCount * 0.3) * 30 + Math.random() * 10;
+      state.cpu = Math.max(0, Math.min(100, newCpu));
+      state.memory.used = 7 + Math.random() * 4;
+      state.network.up = Math.random() * 5;
+      state.network.down = Math.random() * 30;
 
-        // Patch only changed values instead of rebuilding
-        conn.patch([
-          { target: ID.CPU_VALUE, set: {
-            content: `${state.cpu.toFixed(1)}%`,
-            color: state.cpu > 80 ? '#f38ba8' : state.cpu > 50 ? '#f9e2af' : '#a6e3a1',
-          }},
-          { target: ID.CPU_GRAPH, set: {
-            altText: `CPU usage graph: ${state.cpu.toFixed(1)}%`,
-          }},
-          { target: ID.MEM_BAR_FILL, set: {
-            width: `${(state.memory.used / state.memory.total * 100).toFixed(1)}%`,
-          }},
-          { target: ID.MEM_VALUE, set: {
-            content: `${state.memory.used.toFixed(1)} / ${state.memory.total.toFixed(1)} GB`,
-          }},
-          { target: ID.NET_UP, set: {
-            content: `▲ ${state.network.up.toFixed(1)} MB/s`,
-          }},
-          { target: ID.NET_DOWN, set: {
-            content: `▼ ${state.network.down.toFixed(1)} MB/s`,
-          }},
-        ]);
-      }
+      // Patch only changed values instead of rebuilding
+      conn.patch([
+        { target: ID.CPU_VALUE, set: {
+          content: `${state.cpu.toFixed(1)}%`,
+          color: state.cpu > 80 ? '#f38ba8' : state.cpu > 50 ? '#f9e2af' : '#a6e3a1',
+        }},
+        { target: ID.CPU_GRAPH, set: {
+          altText: `CPU usage graph: ${state.cpu.toFixed(1)}%`,
+        }},
+        { target: ID.MEM_BAR_FILL, set: {
+          width: `${(state.memory.used / state.memory.total * 100).toFixed(1)}%`,
+        }},
+        { target: ID.MEM_VALUE, set: {
+          content: `${state.memory.used.toFixed(1)} / ${state.memory.total.toFixed(1)} GB`,
+        }},
+        { target: ID.NET_UP, set: {
+          content: `▲ ${state.network.up.toFixed(1)} MB/s`,
+        }},
+        { target: ID.NET_DOWN, set: {
+          content: `▼ ${state.network.down.toFixed(1)} MB/s`,
+        }},
+      ]);
     });
 
     return {};

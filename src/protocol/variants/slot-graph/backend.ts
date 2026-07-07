@@ -118,6 +118,33 @@ export class SlotGraphBackend implements ProtocolBackend {
       case MessageType.ENV:
         return [{ op: 'set', slot: -3, value: { kind: 'env', env: msg.env } }];
 
+      case MessageType.SUBSCRIBE:
+        return [{
+          op: 'set',
+          slot: -4,
+          value: {
+            kind: 'subscribe',
+            subscriptions: msg.subscriptions,
+            ...(msg.unsubscribe ? { unsubscribe: msg.unsubscribe } : {}),
+          },
+        }];
+
+      case MessageType.UPDATE:
+        return [{ op: 'set', slot: -5, value: { kind: 'update', updates: msg.updates } }];
+
+      case MessageType.ERROR:
+        return [{
+          op: 'set',
+          slot: -6,
+          value: {
+            kind: 'error',
+            code: msg.code,
+            message: msg.message,
+            ...(msg.slot !== undefined ? { slot: msg.slot } : {}),
+            ...(msg.node !== undefined ? { node: msg.node } : {}),
+          },
+        }];
+
       default:
         return [];
     }
@@ -165,6 +192,28 @@ export class SlotGraphBackend implements ProtocolBackend {
     if (specialOp?.slot === -3) {
       const v = specialOp.value as any;
       return { type: MessageType.ENV, env: v.env };
+    }
+    if (specialOp?.slot === -4) {
+      const v = specialOp.value as any;
+      return {
+        type: MessageType.SUBSCRIBE,
+        subscriptions: v.subscriptions,
+        ...(v.unsubscribe ? { unsubscribe: v.unsubscribe } : {}),
+      };
+    }
+    if (specialOp?.slot === -5) {
+      const v = specialOp.value as any;
+      return { type: MessageType.UPDATE, updates: v.updates };
+    }
+    if (specialOp?.slot === -6) {
+      const v = specialOp.value as any;
+      return {
+        type: MessageType.ERROR,
+        code: v.code,
+        message: v.message,
+        ...(v.slot !== undefined ? { slot: v.slot } : {}),
+        ...(v.node !== undefined ? { node: v.node } : {}),
+      };
     }
 
     // Check for root SET (indicates TREE message)

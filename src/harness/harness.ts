@@ -22,7 +22,7 @@ import type {
   ViewerMetrics,
   ScreenshotResult,
 } from '../core/types.js';
-import { MessageType } from '../core/types.js';
+import { MessageType, PROTOCOL_VERSION } from '../core/types.js';
 import { SourceState } from '../source/state.js';
 import { SourceConnection } from '../source/connection.js';
 
@@ -73,22 +73,22 @@ export class TestHarness {
     this.startTime = performance.now();
 
     // Initialize viewer
-    const env: EnvInfo = {
-      viewportVersion: 1,
-      displayWidth: this._width,
-      displayHeight: this._height,
-      pixelDensity: 2.0,
-      gpu: false,
-      colorDepth: 8,
-      remote: false,
-      latencyMs: 0,
-    };
+    const env = this.makeEnv();
     this.viewer.init(env);
 
-    // Wire viewer's outbound messages (INPUT events) to app
+    // Wire viewer's outbound messages to the app: UPDATE (cell writes
+    // for subscribed cells) and ERROR (protocol failures). Input reaches
+    // the app only through subscribed cells (input unification).
     this.viewer.onMessage((msg) => {
-      if (msg.type === MessageType.INPUT) {
-        this.connection?.deliverInput(msg.event);
+      switch (msg.type) {
+        case MessageType.UPDATE:
+          this.recordMessage('viewer-to-app', msg, 0, 0, 0, 0);
+          this.connection?.deliverUpdates(msg.updates);
+          break;
+        case MessageType.ERROR:
+          this.recordMessage('viewer-to-app', msg, 0, 0, 0, 0);
+          this.connection?.deliverError(msg);
+          break;
       }
     });
 
@@ -102,6 +102,9 @@ export class TestHarness {
     // Set up immediate flush: every mutation on the SourceState
     // is flushed synchronously through the encode→decode→viewer pipeline.
     this.setupImmediateFlush();
+
+    // ENV promptly on connect (guaranteed but advisory, never awaited).
+    this.connection.deliverEnv(env);
 
     // Start the app
     this.appInstance = this.app.create(this.connection);
@@ -117,19 +120,19 @@ export class TestHarness {
 
   /** Send an input event through the pipeline. */
   sendInput(event: InputEvent): void {
-    // Record as viewer-to-app message
-    const msg: ProtocolMessage = { type: MessageType.INPUT, event };
-    this.recordMessage('viewer-to-app', msg, 0, 0, 0, 0);
-
-    // Deliver to app's input handlers via the connection
-    this.connection?.deliverInput(event);
+    // Enter through the viewer, as a real user would: the viewer maps the
+    // event onto standard cell writes, and subscribed cells emit UPDATE
+    // (routed to the app by the onMessage wiring above).
+    this.viewer.sendInput(event);
   }
 
-  /** Resize the viewport. */
+  /** Resize the viewport. Resize is just another ENV message. */
   resize(width: number, height: number): void {
     this._width = width;
     this._height = height;
-    this.connection?.deliverResize(width, height);
+    const env = this.makeEnv();
+    this.viewer.processMessage({ type: MessageType.ENV, env });
+    this.connection?.deliverEnv(env);
   }
 
   /** Get the current render tree. */
@@ -198,6 +201,20 @@ export class TestHarness {
 
   // ── Internal ─────────────────────────────────────────────────
 
+  private makeEnv(): EnvInfo {
+    return {
+      viewportVersion: PROTOCOL_VERSION,
+      sizeUnit: 'px',
+      displayWidth: this._width,
+      displayHeight: this._height,
+      pixelDensity: 2.0,
+      gpu: false,
+      colorDepth: 24,
+      remote: false,
+      latencyMs: 0,
+    };
+  }
+
   /**
    * Set up immediate-flush mode: intercept SourceState mutations
    * so each one is flushed synchronously through the pipeline.
@@ -211,6 +228,8 @@ export class TestHarness {
     const origDefineSlot = state.defineSlot.bind(state);
     const origDefineSchema = state.defineSchema.bind(state);
     const origEmitData = state.emitData.bind(state);
+    const origSubscribe = state.subscribe.bind(state);
+    const origUnsubscribe = state.unsubscribe.bind(state);
 
     const doFlush = () => {
       const messages = state.flush();
@@ -224,6 +243,8 @@ export class TestHarness {
     state.defineSlot = (...args) => { origDefineSlot(...args); doFlush(); };
     state.defineSchema = (...args) => { origDefineSchema(...args); doFlush(); };
     state.emitData = (...args) => { origEmitData(...args); doFlush(); };
+    state.subscribe = (...args) => { origSubscribe(...args); doFlush(); };
+    state.unsubscribe = (...args) => { origUnsubscribe(...args); doFlush(); };
   }
 
   /** Encode → measure → decode → process pipeline. */

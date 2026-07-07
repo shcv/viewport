@@ -7,6 +7,7 @@
  */
 
 import type { RenderNode, RenderTree, SchemaColumn } from './types.js';
+import { textOf } from './text-runs.js';
 
 export interface TextProjectionOptions {
   /** Separator between box children. Defaults to '\n' for column, '\t' for row. */
@@ -49,7 +50,7 @@ export function projectNode(
 
   switch (node.type) {
     case 'text':
-      return indent + (node.props.content ?? '');
+      return indent + textOf(node.props);
 
     case 'box': {
       const dir = node.props.direction ?? 'column';

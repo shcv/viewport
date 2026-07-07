@@ -200,7 +200,7 @@ Platform: Windows only.
 
 #### `stdio:`
 
-Protocol messages on stdin/stdout. The app writes CBOR-framed messages to stdout
+Protocol messages on stdin/stdout. The app writes protocol-framed messages to stdout
 and reads input events from stdin. This is the Tier 1 mode from the architecture
 spec — structured output over the existing PTY connection.
 
@@ -347,7 +347,7 @@ provide metadata:
 
 | Variable | Value | Description |
 |----------|-------|-------------|
-| `VIEWPORT_VERSION` | `1` | Protocol version (always matches URI scheme version) |
+| `VIEWPORT_VERSION` | `2` | Wire protocol version (matches the frame-header version byte) |
 | `VIEWPORT_FEATURES` | `gpu,audio,canvas` | Comma-separated viewer capability flags |
 | `VIEWPORT_TEXT` | `/proc/self/fd/3` | Path to live text projection virtual file |
 | `VIEWPORT_SESSION` | `sess-a3f2` | Session identifier for reconnection |
@@ -355,8 +355,13 @@ provide metadata:
 These are **set by the viewer** (or the launching shell) when spawning the app. The
 app reads them but does not set them.
 
-`VIEWPORT_VERSION` allows future protocol versions to be negotiated. The app SDK
-checks this and falls back to compatible behavior if the viewer is older.
+`VIEWPORT_VERSION` is the wire protocol version — the same value carried in the
+frame-header version byte. The protocol has a single mandatory baseline that every
+viewer implements; `VIEWPORT_VERSION` lets an app detect a viewer speaking an
+incompatible major version and fail fast rather than mis-frame. It is *not* a
+semantic negotiation knob. Optional richer behaviors are advertised separately via
+`VIEWPORT_FEATURES` (below), which apps use only to decide whether to emit optional
+message types, always degrading gracefully when a capability is absent.
 
 `VIEWPORT_FEATURES` lets the app know viewer capabilities before connecting, so it
 can decide whether to emit canvas, audio, or other optional message types.
@@ -433,8 +438,12 @@ When the viewer launches an app:
 3. Viewer spawns the app process
 4. App SDK reads `VIEWPORT`, resolves the output mode
 5. If output mode is `viewer`: app connects to the transport endpoint
-6. Viewer sends `ENV` message with display dimensions, capabilities
-7. App sends initial `TREE` message
+6. App sends its initial `TREE` message immediately, using `VIEWPORT` env hints —
+   it does **not** wait for `ENV`
+7. Viewer sends `ENV` promptly on connect, and again on every environment change
+   (resize, capability change). `ENV` is a continuous advisory signal, never a
+   gate; there is no ordering guarantee between steps 6 and 7 (see
+   design-decisions.md → *Startup: optimistic, non-blocking*)
 8. Bidirectional protocol communication begins
 
 ### 6.2 App Self-Start (no viewer)
@@ -578,8 +587,9 @@ interface TransportConnection {
 }
 ```
 
-Messages are complete protocol frames (8-byte header + CBOR payload). The transport
-handles frame alignment over byte streams — callers always send/receive whole frames.
+Messages are complete protocol frames (24-byte header + encoded payload; see the
+protocol spec §1). The transport handles frame alignment over byte streams — callers
+always send/receive whole frames.
 
 #### TransportConnector (app side)
 
@@ -702,18 +712,18 @@ Stream-based transports (TCP, Unix socket, stdio, fd) carry a continuous byte
 stream. Protocol frames must be extracted from this stream:
 
 ```
-┌─────────────────────────────────────────────────────┐
-│ ... bytes ... │ VP │ v │ t │ len (4B LE) │ payload │ ...
-│               │ magic  │   │             │         │
-│               └────────────┴─────────────┴─────────┘
-│                     one complete frame
+┌────────────────────────────────────────────────────────────────────────┐
+│ .. │ VP │ v │ t │ len (4B LE) │ session (8B LE) │ seq (8B LE) │ payload │
+│    │ magic  │   │             │                 │             │         │
+│    └────────────┴─────────────┴─────────────────┴─────────────┴─────────┘
+│                    one complete frame (24-byte header + payload)
 ```
 
 The `FrameReader` accumulates incoming chunks and emits complete frames:
 
 1. Scan for magic bytes (`0x56 0x50` = 'VP')
 2. Read 4-byte LE payload length from header bytes 4-7
-3. Wait until `8 + length` bytes are available
+3. Wait until `24 + length` bytes are available
 4. Emit the complete frame (header + payload)
 
 Message-based transports (WebSocket, in-process) skip this — each message is
@@ -820,9 +830,9 @@ canvas in text mode, simplify layouts in ANSI mode).
 not decoded `ProtocolMessage` objects.
 
 **Rationale:** This keeps transports thin and independent of the protocol encoding.
-A transport doesn't need to understand CBOR, message types, or tree semantics —
-it just moves bytes. This means protocol variants (A/B/C) work over any transport
-without changes, and transport implementations stay small (< 200 lines each).
+A transport doesn't need to understand the payload encoding, message types, or tree
+semantics — it just moves bytes. This means any payload encoding works over any
+transport without changes, and transport implementations stay small (< 200 lines each).
 
 ### One connector/listener can handle multiple schemes
 

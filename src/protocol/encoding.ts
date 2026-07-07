@@ -42,6 +42,9 @@ const OP_DATA   = 4;  // DATA(schema?, row)
 const OP_SCHEMA = 5;  // SCHEMA(slot, columns)
 const OP_INPUT  = 6;  // INPUT(event)
 const OP_ENV    = 7;  // ENV(env)
+const OP_ERROR     = 8;   // ERROR(code, message, slot?, node?)
+const OP_UPDATE    = 9;   // UPDATE([[slot, value, seq, attach?], ...])
+const OP_SUBSCRIBE = 10;  // SUBSCRIBE([[slot, maxRateHz?, debounceMs?, coalesce?, attach?], ...], unsubscribe[])
 
 // ── Backend ────────────────────────────────────────────────────
 
@@ -102,6 +105,25 @@ export class CanonicalBackend implements ProtocolBackend {
 
       case MessageType.ENV:
         return [OP_ENV, msg.env];
+
+      case MessageType.ERROR:
+        return [OP_ERROR, msg.code, msg.message, msg.slot ?? null, msg.node ?? null];
+
+      case MessageType.UPDATE:
+        return [OP_UPDATE, msg.updates.map((u) => [u.slot, u.value, u.seq, u.attach ?? null])];
+
+      case MessageType.SUBSCRIBE:
+        return [
+          OP_SUBSCRIBE,
+          msg.subscriptions.map((s) => [
+            s.slot,
+            s.maxRateHz ?? null,
+            s.debounceMs ?? null,
+            s.coalesce ?? null,
+            s.attach ?? null,
+          ]),
+          msg.unsubscribe ?? [],
+        ];
 
       default:
         return [msg.type, msg];
@@ -268,6 +290,51 @@ export class CanonicalBackend implements ProtocolBackend {
           env: tuple[1] as any,
         };
 
+      case OP_ERROR:
+        return {
+          type: MessageType.ERROR,
+          code: tuple[1] as string,
+          message: tuple[2] as string,
+          ...(tuple[3] !== null ? { slot: tuple[3] as number } : {}),
+          ...(tuple[4] !== null ? { node: tuple[4] as number } : {}),
+        };
+
+      case OP_UPDATE:
+        return {
+          type: MessageType.UPDATE,
+          // Cell values are open-shaped objects; with useMaps they decode
+          // as Maps and must be converted back (part of the known useMaps
+          // round-trip defect surface — see roadmap encoder hygiene).
+          updates: (tuple[1] as [number, unknown, number, unknown][]).map(
+            ([slot, value, seq, attach]) => ({
+              slot,
+              value: mapsToObjects(value),
+              seq,
+              ...(attach != null
+                ? { attach: mapsToObjects(attach) as Record<number, unknown> }
+                : {}),
+            }),
+          ),
+        };
+
+      case OP_SUBSCRIBE: {
+        const unsubscribe = tuple[2] as number[];
+        type SubTuple = [number, number | null, number | null, string | null, number[] | null];
+        return {
+          type: MessageType.SUBSCRIBE,
+          subscriptions: (tuple[1] as SubTuple[]).map(
+            ([slot, maxRateHz, debounceMs, coalesce, attach]) => ({
+              slot,
+              ...(maxRateHz != null ? { maxRateHz } : {}),
+              ...(debounceMs != null ? { debounceMs } : {}),
+              ...(coalesce != null ? { coalesce: coalesce as 'latest' | 'batch' } : {}),
+              ...(attach != null ? { attach } : {}),
+            }),
+          ),
+          ...(unsubscribe.length > 0 ? { unsubscribe } : {}),
+        };
+      }
+
       default:
         throw new Error(`Unknown opcode: ${op}`);
     }
@@ -284,7 +351,12 @@ export class CanonicalBackend implements ProtocolBackend {
       if (key === NodeKey.ID || key === NodeKey.TYPE || key === NodeKey.CHILDREN || key === NodeKey.TEXT_ALT) continue;
       const propName = NODE_KEY_TO_PROP[key];
       if (propName) {
-        props[propName] = value;
+        // `runs` is an array of structured objects (TextRun); under
+        // useMaps:true these decode as Maps (the known nested-prop
+        // Map-vs-object defect — see design-decisions.md → Payload
+        // encoding). Convert just this prop rather than fixing the
+        // general defect, which is out of scope here.
+        props[propName] = propName === 'runs' ? mapsToObjects(value) : value;
       }
     }
 
@@ -306,7 +378,7 @@ export class CanonicalBackend implements ProtocolBackend {
       const set: Record<string, unknown> = {};
       for (const [key, value] of setMap) {
         const propName = NODE_KEY_TO_PROP[key];
-        if (propName) set[propName] = value;
+        if (propName) set[propName] = propName === 'runs' ? mapsToObjects(value) : value;
       }
       op.set = set;
     }
@@ -379,6 +451,17 @@ export class CanonicalBackend implements ProtocolBackend {
     }
     return val as any;
   }
+}
+
+/** Recursively convert cborg useMaps output back to plain objects. */
+function mapsToObjects(value: unknown): unknown {
+  if (value instanceof Map) {
+    const obj: Record<string, unknown> = {};
+    for (const [k, v] of value) obj[String(k)] = mapsToObjects(v);
+    return obj;
+  }
+  if (Array.isArray(value)) return value.map(mapsToObjects);
+  return value;
 }
 
 /** Create a new canonical encoding backend instance. */

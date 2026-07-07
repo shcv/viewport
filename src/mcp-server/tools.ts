@@ -9,8 +9,9 @@
 import type { AppFactory, InputEvent } from '../core/types.js';
 import { ALL_APPS } from '../test-apps/index.js';
 import { createTreePatchBackend } from '../protocol/variants/tree-patch/index.js';
-import { createHeadlessViewer } from '../viewer/headless/index.js';
+import { createNativeViewer } from '../viewer/native/index.js';
 import { ViewportPage, createPage } from '../automation/page.js';
+import { encodePng } from '../viewer/native/png.js';
 import { runQualityChecks } from '../harness/quality.js';
 import { summarizeMetrics } from '../harness/metrics.js';
 
@@ -25,7 +26,10 @@ export interface ToolDefinition {
 }
 
 export interface ToolResult {
-  content: Array<{ type: 'text'; text: string }>;
+  content: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; data: string; mimeType: string }
+  >;
   isError?: boolean;
 }
 
@@ -124,11 +128,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: 'viewport_screenshot',
-    description: 'Get a text-based screenshot (ANSI rendering) of the current app state.',
+    description: 'Get a screenshot of the current app state: a rendered PNG image by default, or the text projection with format "text".',
     inputSchema: {
       type: 'object',
       properties: {
         session: { type: 'string', description: 'Session ID' },
+        format: { type: 'string', enum: ['png', 'text'], description: 'Output format (default: png)' },
       },
       required: ['session'],
     },
@@ -202,7 +207,7 @@ export function handleToolCall(name: string, args: Record<string, unknown>): Too
       case 'viewport_find':
         return find(args.session as string, args.text as string, args.exact as boolean | undefined);
       case 'viewport_screenshot':
-        return screenshot(args.session as string);
+        return screenshot(args.session as string, args.format as string | undefined);
       case 'viewport_metrics':
         return getMetrics(args.session as string);
       case 'viewport_quality_check':
@@ -233,7 +238,7 @@ function loadApp(appName: string, width?: number, height?: number): ToolResult {
   if (!app) return error(`Unknown app: "${appName}". Available: ${Object.keys(ALL_APPS).join(', ')}`);
 
   const protocol = createTreePatchBackend();
-  const viewer = createHeadlessViewer();
+  const viewer = createNativeViewer();
   const page = createPage(app, protocol, viewer, { width, height });
 
   const sessionId = `s${nextSessionId++}`;
@@ -322,17 +327,29 @@ function find(sessionId: string, text: string, exact?: boolean): ToolResult {
   return ok(`Found ${matches.length} element(s) matching "${text}":\n${results}`);
 }
 
-function screenshot(sessionId: string): ToolResult {
+function screenshot(sessionId: string, format?: string): ToolResult {
   const page = getSession(sessionId);
   if (!page) return error(`Session not found: ${sessionId}`);
 
-  // Use synchronous screenshot data
   const tree = page.getTree();
   if (!tree.root) return ok('(empty)');
 
-  // Build a simple text rendering
-  const text = page.textContent();
-  return ok(`Screenshot (text projection):\n\n${text}`);
+  if (format === 'text') {
+    return ok(`Screenshot (text projection):\n\n${page.textContent()}`);
+  }
+
+  // Native viewer sessions render a real PNG through the layout engine.
+  const viewer = page.viewer as { framebuffer?: () => { width: number; height: number; data: Uint8ClampedArray } };
+  if (typeof viewer.framebuffer === 'function') {
+    const fb = viewer.framebuffer();
+    const png = encodePng(fb.width, fb.height, fb.data);
+    return {
+      content: [
+        { type: 'image', data: Buffer.from(png).toString('base64'), mimeType: 'image/png' },
+      ],
+    };
+  }
+  return ok(`Screenshot (text projection):\n\n${page.textContent()}`);
 }
 
 function getMetrics(sessionId: string): ToolResult {

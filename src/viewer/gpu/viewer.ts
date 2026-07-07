@@ -36,7 +36,9 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
+import { textOf } from '../../core/text-runs.js';
 import { computeLayout } from '../../core/layout.js';
+import { ViewerCore } from '../viewer-core.js';
 import type { GpuConfig, GpuCommand, NativeGpuBridge } from './types.js';
 
 const DEFAULT_CONFIG: GpuConfig = {
@@ -60,6 +62,10 @@ export class GpuViewer implements ViewerBackend {
   private nativeBridge: NativeGpuBridge | null;
   private dirty = false;
   private lastCommandList: GpuCommand[] = [];
+  /** Cell/subscription machinery: sendInput maps to cell writes → UPDATE. */
+  private core = new ViewerCore((msg) => {
+    for (const handler of this.messageHandlers) handler(msg);
+  });
 
   constructor(config?: Partial<GpuConfig>, nativeBridge?: NativeGpuBridge) {
     this.config = { ...DEFAULT_CONFIG, ...config };
@@ -80,6 +86,7 @@ export class GpuViewer implements ViewerBackend {
 
     switch (msg.type) {
       case MessageType.DEFINE: {
+        if (!this.core.handleDefine(msg)) break;
         const prev = this.tree.slotVersions.get(msg.slot);
         if (prev !== undefined && version > 0n && prev > version) break;
         this.tree.slots.set(msg.slot, msg.value);
@@ -88,6 +95,10 @@ export class GpuViewer implements ViewerBackend {
         this.dirty = true;
         break;
       }
+
+      case MessageType.SUBSCRIBE:
+        this.core.handleSubscribe(msg);
+        break;
 
       case MessageType.TREE:
         setTreeRoot(this.tree, msg.root, version);
@@ -129,12 +140,6 @@ export class GpuViewer implements ViewerBackend {
         this._metrics.dataRowCount++;
         break;
       }
-
-      case MessageType.INPUT:
-        for (const handler of this.messageHandlers) {
-          handler(msg);
-        }
-        break;
 
       case MessageType.ENV:
         this.env = msg.env;
@@ -230,10 +235,8 @@ export class GpuViewer implements ViewerBackend {
   }
 
   sendInput(event: InputEvent): void {
-    const msg: ProtocolMessage = { type: MessageType.INPUT, event };
-    for (const handler of this.messageHandlers) {
-      handler(msg);
-    }
+    this.core.processInputEvent(event);
+    this.dirty = true;
   }
 
   onMessage(handler: (msg: ProtocolMessage) => void): void {
@@ -241,6 +244,7 @@ export class GpuViewer implements ViewerBackend {
   }
 
   destroy(): void {
+    this.core.dispose();
     this.messageHandlers = [];
     this.tree = createRenderTree();
     this._metrics = createGpuMetrics();
@@ -347,7 +351,10 @@ export class GpuViewer implements ViewerBackend {
         commands.push({
           type: 'text',
           x, y,
-          text: node.props.content ?? '',
+          // Per-run color/weight is a native/DOM viewer capability today;
+          // the GPU command list carries the joined plain text (layer 1
+          // scope — see design-decisions.md → Text layout model).
+          text: textOf(node.props),
           color,
           sizePx: (node.props.size as number) ?? this.config.font.sizePx,
         });

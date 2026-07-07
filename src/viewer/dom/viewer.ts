@@ -29,6 +29,8 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
+import { textOf } from '../../core/text-runs.js';
+import { ViewerCore } from '../viewer-core.js';
 
 export class DomViewer implements ViewerBackend {
   readonly name = 'DOM Viewer';
@@ -37,6 +39,10 @@ export class DomViewer implements ViewerBackend {
   private messageHandlers: Array<(msg: ProtocolMessage) => void> = [];
   private _metrics: DomInternalMetrics = createDomMetrics();
   private env: EnvInfo | null = null;
+  /** Cell/subscription machinery: sendInput maps to cell writes → UPDATE. */
+  private core = new ViewerCore((msg) => {
+    for (const handler of this.messageHandlers) handler(msg);
+  });
 
   init(env: EnvInfo): void {
     this.env = env;
@@ -51,6 +57,7 @@ export class DomViewer implements ViewerBackend {
 
     switch (msg.type) {
       case MessageType.DEFINE: {
+        if (!this.core.handleDefine(msg)) break;
         const prev = this.tree.slotVersions.get(msg.slot);
         if (prev !== undefined && version > 0n && prev > version) break;
         this.tree.slots.set(msg.slot, msg.value);
@@ -58,6 +65,10 @@ export class DomViewer implements ViewerBackend {
         this._metrics.slotCount = this.tree.slots.size;
         break;
       }
+
+      case MessageType.SUBSCRIBE:
+        this.core.handleSubscribe(msg);
+        break;
 
       case MessageType.TREE:
         setTreeRoot(this.tree, msg.root, version);
@@ -97,12 +108,6 @@ export class DomViewer implements ViewerBackend {
         this._metrics.dataRowCount++;
         break;
       }
-
-      case MessageType.INPUT:
-        for (const handler of this.messageHandlers) {
-          handler(msg);
-        }
-        break;
 
       case MessageType.ENV:
         this.env = msg.env;
@@ -156,10 +161,7 @@ export class DomViewer implements ViewerBackend {
   }
 
   sendInput(event: InputEvent): void {
-    const msg: ProtocolMessage = { type: MessageType.INPUT, event };
-    for (const handler of this.messageHandlers) {
-      handler(msg);
-    }
+    this.core.processInputEvent(event);
   }
 
   onMessage(handler: (msg: ProtocolMessage) => void): void {
@@ -167,6 +169,7 @@ export class DomViewer implements ViewerBackend {
   }
 
   destroy(): void {
+    this.core.dispose();
     this.messageHandlers = [];
     this.tree = createRenderTree();
     this._metrics = createDomMetrics();
@@ -238,7 +241,15 @@ function renderNodeToHtml(node: RenderNode): string {
 
     case 'text': {
       const style = textStyle(node.props);
-      return `<span class="vp-text" ${dataAttr} style="${style}">${escapeHtml(node.props.content ?? '')}</span>`;
+      if (node.props.runs) {
+        // Each run's styling overrides the node's own text props only for
+        // the fields it actually sets (a run never widens what it omits).
+        const spans = node.props.runs
+          .map((run) => `<span style="${textStyle({ ...node.props, ...run })}">${escapeHtml(run.text)}</span>`)
+          .join('');
+        return `<span class="vp-text" ${dataAttr} style="${style}">${spans}</span>`;
+      }
+      return `<span class="vp-text" ${dataAttr} style="${style}">${escapeHtml(textOf(node.props))}</span>`;
     }
 
     case 'scroll': {

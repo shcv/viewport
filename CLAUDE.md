@@ -38,6 +38,10 @@ src/                              TypeScript implementation
 │   ├── tree.ts                   Render tree operations
 │   ├── text-projection.ts        Text projection engine
 │   ├── prop-keys.ts              Integer property key enums (canonical encoding)
+│   ├── slots.ts                  Slot-space layout + standard token/state/cell registries
+│   ├── color.ts                  OKLCH color math, gamut mapping, contrast (swappable algorithm)
+│   ├── expr.ts                   Expression-cell evaluator ([opcode, ...args] s-exprs)
+│   ├── slot-table.ts             SlotTable: DAG cells, compound states, themes, overrides
 │   └── transport*.ts             Transport interfaces and registry
 ├── source/                       Source-side local state library
 │   ├── state.ts                  SourceState: pending + published + flush
@@ -45,9 +49,12 @@ src/                              TypeScript implementation
 │   └── flush.ts                  Flush helpers (auto, idle, immediate)
 ├── viewer/                       Viewer implementations
 │   ├── state.ts                  ViewerState: dirty tracking
+│   ├── viewer-core.ts            Shared cell/state/theme machinery (ERROR, SUBSCRIBE/UPDATE)
+│   ├── env-coalesce.ts           ENV resize coalescing (leading + trailing throttle)
 │   ├── headless/                 Headless viewer (testing, CI)
 │   ├── dom/                      DOM viewer (HTML rendering)
 │   ├── ansi/                     ANSI terminal viewer
+│   ├── native/                   Native pixel viewer (flex layout, bitmap font, PNG, hit-testing)
 │   └── gpu/                      GPU viewer (wgpu-based)
 ├── protocol/                     Protocol encoding
 │   ├── encoding.ts               Canonical: integer-keyed CBOR opcode tuples
@@ -57,7 +64,7 @@ src/                              TypeScript implementation
 ├── automation/                   Playwright-style ViewportPage API
 ├── mcp-server/                   MCP interface for AI agent interaction
 ├── app-sdk/                      App framework (defineApp, components)
-└── test-apps/                    6 classic TUI test applications
+└── test-apps/                    Test applications (classic TUI patterns + MVP demos)
 
 zig/                              Zig implementation (primary standalone viewer)
 ├── src/
@@ -114,8 +121,11 @@ The two published states (source-side "what I've sent" and viewer-side
 
 ## Wire Format
 
-All protocol messages use **CBOR** (RFC 8949) as the payload encoding, wrapped in a
-24-byte binary frame header:
+All protocol messages currently use **CBOR** (RFC 8949) as the payload encoding,
+wrapped in a 24-byte binary frame header. The payload encoding is **under
+reconsideration** (long-term direction: a custom canonical binary format — see
+`specs/design-decisions.md` → Open Questions → *Payload encoding*); the header is
+independent of that choice:
 
 ```
 ┌─────────┬─────────┬────────┬─────────────┬──────────────┬──────────────┬──────────────────┐
@@ -126,12 +136,16 @@ All protocol messages use **CBOR** (RFC 8949) as the payload encoding, wrapped i
 
 ### Canonical Encoding
 
-The canonical wire encoding uses `[opcode, ...args]` CBOR tuples with integer
-property keys (defined in `src/core/prop-keys.ts`). CBOR encodes small integers
-(0-23) in a single byte, making this more compact than string keys.
+The intended canonical wire encoding uses `[opcode, ...args]` CBOR tuples with
+integer property keys (defined in `src/core/prop-keys.ts`). CBOR encodes small
+integers (0-23) in a single byte, making this more compact than string keys.
 
-Comparison variants (Protocol A: tree-patch, B: slot-graph, C: opcodes) are
-preserved under `src/protocol/variants/` for benchmarking.
+Note the current state honestly: `src/protocol/encoding.ts` is not yet wired in as
+the default — the harness, MCP server, automation, and vertical slice all run the
+comparison variants (Protocol A: tree-patch, B: slot-graph, C: opcodes, preserved
+under `src/protocol/variants/` for benchmarking), and the canonical encoder has
+known round-trip defects scheduled for the encoder-hygiene work (see
+`specs/roadmap.md` §4).
 
 ## Design Documents
 
@@ -141,6 +155,7 @@ Protocol specification, architecture, and design decisions are in `specs/`:
 - **`specs/architecture.md`** — System architecture, tiers, remote access, proxy pattern
 - **`specs/transport.md`** — VIEWPORT URI, transport interfaces, registry, viewer config
 - **`specs/design-decisions.md`** — What's settled, what's open, rationale
+- **`specs/roadmap.md`** — Design narrative, current status, and prioritized next steps (**start here**)
 
 The original monolithic design document is preserved as `viewport-design.md`.
 
@@ -148,12 +163,23 @@ The original monolithic design document is preserved as `viewport-design.md`.
 
 | App | Pattern | Key Protocol Features Exercised |
 |-----|---------|--------------------------------|
-| counter | Simple interactive | TREE, PATCH(set), INPUT(click, key) |
+| counter | Simple interactive | TREE, PATCH(set), CLICK/KEY cells |
 | file-browser | Scrollable list + data | SCHEMA, DATA, scroll, sorting |
 | dashboard | Multi-panel monitor | Complex flexbox, PATCH(multi), canvas |
-| table-view | Sortable/filterable table | INPUT(value_change), large TREE, sort |
-| form-wizard | Multi-step form | INPUT, conditional rendering, steps |
+| table-view | Sortable/filterable table | TEXT_COMMIT cell, large TREE, sort |
+| form-wizard | Multi-step form | TEXT_COMMIT/CLICK cells, conditional rendering, steps |
 | chat | Message list + input | PATCH(childrenInsert), scroll append |
+| status-board | Themed dashboard | Standard tokens, status quartet, compound states, derived cells |
+| settings-form | Cell-driven form | SUBSCRIBE/UPDATE, preference elicitation, invalid state |
+| git-log | Commit browser (slice) | ENV/resize structural adaptation, UPDATE round-trip |
+
+All apps consume input exclusively through cell subscriptions (input
+unification, 2026-07-06): the SDK router `cellInput(conn)` subscribes the
+standard input cells (`onClick`/`onKey`/`onTextCommit`/…) and routes UPDATE
+deliveries by target. The INPUT message is retired (0x05 reserved).
+Subscriptions carry per-subscription delivery policy (`maxRateHz`,
+`debounceMs`, `coalesce: latest|batch`) and `attach` snapshots — see
+`specs/protocol.md` §6.0.
 
 ## Interfaces
 
@@ -196,12 +222,24 @@ Playwright-style `ViewportPage` for programmatic testing:
 ```typescript
 import { createPage } from './src/automation/index.js';
 
-const page = createPage(counterApp, protocol, viewer);
+const page = createPage(counterApp);        // defaults: tree-patch protocol + native pixel viewer
 page.expectText('Count: 0');
 await page.click(page.getByText('+'));
 page.expectText('Count: 1');
+
+// Pixel-level testing (native viewer renders deterministically — byte-stable PNGs)
+page.screenshot({ path: 'counter.png' });          // write a PNG
+page.expectScreenshot('goldens/counter.png');      // golden-image comparison
+                                                   // (creates golden if missing;
+                                                   //  writes .actual.png on mismatch)
+await page.clickAt(50, 24);                        // coordinate click via hit-testing
+const rect = page.layout(page.getByText('+'));     // computed layout rect
+page.setTheme('dark');
 page.close();
 ```
+
+The explicit form `createPage(app, protocol, viewer)` still works for
+protocol/viewer matrix testing.
 
 ## MCP Server
 
@@ -216,6 +254,24 @@ Available tools: `viewport_list_apps`, `viewport_load_app`, `viewport_get_tree`,
 `viewport_find`, `viewport_screenshot`, `viewport_metrics`, `viewport_quality_check`,
 `viewport_resize`, `viewport_close`.
 
+Sessions run the native pixel viewer; `viewport_screenshot` returns a real PNG
+(base64 image content) by default, or the text projection with `format: "text"`.
+
+## Native Pixel Viewer
+
+`src/viewer/native/` renders the tree to an RGBA framebuffer with no terminal,
+DOM, or GPU dependency: real flex layout (grow/shrink, min-content floor,
+justify/align, word wrap), embedded bitmap font, state-resolved token colors,
+zero-dependency PNG encoder. Rendering is **byte-deterministic**, which is what
+makes golden-image testing exact. It is also the hit-testing reference: pointer
+coordinates resolve to nodes, so `clickAt(x, y)` needs no node references.
+
+```bash
+npx tsx src/viewer/native/demo.ts out/    # render demo apps to PNGs
+```
+
+See `src/viewer/native/CLAUDE.md` for details.
+
 ## Developing
 
 ### Adding a new viewer (TypeScript)
@@ -228,9 +284,14 @@ Available tools: `viewport_list_apps`, `viewport_load_app`, `viewport_get_tree`,
 ### Adding a native implementation
 
 Each language directory (`zig/`, `go/`) has its own `CLAUDE.md` with
-language-specific instructions. All implementations share:
+language-specific instructions. All implementations are meant to share:
 
-- Same wire format (24-byte header + CBOR payload)
+- Same wire format (24-byte header + CBOR payload) — **partially true**: Zig is
+  aligned to the 24-byte v2 header and verified against the golden-vector corpus
+  in `tests/golden/` (2026-07-06), but its CBOR is unimplemented; Go is still on
+  the abandoned v1 8-byte header with string-keyed CBOR maps (realignment
+  scheduled, see `specs/roadmap.md` §6). Canonical CBOR payload vectors arrive
+  with encoder hygiene (`specs/roadmap.md` §4).
 - Same tree operations (set tree, apply patches, walk, find)
 - Same text projection rules
 - Same local state model (source + viewer)

@@ -12,6 +12,8 @@ import { dashboardApp } from './dashboard.js';
 import { tableViewApp } from './table-view.js';
 import { formWizardApp } from './form-wizard.js';
 import { chatApp } from './chat.js';
+import { statusBoard } from './status-board.js';
+import { settingsFormApp } from './settings-form.js';
 
 export { counterApp } from './counter.js';
 export { fileBrowserApp } from './file-browser.js';
@@ -19,6 +21,8 @@ export { dashboardApp } from './dashboard.js';
 export { tableViewApp } from './table-view.js';
 export { formWizardApp } from './form-wizard.js';
 export { chatApp } from './chat.js';
+export { statusBoardApp, statusBoard } from './status-board.js';
+export { settingsFormApp } from './settings-form.js';
 
 /** All test apps in the suite, keyed by name. */
 export const ALL_APPS: Record<string, AppFactory> = {
@@ -28,6 +32,8 @@ export const ALL_APPS: Record<string, AppFactory> = {
   'table-view': tableViewApp,
   'form-wizard': formWizardApp,
   chat: chatApp,
+  'status-board': statusBoard,
+  'settings-form': settingsFormApp,
 };
 
 /** App names in a stable order. */

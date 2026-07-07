@@ -6,6 +6,7 @@
  */
 
 import type { RenderTree, RenderNode, VNode, PatchOp, NodeProps } from './types.js';
+import { textOf } from './text-runs.js';
 
 /** Create an empty render tree. */
 export function createRenderTree(): RenderTree {
@@ -216,7 +217,7 @@ export function findNodes(root: RenderNode | null, predicate: (node: RenderNode)
 
 /** Find a single node by text content. */
 export function findByText(root: RenderNode | null, text: string): RenderNode | null {
-  const results = findNodes(root, (n) => n.type === 'text' && n.props.content === text);
+  const results = findNodes(root, (n) => n.type === 'text' && textOf(n.props) === text);
   return results[0] ?? null;
 }
 

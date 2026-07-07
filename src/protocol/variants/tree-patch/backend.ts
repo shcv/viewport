@@ -97,6 +97,23 @@ export class TreePatchBackend implements ProtocolBackend {
       case MT.SCHEMA:
         return { slot: msg.slot, columns: msg.columns };
 
+      case MT.ERROR:
+        return {
+          code: msg.code,
+          message: msg.message,
+          ...(msg.slot !== undefined ? { slot: msg.slot } : {}),
+          ...(msg.node !== undefined ? { node: msg.node } : {}),
+        };
+
+      case MT.UPDATE:
+        return { updates: msg.updates };
+
+      case MT.SUBSCRIBE:
+        return {
+          subscriptions: msg.subscriptions,
+          ...(msg.unsubscribe ? { unsubscribe: msg.unsubscribe } : {}),
+        };
+
       default:
         return msg as unknown as Record<string, unknown>;
     }
@@ -116,6 +133,9 @@ export class TreePatchBackend implements ProtocolBackend {
     if ('row' in payload) return this.decodeByType(MT.DATA, payload);
     if ('event' in payload) return this.decodeByType(MT.INPUT, payload);
     if ('env' in payload) return this.decodeByType(MT.ENV, payload);
+    if ('subscriptions' in payload) return this.decodeByType(MT.SUBSCRIBE, payload);
+    if ('updates' in payload) return this.decodeByType(MT.UPDATE, payload);
+    if ('code' in payload && 'message' in payload) return this.decodeByType(MT.ERROR, payload);
 
     throw new Error(`Cannot infer message type from payload: ${JSON.stringify(payload).slice(0, 100)}`);
   }
@@ -179,6 +199,28 @@ export class TreePatchBackend implements ProtocolBackend {
           type: MT.SCHEMA,
           slot: payload.slot as number,
           columns: payload.columns as any[],
+        };
+
+      case MT.ERROR:
+        return {
+          type: MT.ERROR,
+          code: payload.code as string,
+          message: payload.message as string,
+          ...(payload.slot !== undefined ? { slot: payload.slot as number } : {}),
+          ...(payload.node !== undefined ? { node: payload.node as number } : {}),
+        };
+
+      case MT.UPDATE:
+        return {
+          type: MT.UPDATE,
+          updates: payload.updates as any[],
+        };
+
+      case MT.SUBSCRIBE:
+        return {
+          type: MT.SUBSCRIBE,
+          subscriptions: payload.subscriptions as any[],
+          ...(payload.unsubscribe ? { unsubscribe: payload.unsubscribe as number[] } : {}),
         };
 
       default:

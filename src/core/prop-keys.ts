@@ -54,6 +54,7 @@ export const enum NodeKey {
   DECORATION  = 50,
   TEXT_ALIGN  = 51,
   ITALIC      = 52,
+  RUNS        = 53,
 
   // Scroll (60-69)
   VIRTUAL_HEIGHT = 60,
@@ -164,6 +165,7 @@ export const NODE_KEY_TO_PROP: Record<number, string> = {
   [NodeKey.DECORATION]: 'decoration',
   [NodeKey.TEXT_ALIGN]: 'textAlign',
   [NodeKey.ITALIC]: 'italic',
+  [NodeKey.RUNS]: 'runs',
   [NodeKey.VIRTUAL_HEIGHT]: 'virtualHeight',
   [NodeKey.VIRTUAL_WIDTH]: 'virtualWidth',
   [NodeKey.SCROLL_TOP]: 'scrollTop',

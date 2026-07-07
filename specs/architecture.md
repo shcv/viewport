@@ -64,10 +64,13 @@ layout descriptions and renders them — it never executes application code.
 Each application connects to the viewer via a Unix domain socket:
 
 ```
-VIEWPORT=1
-VIEWPORT_VERSION=1
-VIEWPORT_SOCKET=/run/user/1000/viewport/sess-a3f2.sock
+VIEWPORT=unix:///run/user/1000/viewport/sess-a3f2.sock
+VIEWPORT_VERSION=2
 ```
+
+The `VIEWPORT` value is a transport URI; `unix://` is the primary local transport, but
+other schemes (tcp, ws, stdio, …) use the same variable. See the transport spec for the
+full URI model and supplementary env vars.
 
 **Why sockets over file descriptors:**
 
@@ -85,20 +88,21 @@ The viewer creates a PTY. Programs that don't know about Viewport get stdin/stdo
 connected to the PTY slave. ANSI escape codes work. The viewer's ANSI shim parses escape
 codes and translates them into the internal render tree.
 
-#### Tier 1: Structured stdio (CBOR on stdout)
+#### Tier 1: Structured stdio (protocol frames on stdout)
 
-A program that wants structured output writes CBOR-framed messages to stdout when
-`$VIEWPORT=1` and `isatty(stdout)` is true. The viewer detects magic bytes and switches
-from ANSI parsing to protocol parsing. No new socket connection needed.
+A program that wants structured output writes protocol frames to stdout when
+`VIEWPORT=stdio:` (see the transport spec). The viewer detects the `VP` magic bytes and
+switches from ANSI parsing to protocol parsing. No new socket connection needed.
 
 #### Tier 2: Full Viewport socket (rich rendering)
 
-Programs that want rich UI connect to `$VIEWPORT_SOCKET`. This gives a dedicated
-bidirectional channel. At this level, stdout is purely the text projection.
+Programs that want rich UI connect using the transport named by the `VIEWPORT` URI
+(typically `unix://…`). This gives a dedicated bidirectional channel. At this level,
+stdout is purely the text projection.
 
 ```
 Tier 0:  stdout ──[ANSI bytes]──→ Viewer ANSI parser ──→ render tree
-Tier 1:  stdout ──[CBOR frames]──→ Viewer protocol parser ──→ render + data
+Tier 1:  stdout ──[protocol frames]──→ Viewer protocol parser ──→ render + data
 Tier 2:  stdout ──[text projection]──→ (available for pipes/capture)
          socket ──[full protocol]──→ Viewer (render tree, data, interaction)
 ```
@@ -142,12 +146,20 @@ for forward-compatibility.
 
 The viewer manages regions like tmux manages panes. Each connection is assigned to a
 region. Standard operations: split, resize, move, close, tab groups, detach/reattach.
+These are carried by the single `REGION` (0x07) message type as tagged operations:
 
 ```
-REGION_REQUEST {split: "horizontal", command: "/bin/sh"}
-REGION_RESIZE  {width: 1200, height: 400}
-FOCUS_CHANGE   {focused: true}
+REGION {op: "split",  direction: "horizontal", command: "/bin/sh"}
+REGION {op: "resize", width: 1200, height: 400}
+REGION {op: "focus",  focused: true}
 ```
+
+> **Open design question.** The concrete `REGION` payload schema — the operation set,
+> each operation's direction (app→viewer vs viewer→app), and whether the multi-app
+> composite layout is viewer-internal or a protocol-level tree — is not yet settled.
+> See design-decisions.md → Open Questions → *Region / session management*. (Earlier
+> drafts used separate `REGION_REQUEST` / `REGION_RESIZE` / `FOCUS_CHANGE` messages;
+> these are consolidated under `REGION`.)
 
 ---
 
@@ -251,9 +263,11 @@ The viewer doesn't know or care about proxies, trust, or networking. The protoco
 doesn't need proxy concepts — a proxy is just an application that consumes the protocol
 on one side and produces it on the other.
 
-The protocol's only addition is an optional field in the `ENV` handshake for an app to
-advertise that a proxy is available (e.g. a URL). The transport layer decides whether
-to fetch and run it based on its trust model.
+The protocol's only addition is an optional app-advertised field announcing that a
+proxy is available (e.g. a URL). Where that field lives is still open: `ENV` is
+viewer→app, so it cannot carry an app advertisement, and there is no handshake (see
+design-decisions.md → Open Questions → *App-layer proxy surface*). The transport
+layer decides whether to fetch and run an advertised proxy based on its trust model.
 
 ---
 
@@ -320,3 +334,110 @@ A Viewport-aware shell (nushell-inspired) needs to:
 
 Showcase applications: `rich-ls`, `rich-ps`, `rich-df` emitting typed records and
 rich rendering while writing classic text to stdout.
+
+---
+
+## 10. Observability
+
+The cell/subscription model (§7, and the input-unification work described in
+`specs/design-decisions.md`) trades per-widget watchers for a small set of
+viewer-owned cells and a slot DAG for derived values. That shape is scalable
+by construction (see `specs/research/input-scaling.org`), but scalable
+constructions still fail in *specific instances* — an app that redefines a
+slot in a loop, or fans a hot input cell out to thousands of derived cells.
+Those failures are diagnosed with tooling or not at all: "why did this update
+fire" and "why did this re-render" are the questions that kill debugging
+sessions in reactive systems. The **cell profiler** (`src/viewer/profiler.ts`,
+`CellProfiler`) answers them.
+
+### 10.1 Attachment model
+
+The profiler is opt-in and attached per `ViewerCore`:
+
+```ts
+const profiler = new CellProfiler();
+viewerCore.attachProfiler(profiler);   // null detaches
+```
+
+Every instrumentation site on the hot path (`ViewerCore.writeCell`,
+`handleDefine`, `setTheme`, `setUserOverride`, `setPreference`,
+`handleSubscribe`, and `SlotTable`'s expression evaluator) is a single
+`if (this.profiler)` / `if (this.evalHook)` branch, so an unattached profiler
+costs nothing beyond that branch. `SlotTable` only depends on the minimal
+`SlotEvalHook` interface (`onEval(slot, evalTimeMs)`), not on the concrete
+`CellProfiler` class — the core layer stays independent of the viewer layer.
+
+The harness attaches a profiler by reaching into each viewer's `core`
+property at runtime (`(viewer as any).core.attachProfiler(profiler)`);
+every `ViewerBackend` implementation constructs a `ViewerCore` under that
+name, so this works uniformly across headless/DOM/ANSI/GPU/native without
+each viewer needing profiler-specific code.
+
+### 10.2 Counters, dependency graph, causality traces
+
+Per-slot counters (`SlotCounters`): writes, evaluations (expression-cell
+resolves, including a derived cell reached only through a `ref` from
+another slot's expression), cumulative eval time, propagation fan-out
+(dependents dirtied per write, cumulative and max-single-write), and
+deliveries split into `delivered` / `coalesced` / `suppressed`:
+
+- **delivered** — an UPDATE actually reached the app (immediate emit, or
+  a later drain of a held-back value).
+- **coalesced** — a write was held back by the subscription's rate policy
+  (`maxRateHz` / `debounceMs`), pending a later delivery.
+- **suppressed** — a write was *dropped*: overwritten by a newer value
+  under `coalesce: 'latest'` before it was ever sent.
+
+The **dependency graph** (edges: dependent slot → referenced slot) is not
+tracked incrementally — `ViewerCore.dumpProfile()` pulls it live from
+`SlotTable.dependencyEdges()`, so it's always current with zero staleness
+risk.
+
+**Causality traces** are a bounded ring buffer (default 200 traces, 64
+steps/trace) of `(source → write → dirtied-dependents → eval → delivery)`
+chains, one per top-level operation (`input:<kind>`, `define:<slot>`,
+`theme:<name>`, `override:<slot>`, `preference:<slot>`, `subscribe`).
+Nested operations (e.g. a `pointer_up` event issuing both a
+`POINTER_POSITION` and a `CLICK` write) share one trace via a depth
+counter — only the outermost begin/end pair files it. Evaluations that
+happen synchronously inside the triggering write (the common case:
+attach-on-occurrence snapshots) are attributed to that trace; evaluations
+from an independent, later render pass are not part of any trace, though
+they still land in the per-slot counters. Empty traces (nothing recorded
+between begin/end) are dropped rather than polluting the buffer.
+
+`ViewerCore.dumpProfile()` returns the combined `{ slots, edges, traces }`
+snapshot (JSON-able); `CellProfiler.topHottest(n)` ranks slots by combined
+write+eval activity for a quick "what's hot" report.
+
+### 10.3 Storm detection (harness quality checks)
+
+Three checks run in `src/harness/quality.ts`'s `runQualityChecks()`
+(`'warning'` severity — they flag a pattern worth looking at, not a
+protocol violation):
+
+| Check | Trips when | Default threshold | Rationale |
+|---|---|---|---|
+| `write-storms` | a slot is written more than *N* times within a sliding window | 50 writes / 200ms | Any legitimate continuous cell is rate-limited by its subscription's `maxRateHz`/`debounceMs` (typically ≤60Hz); 250 writes/sec to one slot is far above what any policy would allow through, so it signals a runaway loop (bad-pattern #1) rather than real input. |
+| `fanout-cascades` | a single write dirties more than *M* dependents | 100 dependents | Ordinary UI derivations fan out to a handful of dependents per token; hundreds dirtied by one write is the "10k expressions over a hot input cell" shape (bad-pattern #2) the scaling analysis calls out as needing a profiler warning. |
+| `subscription-policy-gaps` | a continuous, high-native-rate cell (`POINTER_POSITION`, `SCROLL_POSITION`) is subscribed with neither `maxRateHz` nor `debounceMs` | n/a (structural) | These are the two input cells whose native event rate is unbounded (bad-pattern #1's other half: nothing throttles the source, so the app must). |
+
+Both storm checks are no-ops (pass, `info`-level "profiler not attached")
+when the run didn't request profiling — they never fail a run that isn't
+being profiled. The policy-gap check needs no profiler; it reads
+`SUBSCRIBE` messages directly from the harness message log.
+
+### 10.4 Harness integration
+
+```bash
+npx tsx src/harness/cli.ts --app counter --profile-cells
+npx tsx src/harness/cli.ts --matrix --profile-cells
+```
+
+`RunConfig.profileCells` / `runSingle(..., profileCells)` attach a
+`CellProfiler` for the run's lifetime; `RunResult.profile` carries the
+top-10 hottest slots and any storms observed, printed alongside the
+quality report (non-JSON mode) or included in the JSON output.
+Thresholds are per-`CellProfiler` constructor options
+(`CellProfilerOptions`), not hardcoded, for apps with legitimately
+different traffic shapes.

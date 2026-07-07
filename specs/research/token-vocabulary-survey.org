@@ -1,0 +1,448 @@
+#+TITLE: Cross-Ecosystem Survey of Semantic Style-Token Vocabularies
+#+SUBTITLE: Input to the Viewport Protocol standard slot-token library
+
+* 0. Scope and method
+
+Eleven systems were surveyed: five general-purpose GUI design systems
+(Tailwind/shadcn, Material Design 3, Apple platforms, GNOME/libadwaita,
+Microsoft Fluent 2/WinUI), two toolkit/platform palette systems that are
+color-only by construction (Qt QPalette + KDE color schemes, CSS system
+colors / forced-colors / prefers-*), one numeric-scale color-primitive
+system (Radix Colors/Themes), one hybrid editor/IDE theming system
+(VS Code), and two terminal/TUI conventions (base16-24 + ANSI + LS_COLORS;
+and six real TUI apps: neovim, helix, tmux, fzf, lazygit, htop).
+
+For each system, native token names were mapped to a normalized role
+(e.g. ~background~, ~card~, ~Base~, ~--window-bg-color~, ~editor.background~
+→ ~surface~). Each system's own tier label (core / extended) was preserved.
+Where a system didn't label tiers explicitly, "core" = documented as a
+primary/frequently-used token; "extended" = documented but narrower/niche
+scope. A role counts as "absent" for a system if no reasonable native
+token maps to it (not merely unlisted in this survey's token excerpt).
+
+Throughout, "Tier" bucketing for the *candidate standard vocabulary*
+(section 4) uses this frequency rule against the 11 surveyed systems:
+
+- *Tier 1 (core)*: role is core in ≥8/11 systems — the practical intersection.
+- *Tier 2 (common)*: role is core in 5–7/11 systems — a majority.
+- *Tier 3 (notable)*: role is core in 2–4/11 systems, but structurally
+  important enough (fills a recognized semantic gap, or is load-bearing in
+  a subset of viewer types) to justify standardizing anyway.
+
+* 1. Per-system evidence, condensed
+
+| System | Scope | Standout structural idea |
+|---+---+---|
+| Tailwind v4 + shadcn/ui | Full: color, type, spacing, radius, elevation, motion | bg/fg pairing via `-foreground` suffix; component-namespace cloning (`sidebar-*`); spacing collapsed to one base unit × scale |
+| Material Design 3 | Full: color, type, shape, elevation(partial), motion(partial) | Rigid `X`/`onX` pairing as a hard invariant; container tiering (full-emphasis + low-emphasis per accent); surface as a *tonal scale*, not one color; "fixed" roles that ignore the light/dark theme axis |
+| Apple platforms | Color + type strong; spacing/radius/elevation/motion weak/informal | Ordinal label/background ladders (primary→quaternary) instead of named-per-purpose roles; Dynamic Type — one user axis rescales *all* named text styles at once; Materials/vibrancy couple elevation and legibility into one system |
+| GNOME/libadwaita | Color + type(as classes); no spacing/motion tokens; radius = 1 value | Universal bg/fg pairing per structural region; a *third* "standalone-foreground" variant for accent/status colors (not just bg+fg); backdrop/unfocused state as first-class token; disabled/dim modeled as opacity multiplier, not new color |
+| Qt QPalette + KDE | Color only | Every role has 3 resolved values via a ColorGroup axis (Active/Inactive/Disabled) baked into the token contract; KDE re-scopes the whole ~23-role vocabulary per component "set" (View/Window/Button/Selection/Tooltip/...); literal Negative/Neutral/Positive naming |
+| Radix Colors/Themes | Full, via numeric scales | One 12-step index has *fixed positional semantics* reapplied to every color family (step 9 = solid, step 11/12 = text, etc.) — the cleanest "role vs. value" separation surveyed; dependent tokens (focus/selection derived from accent) so one override cascades |
+| CSS system colors + prefers-*/forced-colors | Color roles + a few accessibility signals; no type/spacing/radius/elevation | Already implements 3 (really 4) provenance tiers natively: author color, viewer/env `<system-color>` + `color-scheme`, hard OS `forced-colors` override, and soft advisory `prefers-*` signals |
+| Fluent 2 / WinUI | Full: color, type, spacing, radius(2-tier), elevation, motion | Explicit raw-token/alias-token two-layer split; state variants are opt-in per role, not mechanically generated for every token; a *third* override path (OS accessibility HighContrast) above app/theme |
+| VS Code theming | Color + syntax/semantic-typography; no spacing/radius/motion; 1 elevation token | Per-component bg/fg/border triads with **no** structural contrast guarantee (cautionary case); orthogonal semantic-token axis: lexical type × modifier × language-scope composition |
+| Terminal (base16/24, ANSI, LS_COLORS) | Color + raw SGR text attributes only | Same slot (e.g. base08) carries two independent semantic glosses (syntax role AND diff role) depending on consumer — role name and meaning are decoupled; base24 duplicates slots purely to round-trip losslessly through the ANSI 16-slot hardware palette |
+| Real TUI apps | Color + SGR attributes only | State-variant-of-a-base-role is the dominant idiom (`+`, `NC`, `.inactive`, `-current` suffixes) — focus/selection/activity are a first-class *axis* on a role, not separate role names |
+
+* 2. Frequency table
+
+Legend: *C* = core, *E* = extended/niche, *–* = absent/no reasonable native
+token. Systems, left to right: TW=Tailwind/shadcn, M3=Material 3, AP=Apple,
+GN=GNOME, QT=Qt/KDE, RX=Radix, CSS=CSS system colors, FL=Fluent/WinUI,
+VS=VS Code, TM=Terminal (base16/ANSI/LS_COLORS), TUI=real TUI apps.
+
+** Color
+
+| Normalized role | TW | M3 | AP | GN | QT | RX | CSS | FL | VS | TM | TUI | Core count |
+|---+---+---+---+---+---+---+---+---+---+---+---+---|
+| surface (base bg/canvas)         | C | C | C | C | C | C | C | C | C | C | C | 11 |
+| text-primary (default fg)        | C | C | C | C | C | C | C | C | C | C | C | 11 |
+| accent (primary brand/interactive)| C | C | C | C | C | C | C | C | C | C | C | ~10–11 |
+| border (default divider/outline) | C | C | C | C | E | C | C | C | C | – | C | 9 |
+| surface-raised (elevated container/card) | C | C | C | C | E | E | – | C | C | C | C | 8 |
+| text-secondary (muted/subordinate)| C | C | C | – | E | C | – | C | C | C | C | 8 |
+| error / destructive               | C | C | E | C | C | – | – | C | C | C | C | 8 |
+| text-on-accent (contrast on accent fill) | C | C | E | C | – | E | C | C | – | – | – | 5 |
+| warning / caution                 | – | – | E | C | E | – | – | C | C | C | C | 5 |
+| selection (highlighted text/row)  | – | – | E | E | C | E | C | E | C | C | C | 5 |
+| focus-ring / focus-outline         | C | – | E | – | C | E | – | C | C | – | C | 5 |
+| text-disabled (as distinct token or opacity mechanism) | – | – | E | C | C | – | C | – | C | – | E | 5 |
+| surface-overlay / popover / dialog | C | E | C(materials) | C | E | E | – | E(scrim/acrylic) | – | – | C | ~4 |
+| success / positive                | – | – | E | C | C | – | – | C | – | C | E | 4 |
+| link                              | – | – | C | – | C | – | C | – | C | – | E | 4 |
+| info                              | – | – | – | – | – | – | – | – | E | E(ansi blue) | E | 0–1 core |
+| accent-secondary (2nd-tier brand)  | C | C | – | – | – | – | – | – | – | – | – | 2 |
+| accent-container / low-emphasis-fill-of-accent | – | C | – | – | – | – | – | – | – | – | – | 1 |
+| scrim/overlay-backdrop            | – | E | E | E | – | E | – | E | – | – | – | 0 core |
+
+** Typography
+
+| Normalized role | TW | M3 | AP | GN | QT | RX | CSS | FL | VS | TM | TUI | Core count |
+|---+---+---+---+---+---+---+---+---+---+---+---+---|
+| type-scale (named/numeric size+leading rungs) | C | C | C | C | – | C | E | C | – | – | – | 6 |
+| font-family token (swappable, non-monospace-only) | C | – | – | – | – | C | E | C | – | – | – | 3 |
+| font-weight as its own scale (not bundled per rung) | C | – | E | – | – | C | – | E | – | – | – | 2 |
+| user text-size override axis (accessibility scaling) | – | – | C | – | – | – | E(prefers-contrast adjacent) | – | – | – | – | 1 |
+| lexical/syntax classification (comment/string/keyword/type/...) | – | – | – | – | – | – | – | – | C | E(base08-0F dual-labeled) | E | 1–2 |
+
+** Spacing
+
+| Normalized role | TW | M3 | AP | GN | QT | RX | CSS | FL | VS | TM | TUI | Core count |
+|---+---+---+---+---+---+---+---+---+---+---+---+---|
+| spacing-scale (padding/margin/gap unit system) | C | – | E | – | – | C | E(safe-area only) | C | – | – | – | 3 |
+
+** Radius
+
+| Normalized role | TW | M3 | AP | GN | QT | RX | CSS | FL | VS | TM | TUI | Core count |
+|---+---+---+---+---+---+---+---+---+---+---+---+---|
+| radius-scale/value | C | C | E | C(1 value) | – | C | – | C | – | – | – | 5 |
+
+** Elevation
+
+| Normalized role | TW | M3 | AP | GN | QT | RX | CSS | FL | VS | TM | TUI | Core count |
+|---+---+---+---+---+---+---+---+---+---+---+---+---|
+| elevation/shadow scale (any mechanism: shadow, tonal surface, or material blur) | C | C(tonal) | C(materials) | – | E | C | – | C | E(1 token) | – | – | 5 |
+
+** Motion
+
+| Normalized role | TW | M3 | AP | GN | QT | RX | CSS | FL | VS | TM | TUI | Core count |
+|---+---+---+---+---+---+---+---+---+---+---+---+---|
+| duration/easing scale | C | E | – | – | – | – | – | C | – | – | – | 2 |
+| reduced-motion / motion-off preference signal | – | – | E | – | – | – | C | – | – | – | – | 1 |
+
+* 3. Candidate standard vocabulary
+
+** Tier 1 — core (near-universal intersection, color only)
+
+- ~surface~ — default app/canvas background.
+- ~surface-raised~ — elevated/grouped container background (card, panel,
+  boxed-list row), distinct from ~surface~.
+- ~text-primary~ — default text/icon color, paired against ~surface~.
+- ~text-secondary~ — de-emphasized/subordinate text (captions, hints,
+  placeholders).
+- ~border~ — default divider/outline color.
+- ~accent~ — the single dominant brand/interactive fill color (primary
+  buttons, active/selected controls, links-as-accent in some systems).
+- ~error~ — destructive/invalid/failure state color.
+
+Justification: these seven are core in 8 or more of the 11 systems,
+including every color-only system surveyed (Qt/KDE, CSS system colors,
+terminal conventions) as well as every full design system. They are the
+only roles that survive intersection across *both* GUI-rich and
+terminal-flat ecosystems — i.e. the only roles Viewport can assume every
+viewer class (headless, ANSI, DOM, GPU) will need to resolve.
+
+** Tier 2 — common (majority, 5–7/11)
+
+*Color*
+- ~text-on-accent~ — contrast-guaranteed text/icon for content drawn on the
+  ~accent~ fill (Tailwind, M3, GNOME, CSS, Fluent core; Apple/Radix
+  extended). Recommended as a *derived* token (computed from ~accent~ +
+  contrast target) rather than independently authored, per Radix/GNOME
+  precedent, so a theme/user override of ~accent~ doesn't silently break
+  contrast.
+- ~warning~ — caution/pending state color (GNOME, Fluent, VS Code,
+  terminal, TUI core; Qt/Apple extended). Absent from Tailwind/shadcn,
+  M3, Radix, CSS as a *dedicated* token — those systems repurpose ~error~
+  or a raw hue instead.
+- ~selection~ — background of a user-selected text run or list row (Qt,
+  CSS, VS Code, terminal, TUI core). In several Tier-1-heavy systems
+  (GNOME, Radix, Fluent) this is instead *derived* from ~accent~ rather
+  than independently set — worth allowing either provenance.
+- ~focus-ring~ — outline/decoration color for the currently
+  keyboard-focused element (Tailwind, Qt, Fluent, VS Code, TUI core).
+  Qt and Fluent both treat focus/hover *decoration* as a category
+  distinct from fill/text, which argues for a dedicated ~border~-adjacent
+  category rather than folding it into ~accent~.
+- ~text-disabled~ (or an opacity-over-role mechanism) — disabled/inactive
+  content. Present as a literal color in Qt/CSS/Fluent/VS Code, but
+  modeled as an *opacity multiplier over an existing role* in GNOME and
+  (structurally) in Qt's ColorGroup axis — see §5, this is a state-axis
+  candidate, not necessarily its own slot.
+
+*Typography*
+- ~type-scale~ — a small closed set of named or numeric size(+leading)
+  rungs (Tailwind, M3, Apple, GNOME, Radix, Fluent core = 6/11). Absent
+  only in the color-only/terminal systems (Qt, CSS, VS Code as UI chrome,
+  terminal, TUI), where there is no swappable UI type at all (monospace,
+  fixed cell grid). Within the 7 systems that expose *any* non-terminal
+  UI typography, this role is core in 6 of them — i.e. it is genuinely
+  majority/near-universal for GUI-class viewers even though it under-
+  performs color roles in the full 11-system sample.
+
+*Radius*
+- ~radius-scale~ — corner-rounding value or small step scale (Tailwind,
+  M3, GNOME, Radix, Fluent core = 5/11, all five being full GUI design
+  systems; absent by construction in Qt, CSS, VS Code chrome, and both
+  terminal-class surveys since terminal cells are square).
+
+*Elevation*
+- ~elevation~ — some notion of surface depth/hierarchy (Tailwind, Radix,
+  Fluent as shadow scales; M3 as a tonal-surface scale; Apple as layered
+  translucent materials). Core in 5/11, but flagged with a strong caveat:
+  the *mechanism* is not standardized across systems (shadow blur/offset
+  vs. discrete tonal steps vs. blur+vibrancy material) — a Viewport
+  ~elevation~ slot should be an abstract ordinal ("how deep is this
+  surface") that each viewer backend renders however fits its medium
+  (ANSI: no-op or border-weight change; DOM: box-shadow; GPU: real
+  parallax/blur), not a literal shadow-parameter token.
+
+** Tier 3 — notable (2–4/11, justified inclusion)
+
+*Color*
+- ~success~ — positive/confirmation state (GNOME, Qt, Fluent, terminal
+  core = 4/11). Justification: completes the error/warning/success
+  status triad that recurs as a *named group* even in systems where it
+  isn't individually core (KDE's literal Negative/Neutral/Positive naming
+  is independent strong evidence this triad is a recognized cluster, not
+  three unrelated colors). Recommend standardizing all three together
+  or none.
+- ~link~ — hyperlink/navigable-reference text color (Apple, Qt, CSS,
+  VS Code core = 4/11). Justification: Viewport's file-browser/chat test
+  apps plausibly render navigable references; cheap to add, and CSS
+  gives it three sibling states (link/active/visited) worth reusing as a
+  state axis rather than three separate roles.
+- ~info~ / ~hint~ — lowest end of the severity ladder (VS Code, terminal,
+  TUI extended/core = 2–3/11). Justification: rounds out a 4-level
+  severity axis (error > warning > info > hint) that diagnostic-heavy
+  viewer apps (a hypothetical linter/log viewer) would want; weak
+  standalone case, bundle with the status-triad decision above.
+- ~surface-overlay~ — background for popovers/dialogs/floating menus,
+  distinct from ~surface-raised~ (Tailwind, GNOME, TUI core, Apple via
+  materials = ~4/11). Justification: transient/floating content is a
+  recurring app pattern (tooltips, command palettes, modals) even though
+  fewer than half the surveyed systems give it a *dedicated* token instead
+  of reusing ~surface-raised~.
+- ~accent-secondary~ — a second, lower-emphasis brand accent (Tailwind,
+  M3 core = 2/11 only). Weak evidence; most systems get by with one
+  accent plus opacity/shade variants. Recommend *not* standardizing this
+  as a core slot — treat it as an app-supplied extension if needed.
+
+*Typography*
+- ~font-family~ (swappable, beyond "the monospace default") — 3/11 core
+  (Tailwind, Radix, Fluent). Most systems hard-wire the platform font and
+  don't expose it as a role-level token. Worth including as optional
+  since code/log-heavy viewer content (chat, file-browser) benefits from
+  an explicit monospace-vs-UI-font distinction even where weight/size
+  aren't separately tokenized.
+- ~lexical/syntax classification~ (comment, string, keyword, type,
+  function, constant, ...) — core only in VS Code's tokenColors/semantic
+  tokens, but *structurally* present (dual-labeled) in base16/24 and
+  echoed in every real TUI editor (neovim, helix). Justification: this
+  is a wholly different namespace from UI-chrome typography — a
+  "content classification" axis — and Viewport's own prop-key design
+  should likely keep a separate key range for it rather than conflating
+  it with UI text-style roles (see §5).
+
+*Spacing*
+- ~spacing-scale~ — 3/11 core (Tailwind, Radix, Fluent). See §4 — flagged
+  as the weakest-evidence category overall, include only as an optional
+  facet for DOM/GPU viewers, not assumed present.
+
+*Motion*
+- ~duration-easing-scale~ — 2/11 core (Tailwind, Fluent). Weakest
+  category surveyed. Recommend a *preference signal* (~reduced-motion~,
+  modeled on the CSS ~prefers-reduced-motion~ media feature, itself core
+  in 1/11 but conceptually load-bearing) over a literal duration/easing
+  token scale — apps should query "should I animate at all," not assume
+  a shared timing vocabulary exists.
+
+* 4. Coverage question: is a color-only standard vocabulary defensible?
+
+Short answer: *defensible as the Tier-1 (near-universal) layer, but not as
+the whole vocabulary* — the evidence supports a Tier-2 typography/radius
+layer that is genuinely majority-common, just not as universal as color.
+
+The detailed picture:
+
+1. Every role that clears the ≥8/11 "near-universal" bar is a color role
+   (surface, surface-raised, text-primary, text-secondary, border, accent,
+   error). No typography, spacing, radius, elevation, or motion role gets
+   anywhere close to that bar across the full 11-system sample (best
+   non-color showing is type-scale at 6/11).
+
+2. But that gap is largely an artifact of *survey composition*, not of
+   typography/radius being inherently niche. Four of the eleven systems
+   are scoped to color by construction and were never going to contribute
+   typography/spacing/radius/elevation/motion evidence at all: Qt/KDE
+   (a palette API, full stop), CSS system colors (a `<color>` keyword
+   set), and the two terminal surveys (ANSI cells have no font, box
+   model, corner, shadow, or animation timing concept to token-ize).
+   VS Code's *workbench* layer is likewise color-only; its typography
+   contribution is a wholly separate lexical/syntax namespace, not UI
+   type. That's 5 of 11 systems where non-color categories are
+   structurally absent rather than merely deprioritized.
+
+3. Restricting the comparison to the six systems that are genuinely
+   general-purpose, multi-category GUI design systems (Tailwind/shadcn,
+   Material 3, Apple, GNOME, Radix, Fluent), the picture changes
+   sharply: type-scale is core in 5 of those 6 (only GNOME's is
+   class-based rather than variable-based, still "core" in spirit);
+   radius is core in 5 of those 6 (Apple is the outlier, using a bespoke
+   continuous-corner-curve concept instead of a scale); spacing is core
+   in only 3 of those 6 (Apple and GNOME genuinely have no spacing-token
+   concept, relying on hardcoded/adaptive margins); elevation is core
+   or core-equivalent in all 6 (shadow scale, tonal-surface scale, or
+   translucent-material scale). So *among systems that address the
+   category at all*, typography and radius are close to as universal as
+   color; spacing and motion are not — they remain thin even inside
+   full-scope GUI systems.
+
+4. Practical implication for Viewport: because Viewport explicitly
+   targets both ANSI-class and DOM/GPU-class viewers from one slot
+   vocabulary, the *safe, assume-always-resolvable* core has to stay
+   color-only (Tier 1) — a headless/ANSI viewer has no coherent way to
+   render a radius or a shadow. But Viewport should not stop at color:
+   it should define Tier-2 typography (type-scale) and radius slots as
+   **optional-but-standard** — present in the vocabulary, with a defined
+   no-op/degrade behavior for viewers that can't express them (an ANSI
+   viewer ignores radius entirely; it can still honor type-scale as
+   bold/dim/emphasis mapping). Spacing and motion should remain lower
+   priority/extension-tier: the evidence that they're broadly "core" even
+   among rich GUI systems is genuinely weak, so Viewport shouldn't
+   over-invest there relative to color/type/radius.
+
+* 5. Structural patterns worth adopting or avoiding
+
+** Adopt: background/foreground pairing as a hard invariant, not a convention
+Material 3, GNOME, KDE, Tailwind/shadcn, and CSS system colors all pair
+every fill-bearing role with a contrast-guaranteed text/icon counterpart
+(`onX`, `X-fg-color`, `X-foreground`, `XText`). Material 3 goes furthest,
+treating it as an enforced invariant rather than a naming convention.
+*Recommendation*: make ~text-on-*~ a **derived** token by default
+(computed from the paired surface/fill role plus a contrast target),
+overridable but never left unset — this prevents the VS Code failure
+mode (per-component triads authored independently, frequent contrast
+bugs) and Apple's weaker "no formal pairing, just a documented
+convention" approach.
+
+** Adopt: numeric-scale-with-fixed-positional-semantics (Radix)
+Radix's single 12-step index (1–2 = background, 3–5 = component states,
+6–8 = borders, 9–10 = solid/accent, 11–12 = text) is reapplied unchanged
+to every color family and both light/dark themes. This is the cleanest
+separation of "what role" (app-authored, fixed) from "what value"
+(theme-owned, swapped) surveyed. *Recommendation*: Viewport's
+provenance model — app picks a role/slot name, never a literal value;
+viewer theme resolves it — is already aligned with this; the Radix
+precedent argues for defining slots as position-in-a-small-ordered-scale
+plus semantic label, so a future extension (adding a step) doesn't
+require renaming existing roles.
+
+** Adopt: raw-value / semantic-alias two-layer split (Fluent)
+Fluent's "global tokens" (raw, context-free palette + scale values) vs.
+"alias tokens" (semantic names consumed by components) split means only
+the alias layer is ever app-visible. shadcn's "Tailwind raw palette
+vs. ~20-role component set" is the same idea from a different framework.
+*Recommendation*: Viewport's slot vocabulary should be exclusively the
+alias/semantic layer; raw palettes are a theme-authoring implementation
+detail that never appears in the wire protocol.
+
+** Adopt: state as an axis on a role, not a new role name per state
+Qt's ColorGroup (Active/Inactive/Disabled resolved per role), real TUI
+apps' suffix idiom (`+` in fzf, `NC` in neovim, `.inactive` in helix,
+`-current` in tmux), and GNOME's opacity-multiplier treatment of
+disabled/dim all converge on the same idea: hover/focus/pressed/selected/
+disabled/inactive/backdrop should be a **dimension** a slot resolves
+against (role × state → value), not a combinatorial explosion of
+`role-state` role names. VS Code's ad hoc per-component state-suffix
+sprawl (`hoverBackground`, `activeBackground`, `focusBackground`,
+`inactiveBackground` invented independently per component) is the
+cautionary counter-example — it works but produces ~350 ungoverned names
+with no shared state vocabulary. *Recommendation*: define a small closed
+state-axis enum (default/hover/pressed/selected/disabled/focused/inactive)
+that composes with any role, rather than proliferating role names, and
+make composition opt-in per role (per Fluent's precedent) since most
+slots don't need the full state set.
+
+** Adopt: a third "foreground-only" variant alongside bg/fg (GNOME, Radix)
+Both GNOME (`--accent-color` distinct from `--accent-bg-color`/
+`--accent-fg-color`) and Radix (`--accent-contrast` vs. the accent scale
+itself) recognize that "this hue used as a *text/icon* color directly on
+a neutral surface" is a different contrast requirement than "this hue
+used as a *fill* with its own paired on-color." *Recommendation*: for
+~accent~ and the status colors (error/warning/success), define both a
+fill variant and a standalone foreground-use variant rather than forcing
+callers to reuse the fill color as text color on a neutral background.
+
+** Adopt: provenance/override tiers beyond just "app vs. theme"
+CSS (author color → system-color/color-scheme → forced-colors, plus
+advisory prefers-* signals) and Fluent (app/theme dictionaries →
+OS-level HighContrast SystemColor* pinning) both model a **third**
+override tier: a hard, non-opt-in OS/accessibility override that sits
+above the normal app/viewer-theme resolution, plus a softer
+advisory-preference tier the app must voluntarily honor.
+*Recommendation*: Viewport's provenance model (app value / viewer theme
+/ user override) should explicitly decide whether "user override" is one
+tier or two (a themeable user preference vs. a hard accessibility
+override that wins unconditionally) — the precedent from two independent
+ecosystems suggests two tiers is more accurate to observed practice than
+one, particularly since the CSS `forced-color-adjust: none` escape hatch
+shows even a hard override needs a documented, deliberately-narrow
+opt-out.
+
+** Adopt: dual-labeling — one slot, context-dependent semantic gloss (base16/24, TUI)
+base16/24's accent slots (base08–0F) simultaneously mean "this syntax
+category" and "this diff category" depending on which consuming context
+reads them; SGR bold is overloaded across "strong emphasis" and "current
+selection" across different TUI apps. *Recommendation*: keep Viewport
+slot **names** generic (e.g. ~accent-1..N~ under the hood) and let each
+consuming context (syntax highlighter, diff view, status display) apply
+its own semantic label to a slot rather than defining a combinatorial
+`syntax-accent-1`, `diff-accent-1`, `status-accent-1` per context — this
+is exactly the decoupling Viewport's provenance model already wants
+between "role" and "value."
+
+** Adopt: keep a separate namespace for content/lexical classification
+VS Code's syntax/semantic-token vocabulary (comment, string, keyword,
+type, function, parameter, with composable modifiers like readonly/
+deprecated/static) and its TUI/base16 analogs are structurally distinct
+from UI-chrome roles — they classify *document content*, not interface
+surfaces. *Recommendation*: Viewport's prop-key ranges should separate
+"UI slot" keys from "content classification" keys (needed for code/log
+viewer apps) rather than merging them into one flat role enum — mirrors
+Fluent/Tailwind's "namespace prefix as category metadata" pattern (§ per
+Tailwind's `--color-*`/`--font-*`/`--spacing-*` `@theme` prefixes) which
+Viewport's own prop-key scheme could reuse for key-range grouping.
+
+** Avoid: doubling a token family purely to cover a different default context
+Apple's `systemGroupedBackground` family exists only because grouped
+(inset-list) views need different *default* values than plain views in
+the same appearance — not a different meaning. *Recommendation*: prefer
+a context flag on ~surface~ resolution over minting a parallel
+`surface-grouped` role family; doubling roles per "container context"
+doesn't scale (Viewport would eventually need surface/surface-grouped/
+surface-sidebar/surface-inset/... instead of one role plus a resolution
+hint).
+
+** Avoid: per-component bg/fg/border triads authored independently with no shared contrast rule
+VS Code's ~350-name flat workbench namespace, where each component
+defines its own Background/Foreground/Border with no automatic
+on-*-contrast guarantee and only a thin, optional inheritance fallback
+(`foreground`, `focusBorder`, etc.), is the clearest cautionary case
+surveyed — it maximizes theme-author flexibility at the cost of token-
+count explosion and frequent contrast bugs (motivating community
+theme-linters). *Recommendation*: Viewport should bound the *core* slot
+count deliberately small (per shadcn's explicit ~20-role design goal)
+and rely on the bg/fg-pairing invariant (§ above) rather than growing a
+bespoke triad per widget kind.
+
+** Avoid: assuming spacing/elevation/motion are "just like color" in universality
+Two full-scope GUI systems in this survey (Apple, GNOME) have *no*
+spacing-token concept at all, and motion tokens are core in only 2 of 11
+systems overall. A protocol vocabulary that copies color's tiering
+structure onto spacing/motion without adjusting expectations will
+over-promise; these categories should be explicitly optional/extension-
+tier with degrade-gracefully semantics per viewer class, not assumed
+resolvable the way ~surface~/~text-primary~/~accent~/~error~ are.
+
+* 6. Summary table: Tier assignment by category
+
+| Category | Tier 1 (≥8/11 core) | Tier 2 (5–7/11 core) | Tier 3 (2–4/11, justified) |
+|---+---+---+---|
+| Color | surface, surface-raised, text-primary, text-secondary, border, accent, error | text-on-accent, warning, selection, focus-ring, text-disabled | success, link, info/hint, surface-overlay, accent-secondary (weak, not recommended) |
+| Typography | — | type-scale | font-family, lexical/syntax classification (separate namespace) |
+| Spacing | — | — | spacing-scale |
+| Radius | — | radius-scale | — |
+| Elevation | — | elevation (mechanism-agnostic ordinal) | — |
+| Motion | — | — | reduced-motion preference signal; duration/easing scale (weak) |

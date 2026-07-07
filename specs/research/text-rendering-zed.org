@@ -1,0 +1,90 @@
+#+TITLE: Text Rendering Notes — What to Borrow from Zed/GPUI
+#+DATE: 2026-07-06
+
+Research for the graphical (Zig/GPU) viewer's text quality. Zed's GPUI is
+the most recent serious from-scratch UI text stack; its published
+architecture maps remarkably well onto Viewport's node vocabulary.
+
+* GPUI's architecture (as published)
+
+- *Per-primitive shaders, not a general 2D library.* GPUI renders exactly:
+  rectangles (SDF-based, rounded corners by radius-shrink), drop shadows
+  (Evan Wallace's closed-form-×-sampled Gaussian approximation from Figma),
+  glyphs, icons, images. The CPU is data-driven; a =Scene= collects typed
+  primitives into layers drawn painter's-algorithm order: shadows → rects →
+  glyphs → icons → images, one instanced draw call per primitive type.
+- *Text shaping via the platform* (CoreText etc.), cached per
+  (text, font) line so shaping amortizes across frames.
+- *Glyph rasterization via the OS*, alpha-only, at CPU time — so text
+  matches native apps exactly. Color is applied by multiplication in the
+  shader, so the atlas stores one copy per glyph shape, not per color.
+- *Subpixel positioning:* up to 16 rasterized variants per glyph keyed by
+  fractional offset (CoreText adjusts antialiasing per subpixel position).
+  Variants live in a bin-packed GPU texture atlas.
+- Later addition: RGB-subpixel (ClearType-style) rendering on
+  Windows/Linux for standard-DPI legibility.
+- Budget framing: everything designed against 8.33 ms (120 fps).
+
+* Mapping onto Viewport
+
+The fit is almost 1:1 because our node vocabulary is deliberately small:
+
+| Viewport node/feature   | GPUI primitive            |
+|-------------------------+---------------------------|
+| box (bg, border, radius)| SDF rectangle             |
+| box shadow prop         | Wallace shadow            |
+| text                    | glyph quads from atlas    |
+| image / canvas(vector)  | image / icon textures     |
+| separator               | rectangle                 |
+| paint order             | scene layers              |
+
+Borrow list for the Zig viewer:
+
+1. Per-primitive shader set + typed scene + instanced draws. Skip the
+   general-purpose 2D library exactly as they did.
+2. Alpha-only glyph atlas with subpixel-position variants; bin-packing;
+   color-by-multiply.
+3. Platform rasterization (FreeType on Linux, CoreText/DirectWrite where
+   applicable) for native fidelity; shaped-line cache keyed
+   (content, font, size).
+4. RGB-subpixel as a config knob for standard-DPI displays.
+
+* The tension Zed does not have: deterministic measurement
+
+Viewport's reflow-only contract leans on "text measurement is pure
+computation" (roadmap §5.5): apps may run the same measurement as the
+viewer for pagination decisions without a round-trip. Platform shaping
+breaks cross-machine determinism — CoreText, DirectWrite, and
+FreeType/HarfBuzz produce different advances for the same nominal font,
+and the user's font may differ anyway.
+
+Options when text layer 2 opens:
+
+- *A. Canonical metrics, platform pixels.* Layout/measurement uses a
+  bundled shaper + metrics (HarfBuzz + a pinned default font's tables);
+  rasterization uses the platform. Deterministic layout, native-quality
+  pixels — but glyphs render inside advances computed from a different
+  font: acceptable for a default-font-first protocol, ugly for arbitrary
+  user fonts.
+- *B. Viewer-local metrics (drop cross-machine determinism).* Reflow-only
+  already means apps must not depend on exact geometry; pagination-quality
+  decisions then need the /viewer's/ measurement — either an app-side copy
+  of the viewer's shaper+font (fine when same machine, the common Tier-1/2
+  case) or a measurement query primitive (the IME-adjacent
+  reverse-direction question).
+- *C. Hybrid:* deterministic bundled metrics for the TS reference +
+  conformance corpus (golden images stay exact); platform metrics allowed
+  for interactive viewers, declared in ENV (=text_metrics: canonical |
+  platform=), with the app-side measurement library shipping the canonical
+  tables.
+
+Leaning C: it preserves the testing story and the pure-computation story
+where they matter (reference, conformance, headless pagination) without
+forbidding native-fidelity viewers. Decide within text layers 2–3.
+
+* Sources
+
+- [[https://zed.dev/blog/videogame][Leveraging Rust and the GPU to render user interfaces at 120 FPS — Zed blog]]
+- [[https://zed.tips/tips/subpixel-text-rendering][Crisp Text with Subpixel Rendering — Zed.tips]]
+- [[https://github.com/zed-industries/zed/discussions/53306][GPUI transform-group / pan-zoom camera discussion]] (the camera-container
+  precedent referenced in input-scaling.org)

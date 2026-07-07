@@ -1,0 +1,642 @@
+#+TITLE: Viewport Vocabulary Proposals — Round 2 Draft Standards
+#+SUBTITLE: States, opcodes, preferences, input cells, object types — synthesized from practitioner-opinion survey
+
+This report turns round-2 survey evidence into concrete DRAFT proposals for
+Viewport's open vocabularies. It builds directly on
+=specs/research/token-vocabulary-survey.org= (round 1: 11-system token-role
+survey) — refer there for the frequency tables and Tier 1/2/3 method; this
+document does not restate those tiers except where new evidence adjusts them.
+
+Status throughout: *DRAFT*. Nothing here is settled design. Items marked
+*CONTESTED* have real evidence on more than one side and should not be
+force-resolved by this document.
+
+* 1. Opinions synthesis: what practitioners say, and adjustments to the round-1 tiers
+
+** The sizing lesson is unanimous, and round-1's Tier 1 already obeys it
+Every source in this round — MD3 critiques, shadcn/ui discussions, DTCG's
+own naming guidance, VS Code post-mortems — converges on the same claim
+design-token literature has repeated for years: a small semantic set that's
+actually used beats a large one that isn't ("20 tokens covering 90% of the
+UI beats 200 nobody uses consistently"). Round-1's 7-role Tier 1 (surface,
+surface-raised, text-primary, text-secondary, border, accent, error) sits
+comfortably inside the range practitioners treat as the ceiling before
+diminishing returns set in (shadcn ships ~20-25 core variables and is
+*already* criticized as having unclear boundaries between adjacent roles).
+This is not new evidence for changing Tier 1's membership, but it is strong
+independent confirmation that Tier 1 should not grow much past its current
+size, and that any growth should come with explicit disambiguation notes
+(muted vs. secondary vs. accent-style confusion is the most common named
+complaint in the shadcn ecosystem).
+
+** Adjustment: promote the status triad (success/warning/error/info) as a unit, not error alone
+Round 1 already carries ~error~ in Tier 1 and ~warning~/~success~/~info~ as
+Tier 2/3 with a note to "standardize all three together or none." This
+round's shadcn evidence makes that recommendation concrete and load-bearing:
+GitHub Discussion #8986 shows the single most repeated feature request
+against the *reference* minimal token system is exactly this triad, teams
+that lack it build it by hand within days of starting a real project, and
+shadcn's own maintainers acknowledge the gap but decline to fix it for
+minimalism reasons — while a requester explicitly ties the omission to an
+accessibility failure (a colorblind user unable to safely hand-roll
+accessible status colors). *Adjustment*: promote ~warning~ and ~info~ from
+Tier 3 to ride alongside ~success~ as a single Tier-2 "status quartet"
+decision (error/warning/success/info decided together), rather than treating
+info as the weak trailing member of a severity ladder. Rationale: unlike
+most token debates, this one is resolved by who owns the default value —
+Viewport's viewer-owned theme model is structurally better positioned than
+shadcn's app-authored CSS variables to ship accessible defaults for all four
+at once, which removes the main reason shadcn's maintainers gave for holding
+back (variable brand interpretation) since the *values* are theme-owned,
+not app-owned.
+
+** Adjustment: surface needs an elevation *scale*, not a single surface-raised slot
+Round 1 already lists ~surface-raised~ as a distinct Tier-1 role (8/11 core)
+and separately carries ~elevation~ as an abstract ordinal at Tier 2. This
+round's practitioner evidence (fourzerothree's "Design System Chronicles,"
+MD3's own tonal-elevation history, dark-mode design guides) sharpens *why*:
+teams that start with one bg/surface-raised pair are reliably forced to
+expand to a 3-5 step ordered scale once components need to differentiate
+depth without shadows, and — critically — dark-mode elevation must get
+*lighter*, not shadowed, reversing the direction relative to light mode.
+Flutter's own churn (7 new tone-based surface roles added, `surfaceVariant`
+deprecated) is a second-hand confirmation that the "flat surface +
+surface-raised" model is exactly the thing MD3 itself outgrew.
+
+*Adjustment*: keep ~surface~ / ~surface-raised~ as the named Tier-1 pair
+(the round-1 evidence for exactly these two names as the addressable roles
+is solid), but make the elevation *scale* between them (and any levels
+beyond raised) an *active/derived* slot — an expression over ~surface~
+parameterized by an ordinal depth and the theme's light/dark axis — rather
+than a fixed independently-authored value per level. This reuses the
+already-settled active-slot mechanism and directly avoids the dark-mode
+inversion trap: the expression, not the app or a naive inverter, decides
+which direction "raised" moves in a given theme.
+
+** Adjustment: split "brand" from "accent" — contested, flag rather than force
+Multiple sources (fourzerothree, Contentful-style enterprise systems,
+Android Police's Material You critique) independently argue that a fixed
+marketing "brand" color and an interactive "accent" color serve different
+masters — brand is often fixed by guidelines, accent may need to shift for
+contrast/accessibility. shadcn's single `primary` conflates them. *This is
+CONTESTED for Viewport specifically*: Viewport's "viewer-private slot
+values, apps never see them, user may override any slot as total
+substitution" model is already in tension with brand-sensitive apps (Android
+Police's core complaint against Material You is exactly that: strong-brand
+apps resist system-imposed recoloring). Round 1 did not surface this
+tension because its systems are all app- or OS-authored, not viewer/user-
+authored on top of an app that itself doesn't chose colors. Recommendation:
+record this as an explicitly open question in `specs/design-decisions.md`
+(does an app get any brand-color escape hatch, or is uniformity-over-brand
+an accepted tradeoff of the model) rather than silently adding a `brand`
+slot — adding the slot without deciding the philosophical question would be
+worse than leaving it open.
+
+** Adjustment: regional/component-scoped slot namespaces are a real, recurring need
+shadcn's own maintainers forked a parallel `sidebar-*` namespace (7 tokens)
+and a separate 5-slot `chart-*` palette because the flat global table didn't
+serve a persistent-chrome region or data-visualization needs. This directly
+matches Viewport's own TUI-shaped test apps (dashboard, file-browser, chat
+all have a persistent-chrome-vs-content split). *Adjustment*: flag as an
+open design question for `specs/design-decisions.md` — does Viewport need a
+region/context-scoping dimension on slots (e.g. sidebar's `surface` resolves
+differently from the main content area's `surface`), or should apps compose
+this via multiple independent themed sub-trees? Round 1's "Avoid: doubling a
+token family purely to cover a different default context" principle
+(Apple's `systemGroupedBackground` critique) argues against a naive
+`surface-sidebar` duplication; the shadcn/Radix evidence argues the need is
+real. Recommend a context-flag-on-resolution mechanism (per round 1's own
+"Avoid" note) over a duplicated namespace, but this is not yet validated
+against Viewport's actual test apps — treat as open, not closed.
+
+** Adjustment: chart/data-viz color is a distinct "kind," not a UI role
+shadcn's `chart-1..5` token family (separate light/dark OKLCH values, no
+relation to `accent`/`primary`) is evidence that categorical/sequential
+palette needs are architecturally different from single-value interface
+roles. *Recommendation*: do not fold chart-series color into the flat Tier-1
+role vocabulary; treat it as a distinct object/token-family type (an
+array-valued slot, or use the `toneAt(hue,chroma,tone)` generative opcode
+from §3 to derive N distinguishable series programmatically). Flagged for
+`specs/design-decisions.md` as a new "kind" alongside role slots.
+
+** Adjustment: named roles over numbered scales — reaffirm, don't revisit
+Radix's alternative model (a 12-step numbered scale with fixed positional
+meaning per step, baking hover/active into adjacent steps) is explicitly
+preferred by some practitioners for its light/dark consistency. But the
+`Radixcn` tooling built specifically to reconcile Radix's numbering with
+shadcn's naming is reported as a net cost ("doubles up on tokens, cascade
+order, and theming APIs"). *Recommendation*: this is evidence *against*
+Viewport trying to support both models — reaffirm the already-settled
+named-role, non-cascading, atomic-substitution design rather than treating
+Radix's numbering as a rival proposal to adopt or hybridize.
+
+** Naming-hygiene rule worth codifying
+Independently repeated across MD3 critiques, shadcn/base16 postmortems, and
+DTCG's own naming guidance: name for role/intent, never for appearance or
+literal hue ("text-secondary" not "gray-text"; "text-subdued" not
+"text-gray"). base16's base08-0F dual-labeling (a slot named for one purpose
+silently treated as a fixed hue identity by consumers) is the clearest
+failure case — round 1 already recommends this pattern ("dual-labeling —
+one slot, context-dependent gloss") as something to *adopt* for generic
+slots like `accent-1..N`, but the broader lesson — a slot's *documented*
+role name must never imply a hue guarantee — should be stated as a general
+naming principle in `specs/design-decisions.md`, not just applied to the
+already-identified dual-labeling case.
+
+** Sizing/stability guidance to record verbatim
+- Keep Tier 1 in the ~15-25 slot range total across all categories, not per
+  category; MD3's and shadcn's complaints are about aggregate surface area,
+  not any one category.
+- Treat Tier-1 name *stability* as a first-order constraint. Flutter's
+  churn (19 roles added, 3 deprecated in one release) is cited more often
+  as a pain point than the original role count — name churn is worse than
+  name count. Once Viewport ships a Tier-1 name, avoid renaming/deprecating
+  it; add new tiers instead.
+- Composite/bundled value types (anything grouping several independently-
+  varying sub-fields, e.g. a hypothetical bundled focus-ring style with
+  color+width+offset) are reliably the highest-friction category in every
+  surveyed system (DTCG's `border`/`transition`/`typography` types stayed
+  contested for the spec's entire multi-year life). Defer any such compound
+  object type past v1, or ship it deliberately minimal.
+
+* 2. Draft standard STATE vocabulary
+
+Cross-referencing CSS, Qt, WinUI/Fluent, Compose, SwiftUI, GTK4, ARIA, and
+TUI idioms (fzf, tmux) shows interaction state splits cleanly into two
+families, matching Viewport's already-settled viewer-set vs. app-set cell
+distinction almost exactly.
+
+** Viewer-set states (raw input-modality, momentary/continuous)
+
+| State | Shape | Tier | Rationale |
+|---+---+---+---|
+| ~hover~ | continuous, pointer-capability-conditional | core | 91% of CSS pages use `:hover` (Web Almanac 2022); universal pointer-over primitive (GTK PRELIGHT, Qt/Fluent pointer-over, Compose hover). No-op for pure-TUI (no pointer). |
+| ~focus~ | discrete | core | 76% of CSS pages; the single most cross-platform-consistent raw state (Qt keyboard focus, WinUI FocusStates, Compose focus, SwiftUI isFocused, GTK FOCUSED). Must exist for TUI (keyboard-driven) viewers too. |
+| ~focus-visible~ | derived/active cell | core | Grew from <1% to ~25% of pages 2022-2025 precisely because it's a function of focus + last-input-modality (don't ring on mouse click, do ring on Tab). Ship as a standard *derived cell* (mirrors the already-settled `text-on-accent` pattern) computed from `focus` + a new ambient `input-modality` cell, not a second independent viewer-written boolean. |
+| ~pressed~ | discrete, momentary | core | WinUI, Android, Compose converge on "pressed" for the physical press-release; recommend this name over CSS's legacy `:active` to avoid colliding with an app-semantic "toggled/active" meaning (see below). |
+| ~dragged~ | discrete | extended | Compose models drag as a first-class concurrent interaction; GTK has DROP_ACTIVE. Not universal — extended tier. |
+| ~window-active~ / ~surface-active~ | discrete, surface-level | core | Qt's Active/Inactive ColorGroup, GTK's BACKDROP flag, tmux's pane-active-border-style vs. pane-border-style all model this at a *different granularity* than widget focus — whether the containing top-level surface/pane owns input focus. Needed so backgrounded windows/panes render distinctly (Qt explicitly special-cases tooltips into the Inactive group). |
+| ~focus-within~ | derived/active cell | extended | CSS `:focus-within` — computed by aggregating descendant focus, exactly the shape of a derived expression rather than a primitive. |
+
+** App-set states (domain-semantic, app decides based on its own model)
+
+| State | Shape | Tier | Rationale |
+|---+---+---+---|
+| ~disabled~ | discrete, ambient/inheritable | core | Present in every system surveyed (CSS `:disabled`, Qt Disabled ColorGroup, GTK INSENSITIVE, WinUI Disabled, ARIA `aria-disabled`, SwiftUI `isEnabled`). Universally suppresses hover/pressed/focus-visible regardless of key order (Android StateListDrawable, Qt, CSS UA behavior all agree). SwiftUI's `isEnabled` is explicitly an *ambient Environment value* inherited down a subtree, unlike momentary states — document `disabled` as inheritable-by-default and unconditionally highest-precedence. |
+| ~selected~ | discrete | core | ARIA `aria-selected`; GTK SELECTED; TUI's `fg+`/`bg+` convention (fzf) is effectively "current/selected." |
+| ~current~ | discrete | core | ARIA `aria-current` (page/step/location); TUI's cursor-row idiom. Distinct from `selected` — a multi-select list can have one `current` (cursor) row and many `selected` rows simultaneously. |
+| ~checked~ | discrete, tri-valued | core | ARIA `aria-checked` (true/false/mixed); GTK CHECKED. Near-universal for checkbox/radio/switch widgets. |
+| ~indeterminate~ / ~mixed~ | discrete | extended | ARIA's third `aria-checked` value for tri-state checkboxes; common enough to name, not needed by most widgets. |
+| ~toggled~ | discrete | extended | Models ARIA's `aria-pressed` sticky on/off toggle-button state. *Deliberately renamed* from ARIA's own "pressed" to avoid colliding with the viewer-set momentary `pressed` above — ARIA's own overloading of "pressed" for two different things is a documented real-world naming collision worth deliberately avoiding. |
+| ~expanded~ | discrete | core | ARIA `aria-expanded`; ubiquitous for disclosure/tree/accordion widgets. |
+| ~invalid~ | discrete | core | ARIA `aria-invalid`; pairs with the existing Tier-1 `error` color slot so form-field state can drive `error` through the same state-key mechanism as hover/focus, rather than an ad hoc property. |
+| ~required~ | discrete | extended | ARIA `aria-required`; common in form-heavy apps (Viewport's form-wizard) but not universal. |
+| ~busy~ | discrete, region-level | extended | ARIA `aria-busy`; relevant to dashboard/table-view async loading, region- not widget-scoped. |
+| ~read-only~ | discrete | extended | ARIA `aria-readonly`; "visible/interactive-looking but not editable," distinct nuance from `disabled`. |
+| ~active-descendant~ | discrete, ID reference, container-scoped | core | Reproduces `aria-activedescendant`/roving-tabindex's effective contract (one active item within a composite widget) *without* requiring the app to move real focus — sidesteps roving-tabindex's per-item tabindex juggling entirely. Belongs conceptually with states but is really an input-cell (see §5); listed here for completeness against the composite-widget pattern. |
+| ~default~ | structural fallback key | core | Already established in Viewport's design ("one-level fallback to default"). Confirmed, not new — every surveyed system needs an explicit base/fallback entry (Android's default-listed-last, CSS's base rule, WinUI's Normal state). |
+
+** Precedence recommendation
+
+1. *Disabled is a suppressor, not a peer.* Treat `disabled` as short-
+   circuiting `hover`/`pressed`/`focus-visible` unconditionally, regardless
+   of compound-cell key order — this is the one precedence rule that is
+   genuinely universal across every surveyed system (Android, Qt, CSS UA
+   behavior).
+2. *Don't hard-code one global linear order for everything else.* WinUI's
+   orthogonal-VisualStateGroups model (partition states into mutually-
+   exclusive groups so cross-group combination is additive, not competitive)
+   and Compose's InteractionSource (expose raw concurrent booleans, let the
+   consuming expression decide composition) both argue against a single
+   universal priority list. Group state keys into a few independent axes —
+   (a) pointer/press: hover < pressed; (b) focus: focus < focus-visible;
+   (c) app-semantic: selected/current/checked/toggled/expanded/invalid —
+   and let Viewport's existing "key order = precedence within a compound
+   cell" mechanism resolve conflicts only *within* an axis.
+3. Where axes genuinely do collide (an app supplies pressed, focused, and
+   selected together in one compound cell), Android's documented
+   StateListDrawable order — pressed > focused > selected > default-last —
+   is a reasonable default ordering to suggest, since it is the one
+   concrete, spec'd, real-world precedence list found in this survey (CSS
+   itself has no precedence rule beyond source order; this is a place
+   where Viewport can do better than CSS by picking a documented default).
+4. TUI/pure-keyboard viewers should be usable with just
+   {focus, pressed, selected, current, disabled} — hover, dragged,
+   focus-visible, and window-active layer in only when the viewer's input
+   model actually supports them.
+
+* 3. Draft expression OPCODE vocabulary (active slots)
+
+** Color-space recommendation
+Use OKLCH/OKLab as the default working space for every opcode below, not
+sRGB/HSL. Evidence: HSL/sRGB math has two independently-documented defects
+directly relevant to derived slots — (1) interpolating/scaling in HSL passes
+through a "muddy gray" region because the path cuts through the cylinder's
+center, and (2) HSL lightness does not track perceived brightness (yellow
+and blue at the same HSL lightness look nothing alike). OKLCH fixes both.
+Radix (OKLCH-based scale generation, explicitly to avoid "greenish/brownish"
+HSL-mixed dark stops) and Material's HCT (CAM16 hue/chroma + CIELAB
+lightness-as-"tone") independently converge on perceptual-space generation
+for the same reason. OKLCH is now Baseline web-platform-supported
+(`color-mix()`, relative color syntax) with ~87% browser support by 2026 —
+aligning Viewport with where the ecosystem already landed, not a fringe
+choice.
+
+** Color opcodes
+
+| Opcode | Signature | Tier | Rationale |
+|---+---+---+---|
+| ~mix~ | (a, b, t, space?) → color | core | The single most-used real-world color function (Sass `mix()`/CSS `color-mix()`/GTK3 `mix()`/chroma.js `mix()` all converge on identical semantics; ~10% of all color-manipulation calls in the 300K-file W3C SCSS survey). Expose `space` as an explicit parameter (culori/CSS both show interpolation-space choice materially changes results) rather than hardcoding one. |
+| ~lighten~ / ~darken~ | (color, amount) → color | core | 65% of *all* color-manipulation calls in the W3C SCSS survey (darken alone is 17% of *all* SCSS function calls, of any kind) — too dominant to omit. Must use OKLCH-lightness scale-toward-max/zero semantics (Sass `color.scale()`), *not* the legacy HSL-absolute-add semantics Sass is actively deprecating because it washes out or no-ops near gamut edges. |
+| ~setAlpha~ | (color, value) → color | core | Absolute alpha set; collapses Sass `rgba()`/`opacify()`/`transparentize()`, CSS `alpha()`, GTK3 `alpha()` into one op. |
+| ~adjustAlpha~ | (color, delta) → color | core | Relative alpha delta; folds Sass's `fade-in`/`fade-out`/etc. (~11% of color-manipulation calls) into one signed op instead of four near-duplicate names. |
+| ~contrastText~ | (color, lightOption, darkOption) → color | core | Picks whichever candidate has higher contrast against `color`. Matches CSS Color 5 `contrast-color()` (shipping in Safari/Firefox) and is exactly the shape of Viewport's already-settled `text-on-accent` derived cell. |
+| ~contrastRatio~ | (a, b) → scalar | core | Exposes the numeric ratio so expressions can branch/threshold; the primitive `contrastText` is presumably built from. |
+| ~withLightness~ / ~withChroma~ / ~withHue~ | (color, value) → color | core | Absolute per-channel OKLCH setters — the typed-opcode equivalent of CSS relative color syntax (`oklch(from color calc(l) c h)`). Splitting *set* from *adjust* avoids the ambiguity that made old `lighten`/`darken` confusing (users often wanted an absolute value, not a delta). Also matches the CSS WG's own conclusion from the SCSS survey data: real usage favors generic per-component syntax over one-off named adjusters. |
+| ~component~ | (color, channel) → scalar | core | Generic channel-extraction, parameterized by a channel enum (hue/chroma/lightness/r/g/b/alpha) — again mirroring the CSS WG's "relative, per-component syntax" conclusion rather than a long tail of named getters. |
+| ~clampToGamut~ | (color, targetGamut) → color | core | Explicit, spec-following gamut mapping (CSS Color 4's binary-search chroma-reduction in OKLCH), *not* naive RGB clipping. Necessary because even Chrome/Safari currently ship the wrong (hue-shifting) fast-clip method instead of the spec algorithm — Viewport should not repeat that mistake. `targetGamut` needs a Viewport-specific enum since ANSI 256-color and GPU wide-gamut targets don't map 1:1 onto the web's sRGB/P3/Rec2020 ladder. |
+| ~toneAt~ | (hue, chroma, tone) → color | extended | Generative (not adjustment) opcode: builds a color directly from HCT/OKLCH-style coordinates, generalizing Material's tonal-palette algorithm. Lets a whole Radix-style 12-step scale — or a chart-series palette (§1) — be expressed as N applications of one opcode over a shared hue/chroma pair. |
+| ~rotateHue~ | (color, degrees) → color | extended | Relative hue shift (Sass `adjust-hue`, Less `spin`, "complement" = rotate 180). Common enough for a dedicated op despite lower frequency than mix/lighten/darken. |
+| ~saturate~ / ~desaturate~ | (color, amount) → color | extended | Relative chroma scale toward max/zero; sugar over `withChroma` + scale, kept as named ops for readability. |
+| ~tint~ / ~shade~ | (color, amount) → color | extended | Named sugar for `mix(color, white, amount)` / `mix(color, black, amount)` (Less, GTK3 `shade()`); common enough an idiom to keep distinct from OKLCH-lightness `lighten`/`darken`. |
+| ~grayscale~ / ~invert~ | (color) → color | extended | Low-frequency convenience sugar (Sass/Less parity); safe to keep as sugar, not primitives. |
+
+*Contested*: which contrast algorithm backs `contrastText`/`contrastRatio`
+(WCAG2 relative luminance vs. APCA vs. a future WCAG3 metric). APCA was
+pulled from the WCAG3 working draft in 2023 after failing to reach
+consensus and WCAG3's contrast math is undetermined (possibly not settled
+before 2030); even CSS's own shipped `contrast-color()` leaves the
+algorithm deliberately UA-defined rather than picking one. *Recommendation*:
+make the algorithm a named, swappable parameter on the derived
+`text-on-accent`-style cell (`algorithm: "wcag2" | "apca"`), mirroring CSS's
+own hedge, rather than hardcoding one now.
+
+** General (non-color) opcodes
+(Filled by a follow-up survey pass: EUSES spreadsheet corpus, Web Almanac
+CSS calc()/min()/max()/clamp() usage, JSONLogic/CEL/Starlark language
+specs, Excel LAMBDA history, Figma expression fields.)
+
+The minimal set is empirically stable across every surveyed system:
+arithmetic, min/max/clamp, one conditional, comparisons, boolean
+and/or/not, string concat, rounding. Evidence: the top-15 Excel functions
+cover 69% of all formulas in the EUSES academic corpus, and IF/AND/OR
+alone are 99.8% of its logical category; real CSS calc() usage is shallow
+(88.5% of expressions use ≤2 operators; subtraction alone is 64% of
+operator usage, 96% of targets are length-typed); Figma's designer-facing
+expression fields ship exactly number/string/boolean + if/else with no
+loops — a production analog of active cells authored by non-programmers.
+Every safe-to-embed language surveyed (JSONLogic, CEL, Starlark) forbids
+user-defined functions, recursion, and unbounded loops — precisely the
+constraints active slots already impose — and Excel's LAMBDA (2020),
+which made the formula language Turing-complete after 30 deliberate years
+without it, is the canonical negative case for ever relaxing them.
+
+| Opcode | Signature | Tier | Rationale |
+|---+---+---+---|
+| ~add~ / ~sub~ / ~mul~ / ~div~ / ~neg~ | (num, num) → num | core | Universal arithmetic; sub is calc()'s dominant op (64%); div needs pinned error semantics (see notes). |
+| ~min~ / ~max~ | (num…) → num | core | Very high real usage (CSS, JSONLogic, spreadsheets). |
+| ~clamp~ | (min, val, max) → num | core | One opcode, not sugar — mirrors CSS clamp()'s fast adoption collapsing the min(max(…)) idiom. |
+| ~round~ | (num, ?precision) → num | core | Near-universal in presentation math (px snapping). |
+| ~floor~ / ~ceil~ / ~abs~ / ~mod~ | (num) → num | extended | Pixel-grid snapping and occasional needs; cheap once arithmetic exists. |
+| ~eq~ / ~ne~ / ~lt~ / ~le~ / ~gt~ / ~ge~ | (a, b) → bool | core | Ordering/equality to drive ~if~; single coercion policy (see notes). |
+| ~and~ / ~or~ / ~not~ | (bool…) → bool | core | 99.8% of Excel's logical category is IF/AND/OR. |
+| ~if~ | (bool, a, a) → a | core | The one conditional every surveyed language keeps. |
+| ~select~ | (index, options…) → a | extended | Discrete N-way switch (Excel CHOOSE); generalizes ~if~ without pattern matching. |
+| ~mix~ | (a, b, t) → num | extended | Scalar/dimension lerp (distinct from the color ~mix~). |
+| ~concat~ | (str…) → str | core | Universal (JSONLogic ~cat~, spreadsheet ~&~). |
+| ~format-num~ | (num, precision) → str | core | Covers most number-to-string needs without a formatting mini-language. |
+| ~bool-to-num~ / ~num-to-bool~ / unit resolvers | explicit conversions | extended | CEL-style explicit coercion instead of implicit rules. |
+
+*Explicit exclusions* (each with a surveyed cautionary case):
+- *Aggregation over ranges* (SUM/reduce/map/filter) — active cells
+  reference named scalar slots, not runtime-sized collections; JSONLogic's
+  array ops are the counter-example to reject.
+- *Loops / recursion / user-defined functions* — the LAMBDA lesson;
+  non-negotiable for DAG decidability.
+- *Computed-key lookup/indirection* (VLOOKUP-style) — a reference target
+  depending on a runtime value defeats static DAG dependency analysis at
+  DEFINE time.
+- *String parsing/regex* — unbounded complexity, locale-sensitive, outside
+  the 95% case.
+- *Easing evaluation as an opcode family* — real usage (~87% default or
+  simple bezier) shows easing is a closed *value type* (keyword | bezier
+  4-tuple | steps), consumed by transitions; a derivable curve needs only
+  arithmetic feeding a fixed-arity ~bezier(x1,y1,x2,y2)~ constructor.
+
+*Structural notes*:
+- *Coercion*: follow CEL — no implicit numeric conversion between
+  int/float/dimension; explicit conversion opcodes only. (JSONLogic's dual
+  ~==~/~===~ is the ambiguity to avoid; determinism across TS/Zig/Go
+  depends on this.)
+- *Division by zero*: surveyed languages disagree (Excel propagating
+  error value, CEL runtime error, CSS parse-time invalidity). Recommend a
+  propagating ~invalid~ sentinel with fallback to the slot's last-good
+  value or default — a cell must always resolve to *some* renderable value
+  at each render tick; evaluation must never halt the tree.
+- *Tiering*: CEL's subsettable standard library is working precedent for
+  core/extended, with the extended tier disableable per viewer security
+  profile.
+
+* 4. Draft standard PREFERENCE vocabulary
+
+** Core (app-elicited, cross-platform backed)
+
+| Preference | Value space | Tier | Fingerprinting note |
+|---+---+---+---|
+| ~color-scheme~ | {no-preference, light, dark} | core | CSS `prefers-color-scheme`; freedesktop portal `{0 no-pref,1 dark,2 light}`; iOS/Android/Windows equivalents. Realized almost entirely as viewer-side slot substitution, no app structural change. Chromium still classifies its header equivalent as *high-entropy*, requiring per-origin opt-in disclosure, even though the value alone is ~1 bit — strong validation of Viewport's existing "never ambient, always elicited" rule even for the lowest-entropy preference in the set. |
+| ~reduced-motion~ | {no-preference, reduce} | core | CSS + iOS `UIAccessibilityIsReduceMotionEnabled` + Android + freedesktop portal (1.21+). Genuinely behavior-changing (apps must skip/replace transitions), not just theming — must be a real cross-the-wire cell. Moderate fingerprinting weight (fewer users enable it than dark mode, so "true" is more identifying). |
+| ~contrast~ | {no-preference, more, less, custom} | core | CSS `prefers-contrast`; freedesktop `contrast {0,1}`. Distinct from `forced-colors` — this is "more/less contrast within the normal palette," realized via slot substitution. *Gap*: Windows has no native source for this axis standalone (only full High Contrast Mode) — document explicitly as "always no-preference on Windows" rather than synthesizing a fake signal. |
+| ~forced-colors-active~ | {none, active} | core | CSS `forced-colors`; Windows High Contrast Mode (`SPI_GETHIGHCONTRAST`). Architecturally distinct from `contrast`: strips background images/shadows/custom borders and forces a fixed system palette — apps must genuinely restructure (avoid content-bearing background images, honor an explicit opt-out), not just recolor. |
+| ~reduced-transparency~ | {no-preference, reduce} | core | CSS `prefers-reduced-transparency`; iOS `UIAccessibilityIsReduceTransparencyEnabled`. Pure opacity/blur slot substitution in practice — no evidence apps change structure/behavior for it. Low fingerprinting weight. |
+| ~bold-text~ | boolean | core | iOS `UIAccessibilityIsBoldTextEnabled` / Android bold-text; one of Apple's WWDC20 canonical "visually accessible" quartet alongside reduce-motion/contrast/transparency, but has no CSS media-query equivalent — worth including anyway on the strength of the iOS precedent. Can force reflow in apps doing manual text layout (relevant to Viewport's text-projection engine). |
+| ~text-scale~ | small ordinal bucket set (5-7 steps) | core | iOS Dynamic Type category, Android `font_scale`, GNOME `text-scaling-factor` all require genuine app-side reflow, directly relevant to Viewport's text-projection engine. *Must* be bucketed into a small ordinal enum (mirroring iOS's named Dynamic Type categories), *not* exposed as a raw float/continuous value — a continuous text-scale carries high fingerprinting entropy (near-unique combined with other signals), exactly the failure mode the small CSS/portal enums are designed to avoid. |
+
+** Extended
+
+| Preference | Value space | Tier | Rationale |
+|---+---+---+---|
+| ~reduced-data~ | {no-preference, reduce} | extended | Drafted in CSS Media Queries L5 since ~2018 but *zero* shipped browser support as of 2025 (WebKit raised privacy objections). Include as strictly app-elicited-on-demand (a one-time query, not a subscribed live cell) rather than assuming any platform will ever supply it passively — this is the clearest case in the whole preference set of "well-specified but never safely made ambient." |
+| ~color-vision-adjustment~ | enum {none, protanopia, deuteranopia, tritanopia, achromatopsia} | extended | OS-level display filters (iOS/Android/Windows) usually make this theming-only (viewer post-processes), but data-viz/chart-heavy apps genuinely want to know so they can pick distinguishable palettes proactively rather than relying on the filter — a real, narrow case for app-level elicitation. Low prevalence makes "true" highly identifying — gate behind explicit elicitation, never ambient. |
+| ~animation-scale~ | continuous 0x-10x | extended | Finer-grained superset of `reduced-motion` (Android's window/transition/animator duration scale). Keep `reduced-motion` boolean as the mandatory core cell; this continuous variant is opt-in/extended given its much higher fingerprinting entropy. |
+| ~inverted-colors~ | {none, inverted} | extended | CSS `inverted-colors`; macOS Smart/Classic Invert. No evidence apps change behavior beyond color rendering; viewers can typically satisfy as a pure post-process filter without app involvement at all. |
+
+** Recommended exclusion
+~accent-color~ (freedesktop bundles a user-chosen sRGB triple into the same
+"appearance" portal namespace as the genuine preferences above) carries no
+accessibility/behavior implication at all. *Recommendation*: explicitly
+exclude it from the preference-cell vocabulary; route it instead through
+the existing slot/theme substitution system (feeding the Tier-1 `accent`
+slot). Flagged specifically because the freedesktop precedent is exactly
+the kind of scope-creep that could otherwise smuggle a non-preference into
+this vocabulary by association.
+
+** Fingerprinting/policy notes
+- Tor Browser / Firefox resistFingerprinting mode forces canonical values
+  for `color-scheme`, `contrast`, and `reduced-motion` regardless of the
+  real OS setting, explicitly trading accessibility fidelity for anti-
+  fingerprinting uniformity — and Mozilla/Tor's own issue trackers treat
+  the resulting accessibility regression as unresolved tension, not a
+  solved problem. This validates that Viewport's "app-elicited under
+  policy" model needs a per-preference answer-truthfully-vs-canonical-
+  default policy knob, not one global switch.
+- Continuous-valued preferences (raw font scale, raw animation duration
+  scale) carry materially higher fingerprinting entropy than small enums —
+  bucket, don't expose raw floats, as a general rule for any future
+  preference cell.
+
+* 5. Draft INPUT-CELL vocabulary
+
+** Core continuous cells
+
+| Cell | Shape | Rationale |
+|---+---+---|
+| ~pointer-position~ | continuous, keyed by pointer-id: {pointerId, pointerType, x, y, targetNode, buttons, modifiers, seq} | Unifies mouse/pen/touch per DOM Pointer Events' per-contact-id convergence; multi-touch falls out for free by keying on pointer-id rather than inventing a separate touch vocabulary. Debounced per frame, matching how browsers coalesce `pointermove` to refresh rate by default. |
+| ~hover-target~ | continuous: {targetNode, pointerId} | Separated from position because apps commonly only need "what node am I over." Must stop updating while a pointer-capture is active elsewhere, mirroring DOM's over/enter/leave/out suppression rule under capture. |
+| ~scroll-delta~ | continuous: {deltaX, deltaY, unit, targetNode, seq} | WheelEvent's `deltaMode` distinction (discrete wheel notches vs. many small continuous touchpad deltas) means `unit` must be carried through, not assumed pixels. |
+| ~scroll-position~ | continuous, per scrollable node | Absolute offset, complementary to delta — needed for minimap/scrollbar rendering without re-integrating deltas. |
+| ~modifier-state~ | continuous bitmask | Mirrors Qt's shared `QInputEvent.modifiers()` base accessor — one always-current cell avoids duplicating modifier fields identically across every occurrence/continuous cell. |
+| ~focused-node~ | continuous, single ID reference | One focus-owner identity rather than per-node focus/blur pairs to wire up — real UIs treat focus as a single moving pointer, not N independent booleans. |
+| ~input-modality~ | ambient viewer-owned state {keyboard, pointer, touch} | Required substrate for the `focus-visible`-style derived state in §2; analogous to existing ambient preference cells like `color-scheme`. |
+
+** Core occurrence cells
+
+| Cell | Shape | Rationale |
+|---+---+---|
+| ~pointer-down~ / ~pointer-up~ | {targetNode, x, y, button, modifiers, pointerId, seq} | Primitives beneath `click` needed for drag-start/end and custom gesture recognition (DOM separates these from click, which additionally requires down+up on the same target without intervening cancel/drag-out). |
+| ~pointer-buttons~ | occurrence, live bitmask of held buttons | Distinct from down/up transitions; supports drag/rubber-band UI polling "is button still down" without replaying occurrence history. |
+| ~click~ | {targetNode, x, y, button, clickCount, modifiers, pointerId, seq} | `clickCount` (from DOM `UIEvent.detail`) removes the need for apps to reimplement double/triple-click timing detection themselves. |
+| ~key~ | {code (physical), key (logical), phase: press\vert repeat\vert release, modifiers, text?, seq} | Modeled on kitty's CSI-u explicit event-type field (press/repeat/release) plus DOM's physical/logical key split. Repeats stay occurrence events (not folded into continuous) but carry `phase` so apps can dedupe cheaply. |
+| ~text-commit~ | {text, source: ime\vert paste\vert autocomplete, seq} | The single most-consumed IME/paste output across Android (`commitText`), macOS (`insertText`), DOM (`compositionend.data`). Apps that don't render live preedit only ever need this — collapsing the richer composing protocol to one primitive when live rendering isn't needed. |
+| ~composing~ | occurrence/state boolean | Minimal companion to `text-commit`, letting an app at least suppress premature action on partial input without needing the full composition-session object below. |
+| ~active-descendant~ | {containerNode, activeId, seq} | Reproduces `aria-activedescendant`/roving-tabindex's contract (one active item within a composite widget) without requiring the app to move real focus at all. |
+
+** Extension-tier cells (flagged as straining the model)
+
+*IME composition* — genuinely strains the fire-on-write cell model. UI
+Events explicitly warns that receiving a keydown for an "accept" keystroke
+does not imply a composition was actually accepted; Android's
+`InputConnection` and macOS's `NSTextInputClient` are both two-way RPC
+interfaces (the IME calls methods on the app; the app answers queries like
+cursor-rect geometry for candidate-window placement), not simple event
+streams. A single `key` cell provably cannot carry CJK/IME input correctly.
+*Recommendation*: layer a `composition-session` compound/stateful cell
+(preedit-text, selection-in-preedit, start/update/end transitions) as an
+*extension*, keeping `text-commit`/`composing` as the core two apps that
+don't do live preedit rendering ever need. Separately flag that full IME
+support needs an app→viewer *geometry query* (cursor/selection screen rect
+for candidate-window placement, per macOS's `firstRectForCharacterRange:`)
+— a reverse data-flow direction the current cell model (viewer→app, or
+app-state-read) doesn't have. This is a genuinely new plumbing need, not
+just a new cell, and terminal emulators (WezTerm's `ime_preedit_rendering`
+config choosing viewer-drawn vs. OS-delegated preedit) show even the
+terminal-replacement domain treats this as a real unresolved fork.
+
+*Clipboard* — read and write are asymmetric and neither is naturally
+cell-shaped. Write is auto-granted on user gesture with no prompt in every
+major browser; read requires per-call consent in the strictest
+implementations (Firefox/Safari require a fresh gesture on every read;
+Chrome persists the grant). *Recommendation*: route clipboard-read through
+the same viewer-mediated consent channel as the file-picker/object-offer
+model (§6), not as a bare subscribable cell; model clipboard-write as a
+one-shot app→viewer command with ack, not an input cell at all.
+
+*Drag-and-drop* — really two features. In-app-only reordering is trivially
+cell-shaped (a continuous position cell + a drop occurrence). Cross-
+boundary drag (OS file drop, drag out to another app) carries a negotiated
+`DataTransfer`-like payload (type menu visible before consent, actual
+content readable only after drop) and should route through the same
+consent channel as object-offers (§6), not be modeled as a lightweight
+cell.
+
+*Touch/multi-touch gestures* (pinch/rotate/pan) — best modeled as
+viewer-computed *derived* cells from raw per-pointer-position cells
+(mirroring the `text-on-accent` derived-slot precedent), matching iOS's
+`UIGestureRecognizer` split between discrete gestures (tap/swipe, fire
+once) and continuous gestures (pinch/rotate/pan, a Began→Changed→Ended
+state machine). Apps should not have to reimplement gesture recognition
+from raw touch points.
+
+*Gamepad* — the input surface that most strains the model. The Gamepad API
+has *no* per-button/per-axis events at all; apps must poll
+`getGamepads()` every frame. There is no underlying "write" event to key a
+cell update on — the signal is continuously-true state (button held, stick
+deflected) that is sampled, not pushed. Modeling it as a standard
+continuous cell that "ticks debounced per frame" (per Viewport's existing
+continuous-cell contract) is a reasonable fit only if continuous cells are
+explicitly defined to tick on a fixed schedule regardless of value change —
+a subtly different contract than other continuous cells (cursor position,
+scroll), which tick because something is actively changing. *Flag this
+distinction explicitly wherever continuous-cell semantics get formally
+specified.*
+
+** Cross-cutting cell design notes
+- Every occurrence cell should carry a monotonic ~seq~ field (metadata),
+  since neither DOM (ordering guaranteed only within one target's dispatch)
+  nor terminal byte streams provide anything stronger than a strictly
+  ordered stream — an explicit seq lets apps detect drops/reordering across
+  a transport without relying on wall-clock timestamps.
+- A ~synthetic~ provenance boolean (mirroring Qt's `QEvent.spontaneous()`)
+  should be considered for occurrence cells, since Viewport's own
+  automation API (`ViewportPage.click()` etc.) injects synthetic input and
+  apps/viewers may need to distinguish real user action from
+  automation-driven action.
+- ~pointer-capture~ (an app-to-viewer request re-targeting subsequent
+  pointer events to a node regardless of hit-testing) needs an explicit
+  op/cell pair or drag interactions (sliders, resize handles) will break
+  the moment the pointer leaves the node's bounds mid-drag — flagged as a
+  needed primitive, not yet in the core list above.
+- ~show-focus-indicator~ (a derived boolean per node, computed from
+  `focused-node` + `input-modality`) directly reproduces the
+  `:focus-visible` heuristic split between "has focus" and "should show a
+  ring" as a standard derived slot, keeping the policy in the viewer where
+  theme/accessibility settings already live — listed in §2 as a state but
+  worth cross-referencing here since it depends on input cells to compute.
+
+* 6. Draft OBJECT-TYPE vocabulary + offer/request flow
+
+Every mature consent-mediated transfer system surveyed (xdg-desktop-portal,
+Wayland DnD/clipboard, HTML DataTransfer, macOS file promises, File System
+Access API, Android SAF, iOS document picker) converges on the same shape:
+a cheap, async, cancelable *offer/negotiation* phase (types visible,
+content withheld) → explicit user-gated *grant* → either a *capability
+handle* (opaque, for persistent/large/re-usable access) or a *one-shot copy*
+(for transient access). Large or continuous payloads move on a separate
+data-plane channel, never inlined into the control-plane consent message.
+
+** Recommended object types
+
+| Type | Shape | Tier | Rationale |
+|---+---+---+---|
+| ~object-handle~ | opaque, viewer-issued capability reference | core | Never a raw path — converges across File System Access API (`FileSystemFileHandle`), xdg-portal Documents (FUSE-mounted view), iOS security-scoped URLs. Opacity prevents inferring structure/identity the app wasn't granted. |
+| ~file-handle~ | single readable/writable file | core | Universal across every surveyed system (File System Access, SAF `ACTION_OPEN_DOCUMENT`, iOS document picker, portal FileChooser+Documents). |
+| ~directory-handle~ | recursive/tree access | core | `FileSystemDirectoryHandle`; iOS bookmark-for-directory support. |
+| ~blob-copy~ | one-shot imported byte payload, no persistent reference | core | Matches Android `ACTION_GET_CONTENT`'s transient-copy semantics and dropped-`File`-object semantics when the app doesn't need durable access. |
+| ~stream-handle~ | reference to a continuous media source, resolved out-of-band | core | Matches xdg-portal ScreenCast/Camera's PipeWire-node handoff — actual media flows on a separate high-bandwidth channel entirely out of band from the consent RPC. |
+| ~clipboard-object~ | ordered list of {format, handle-or-inline} alternatives | extended | Matches Wayland/HTML DataTransfer's multi-mime-type offer with post-hoc format selection by the receiver. |
+
+** Offer/request flow recommendation
+
+1. *Async, cancelable request object*, not a blocking call — modeled on
+   xdg-desktop-portal's Request pattern (every portal call returns
+   immediately with a request handle; the actual result arrives later via
+   a response signal), because consent dialogs can take arbitrarily long
+   and must not block the control channel or hit an RPC timeout.
+   Lifecycle states: ~offer-pending~ / ~offer-granted~ / ~offer-denied~ /
+   ~offer-cancelled~.
+2. *Type menu before consent, content after.* HTML DnD's "protected mode"
+   (only MIME-type keys visible during dragover; actual content
+   inaccessible until drop) and Wayland's advertise-types-then-accept
+   pattern both show an app should be able to see *that* an object of a
+   given type is offered, and pick a format, before the user commits or
+   any bytes move — an ~object-type-menu~ op, cheap and pre-consent.
+3. *Handle over bytes for anything large/persistent.* Never inline object
+   bytes into the control-plane message channel; resolve an accepted offer
+   to a reference (handle/URI/stream id), dereferenced over a distinct
+   data-plane path — this keeps wire-format size bounds intact for the
+   control channel (directly reusing the settled 24-byte-header design's
+   implicit assumption of small control messages).
+4. *Declare intent (transient vs. persistent) at request time.* Android's
+   `ACTION_GET_CONTENT` (transient, app must copy to keep) vs.
+   `ACTION_OPEN_DOCUMENT` (persistable, capped at 512/128 concurrent
+   grants) is good precedent: let the requesting app declare "I want this
+   once" vs. "I want to keep referencing this" as a ~grant-scope~
+   preference, and let the viewer impose (and expose to the app) a cap on
+   live persistent grants.
+5. *Make handle validity observable, not just discoverable via failure.*
+   The File System Access API's most common real-world bug is "permission
+   rehydration" — a stored handle deserializes fine and looks usable, but
+   the first write throws because permission silently lapsed. Expose a
+   ~handle-validity~ continuous cell the app can check/subscribe to before
+   attempting use, rather than making failure the only signal.
+6. *Explicit access-scope brackets.* iOS's
+   `startAccessingSecurityScopedResource()`/`stopAccessingSecurityScopedResource()`
+   pattern — an explicit begin/end bracket around active use of a handle —
+   lets the viewer know when a handle is actively in use and enforce a
+   concurrency cap cleanly (iOS and Android both impose numeric ceilings on
+   live grants). Recommend ~access-scope-begin~/~access-scope-end~ opcodes.
+7. *Lazy/promised materialization for large objects*, per macOS's
+   `NSFilePromiseProvider` — a source can advertise an object cheaply and
+   only realize/stream it once the destination actually accepts, avoiding
+   eager copies of large or not-yet-existent files.
+8. *Explicit backpressure for data-plane streaming.* Naive blocking
+   write-all/read-all over a fixed pipe has caused real bugs (GTK clipboard
+   "broken pipe" failures on large payloads over Wayland) — any streamed
+   object transfer should mandate non-blocking, chunked I/O or explicit
+   backpressure, not assume large payloads always fit a synchronous
+   transfer.
+
+** Cautionary anti-pattern (do not replicate)
+Android's Storage Access Framework is widely described by developers as
+"difficult and poorly documented... poor UX, poor performance, poor
+reliability," largely because it fragments the same underlying capability
+across a mismatched mix of `ContentResolver`/`DocumentFile` calls and three
+overlapping intents. *Recommendation*: expose one coherent object-handle
+type family with persistence/duration as an explicit parameter, not
+multiple competing entry points for the same underlying capability.
+
+* 7. Cross-cutting observations and open decisions left by these drafts
+
+** Cross-cutting observations
+- *The viewer-owned-defaults model resolves several tensions app-authored
+  systems can't.* shadcn's status-quartet gap exists because the
+  reference system is app-authored CSS variables with no central owner to
+  ship accessible defaults; Viewport's viewer-owned theme model can ship
+  accessible success/warning/info/error defaults centrally, which is a
+  structural advantage worth stating explicitly in `specs/design-decisions.md`
+  rather than leaving implicit.
+- *The active-slot/derived-cell mechanism is doing a lot of load-bearing
+  work across every vocabulary in this report* — elevation scales (§1),
+  `text-on-accent`/`contrastText` (§3), `focus-visible`/`focus-within`
+  (§2/§5), gesture recognition (§5), and chart-series generation (§1) all
+  independently want the same "compute this from other cells via an
+  inspectable expression" mechanism. This is strong convergent validation
+  of the already-settled active-slot design, not a new finding, but worth
+  flagging as evidence the mechanism is more central to the eventual
+  standard-library surface than the original design note anticipated.
+- *Consent/capability handling recurs identically across three input
+  surfaces* (clipboard-read, cross-boundary drag-and-drop, and arguably any
+  future privacy-sensitive device like a gamepad or camera) — all three
+  independently want the same viewer-mediated, async, cancelable,
+  type-then-content consent flow already drafted for object-offers in §6.
+  Worth generalizing into one reusable consent primitive rather than
+  inventing three ad hoc variants as each surface gets specified.
+- *Some data needs to flow app→viewer for the viewer's own UI*, not just
+  viewer→app as input. IME candidate-window placement (cursor-rect query)
+  and drag-effect negotiation (`effectAllowed`/`dropEffect`) both need this
+  reverse direction. If Viewport's protocol is currently strictly
+  viewer→app cells plus app→viewer property writes, this "ask the app a
+  question, get an answer" shape may need its own primitive.
+- *Naive perceptual/contrast math fails even when the taxonomy is
+  correct.* MD3's dynamic color, VS Code's shipped contrast bugs, and
+  base16's brightness-ordering violations are all cases where the role
+  vocabulary was fine but the *generated values* weren't legible — a
+  reminder that Viewport's DAG-checked expression validation (structural
+  correctness) is necessary but not sufficient; contrast/legibility needs
+  its own validation pass (e.g. CI contrast checks against real theme
+  values), which is a tooling/process gap, not a vocabulary gap.
+
+** Open decisions each draft still leaves (do not force-resolve)
+- *CONTESTED*: brand vs. accent as separate slots (§1) — real tension
+  between Viewport's uniform-override model and brand-sensitive apps;
+  needs a philosophical decision, not just a new slot.
+- *CONTESTED*: region/context-scoped slot namespaces (sidebar-style) vs. a
+  context-flag-on-resolution mechanism (§1) — real need shown by shadcn's
+  own fork, but not yet validated against Viewport's actual test apps.
+- *CONTESTED*: contrast algorithm for `contrastText`/`text-on-accent`
+  (WCAG2 vs. APCA vs. future WCAG3) — genuinely unsettled upstream even in
+  CSS itself; recommend a swappable named parameter, not a pick.
+- *Filled by follow-up pass*: the general (non-color) opcode vocabulary is
+  now drafted in §3 with corpus evidence (EUSES, Web Almanac,
+  CEL/Starlark/JSONLogic/Figma). Remaining open within it: the
+  ~invalid~-sentinel fallback semantics (last-good vs. default) and the
+  dimension/unit type system feeding unit-resolution conversions.
+- *Open*: whether `reduced-data` and `color-vision-adjustment` should ever
+  be answerable ambiently under a strict policy tier, given no platform has
+  found a safe passive-disclosure mechanism for either.
+- *Open*: IME's reverse-direction geometry query and drag-and-drop's
+  payload negotiation both need a data-flow primitive the current
+  cell-only model doesn't have; whether this becomes a new primitive class
+  or is shoehorned into existing mechanisms is unresolved.
+- *Open*: chart/data-viz color as a distinct object "kind" (§1) — flagged
+  as architecturally different from role slots, but no concrete shape
+  (array-valued slot? separate object type?) has been drafted yet.

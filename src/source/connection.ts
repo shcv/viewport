@@ -9,12 +9,14 @@
 
 import type {
   AppConnection,
-  InputEvent,
+  CellUpdate,
+  EnvInfo,
   VNode,
   PatchOp,
   SlotValue,
   SchemaColumn,
   OutputMode,
+  Subscription,
 } from '../core/types.js';
 import { SourceState } from './state.js';
 
@@ -37,8 +39,18 @@ export function createSourceConnection(
 }
 
 export class SourceConnection implements AppConnection {
-  private inputHandlers: Array<(event: InputEvent) => void> = [];
   private resizeHandlers: Array<(width: number, height: number) => void> = [];
+  private cellUpdateHandlers: Array<(update: CellUpdate) => void> = [];
+  /**
+   * Updates that arrived before any handler was registered. With a
+   * synchronous transport (the harness) the viewer's answer to a
+   * SUBSCRIBE lands while the app's setup() is still running — before
+   * onCellUpdate(). Buffer and replay so the elicitation isn't lost.
+   */
+  private pendingUpdates: CellUpdate[] = [];
+  private errorHandlers: Array<(error: { code: string; message: string; slot?: number }) => void> = [];
+  private envHandlers: Array<(env: EnvInfo) => void> = [];
+  private _env: EnvInfo | null = null;
   private _width: number;
   private _height: number;
   readonly outputMode: OutputMode;
@@ -81,27 +93,74 @@ export class SourceConnection implements AppConnection {
     this.state.emitData(schemaSlot, row);
   }
 
-  onInput(handler: (event: InputEvent) => void): void {
-    this.inputHandlers.push(handler);
-  }
-
   onResize(handler: (width: number, height: number) => void): void {
     this.resizeHandlers.push(handler);
   }
 
-  /** Deliver an input event from the viewer to the app's handlers. */
-  deliverInput(event: InputEvent): void {
-    for (const handler of this.inputHandlers) {
-      handler(event);
+  subscribe(cells: Array<number | Subscription>): void {
+    this.state.subscribe(
+      cells.map((c) => (typeof c === 'number' ? { slot: c } : c)),
+    );
+  }
+
+  onCellUpdate(handler: (update: CellUpdate) => void): void {
+    this.cellUpdateHandlers.push(handler);
+    if (this.pendingUpdates.length > 0) {
+      const buffered = this.pendingUpdates;
+      this.pendingUpdates = [];
+      for (const update of buffered) handler(update);
     }
   }
 
-  /** Deliver a resize event to the app's handlers. */
-  deliverResize(width: number, height: number): void {
-    this._width = width;
-    this._height = height;
-    for (const handler of this.resizeHandlers) {
-      handler(width, height);
+  onError(handler: (error: { code: string; message: string; slot?: number }) => void): void {
+    this.errorHandlers.push(handler);
+  }
+
+  onEnv(handler: (env: EnvInfo) => void): void {
+    this.envHandlers.push(handler);
+  }
+
+  get env(): EnvInfo | null {
+    return this._env;
+  }
+
+  /** Deliver UPDATE cell writes from the viewer to the app's handlers. */
+  deliverUpdates(updates: CellUpdate[]): void {
+    if (this.cellUpdateHandlers.length === 0) {
+      this.pendingUpdates.push(...updates);
+      return;
+    }
+    for (const update of updates) {
+      for (const handler of this.cellUpdateHandlers) {
+        handler(update);
+      }
+    }
+  }
+
+  /** Deliver an ERROR from the viewer to the app's handlers. */
+  deliverError(error: { code: string; message: string; slot?: number }): void {
+    for (const handler of this.errorHandlers) {
+      handler(error);
+    }
+  }
+
+  /**
+   * Deliver an ENV message. ENV is the continuous advisory signal: it
+   * updates the connection's dimensions and fires both env and resize
+   * handlers (resize is just another ENV).
+   */
+  deliverEnv(env: EnvInfo): void {
+    this._env = env;
+    const resized = env.displayWidth !== this._width || env.displayHeight !== this._height;
+    this._width = env.displayWidth;
+    this._height = env.displayHeight;
+    for (const handler of this.envHandlers) {
+      handler(env);
+    }
+    if (resized) {
+      for (const handler of this.resizeHandlers) {
+        handler(env.displayWidth, env.displayHeight);
+      }
     }
   }
 }

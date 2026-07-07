@@ -5,7 +5,7 @@
  * re-ordering children, text filtering, schema + data records.
  */
 
-import { defineApp, box, text, scroll, column, row, input, clickable, separator } from '../app-sdk/index.js';
+import { defineApp, box, text, scroll, column, row, input, clickable, separator, cellInput } from '../app-sdk/index.js';
 import type { AppConnection, SchemaColumn } from '../core/types.js';
 
 const ID = {
@@ -198,53 +198,47 @@ export const tableViewApp = defineApp({
 
     buildTree();
 
-    conn.onInput((event) => {
-      if (event.kind === 'value_change' && event.target === ID.FILTER_INPUT) {
-        filter = event.value ?? '';
-        selectedRow = -1;
+    const inputCells = cellInput(conn);
+
+    inputCells.onTextCommit(ID.FILTER_INPUT, (commit) => {
+      filter = commit.text;
+      selectedRow = -1;
+      buildTree();
+    });
+
+    inputCells.onClick((click) => {
+      const t = click.target ?? 0;
+      // Column header click
+      for (let i = 0; i < COLUMNS.length; i++) {
+        if (t === ID.TABLE_HEADER + 1 + i) {
+          const col = COLUMNS[i];
+          if (sortCol === col) {
+            sortAsc = !sortAsc;
+          } else {
+            sortCol = col;
+            sortAsc = true;
+          }
+          buildTree();
+          return;
+        }
+      }
+      // Row click
+      if (t >= ID.ROW_BASE) {
+        const index = (t - ID.ROW_BASE) % 1000;
+        selectedRow = index;
         buildTree();
       }
-
-      if (event.kind === 'click') {
-        const t = event.target ?? 0;
-        // Column header click
-        for (let i = 0; i < COLUMNS.length; i++) {
-          if (t === ID.TABLE_HEADER + 1 + i) {
-            const col = COLUMNS[i];
-            if (sortCol === col) {
-              sortAsc = !sortAsc;
-            } else {
-              sortCol = col;
-              sortAsc = true;
-            }
-            buildTree();
-            return;
-          }
-        }
-        // Row click
-        if (t >= ID.ROW_BASE) {
-          const index = (t - ID.ROW_BASE) % 1000;
-          selectedRow = index;
-          buildTree();
-        }
-      }
-
-      if (event.kind === 'key') {
-        const filtered = getFiltered();
-        switch (event.key) {
-          case 'ArrowUp':
-          case 'k':
-            selectedRow = Math.max(0, selectedRow - 1);
-            buildTree();
-            break;
-          case 'ArrowDown':
-          case 'j':
-            selectedRow = Math.min(filtered.length - 1, selectedRow + 1);
-            buildTree();
-            break;
-        }
-      }
     });
+
+    inputCells
+      .onKey(['ArrowUp', 'k'], () => {
+        selectedRow = Math.max(0, selectedRow - 1);
+        buildTree();
+      })
+      .onKey(['ArrowDown', 'j'], () => {
+        selectedRow = Math.min(getFiltered().length - 1, selectedRow + 1);
+        buildTree();
+      });
 
     return {};
   },

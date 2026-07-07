@@ -1,11 +1,11 @@
 /**
  * Counter app — the simplest interactive test case.
  *
- * Exercises: basic tree, patches (content update), click handling,
- * keyboard input, focus management.
+ * Exercises: basic tree, patches (content update), CLICK/KEY cell
+ * subscriptions via the SDK input router.
  */
 
-import { defineApp, box, text, clickable, column, row } from '../app-sdk/index.js';
+import { defineApp, box, text, clickable, column, row, cellInput } from '../app-sdk/index.js';
 import type { AppConnection } from '../core/types.js';
 
 // Stable IDs for all nodes
@@ -77,47 +77,14 @@ export const counterApp = defineApp({
       ])
     );
 
-    // Handle input events
-    conn.onInput((event) => {
-      if (event.kind === 'click') {
-        switch (event.target) {
-          case ID.DEC_BTN:
-          case ID.DEC_LABEL:
-            count--;
-            updateDisplay();
-            break;
-          case ID.INC_BTN:
-          case ID.INC_LABEL:
-            count++;
-            updateDisplay();
-            break;
-          case ID.RESET_BTN:
-          case ID.RESET_LABEL:
-            count = 0;
-            updateDisplay();
-            break;
-        }
-      }
-
-      if (event.kind === 'key') {
-        switch (event.key) {
-          case 'ArrowUp':
-          case 'k':
-            count++;
-            updateDisplay();
-            break;
-          case 'ArrowDown':
-          case 'j':
-            count--;
-            updateDisplay();
-            break;
-          case 'r':
-            count = 0;
-            updateDisplay();
-            break;
-        }
-      }
-    });
+    // Cell-driven input: clicks routed by target, keys filtered by name.
+    cellInput(conn)
+      .onClick([ID.DEC_BTN, ID.DEC_LABEL], () => { count--; updateDisplay(); })
+      .onClick([ID.INC_BTN, ID.INC_LABEL], () => { count++; updateDisplay(); })
+      .onClick([ID.RESET_BTN, ID.RESET_LABEL], () => { count = 0; updateDisplay(); })
+      .onKey(['ArrowUp', 'k'], () => { count++; updateDisplay(); })
+      .onKey(['ArrowDown', 'j'], () => { count--; updateDisplay(); })
+      .onKey('r', () => { count = 0; updateDisplay(); });
 
     return {};
   },

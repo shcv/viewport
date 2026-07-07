@@ -1,5 +1,15 @@
 export { defineApp, RecordingConnection } from './app.js';
 export type { RecordedMessage } from './app.js';
+export { cellInput, InputCells } from './input.js';
+export type {
+  ClickValue,
+  KeyValue,
+  TextCommitValue,
+  ScrollValue,
+  FocusValue,
+  PointerValue,
+  SubscriptionOptions,
+} from './input.js';
 export {
   box, text, scroll, input, separator, image, canvas,
   clickable, row, column, heading, label, muted,

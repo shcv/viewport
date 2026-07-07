@@ -5,9 +5,12 @@
  * integrity, screenshot comparison, and accessibility checks.
  */
 
-import type { RenderTree, RenderNode, VNode } from '../core/types.js';
+import type { RenderTree, RenderNode, VNode, SubscribeMessage } from '../core/types.js';
 import { walkTree, countNodes, treeDepth } from '../core/tree.js';
 import { textProjection, diffTextProjection } from '../core/text-projection.js';
+import { textOf } from '../core/text-runs.js';
+import { InputCell } from '../core/slots.js';
+import type { CellProfiler } from '../viewer/profiler.js';
 
 export interface QualityReport {
   passed: boolean;
@@ -23,8 +26,28 @@ export interface QualityCheck {
   details?: string;
 }
 
+export interface QualityCheckOptions {
+  /** Attached profiler (see src/viewer/profiler.ts) — enables the storm checks. */
+  profiler?: CellProfiler | null;
+  /** SUBSCRIBE messages observed during the run — enables the policy-gap check. */
+  subscriptions?: SubscribeMessage[];
+}
+
+/**
+ * Continuous input cells whose native event rate can exceed anything a
+ * sane maxRateHz/debounceMs policy would allow (pointer move, scroll).
+ * Subscribing to these with no delivery policy is guardrail #1 in
+ * specs/research/input-scaling.org's bad-pattern catalogue: an
+ * unbounded subscription turns a 60+ Hz signal into 60+ UPDATE
+ * round-trips per second.
+ */
+const HIGH_RATE_CELLS: ReadonlySet<number> = new Set([
+  InputCell.POINTER_POSITION,
+  InputCell.SCROLL_POSITION,
+]);
+
 /** Run all quality checks on a render tree. */
-export function runQualityChecks(tree: RenderTree): QualityReport {
+export function runQualityChecks(tree: RenderTree, options: QualityCheckOptions = {}): QualityReport {
   const checks: QualityCheck[] = [
     checkTreeIntegrity(tree),
     checkNodeIdUniqueness(tree),
@@ -33,6 +56,9 @@ export function runQualityChecks(tree: RenderTree): QualityReport {
     checkInteractiveAccessibility(tree),
     checkDepthLimit(tree),
     checkContentPresence(tree),
+    checkSubscriptionPolicyGaps(options.subscriptions ?? []),
+    checkWriteStorms(options.profiler ?? null),
+    checkFanoutCascades(options.profiler ?? null),
   ];
 
   const passed = checks.every((c) => c.severity !== 'error' || c.passed);
@@ -322,10 +348,89 @@ function checkContentPresence(tree: RenderTree): QualityCheck {
   };
 }
 
+/**
+ * Storm-detection checks (specs/research/input-scaling.org →
+ * bad-pattern catalogue #1/#2/#3): flag apps whose subscriptions or
+ * cell traffic would drag the pipeline to a high-frequency source's
+ * rate. Storm/cascade checks are no-ops (info, passing) when no
+ * profiler was attached to the run.
+ */
+
+function checkSubscriptionPolicyGaps(subscriptions: SubscribeMessage[]): QualityCheck {
+  const gaps: string[] = [];
+  const seen = new Set<number>();
+  for (const msg of subscriptions) {
+    for (const sub of msg.subscriptions) {
+      if (!HIGH_RATE_CELLS.has(sub.slot)) continue;
+      if (sub.maxRateHz !== undefined || sub.debounceMs !== undefined) continue;
+      if (seen.has(sub.slot)) continue;
+      seen.add(sub.slot);
+      gaps.push(`slot ${sub.slot} (high-rate cell) subscribed with no maxRateHz/debounceMs`);
+    }
+  }
+
+  if (gaps.length > 0) {
+    return {
+      name: 'subscription-policy-gaps',
+      passed: false,
+      severity: 'warning',
+      message: `${gaps.length} high-rate subscription(s) with no delivery policy`,
+      details: gaps.join('\n'),
+    };
+  }
+
+  return {
+    name: 'subscription-policy-gaps',
+    passed: true,
+    severity: 'info',
+    message: 'All high-rate cell subscriptions declare a delivery policy',
+  };
+}
+
+function checkWriteStorms(profiler: CellProfiler | null): QualityCheck {
+  if (!profiler) {
+    return { name: 'write-storms', passed: true, severity: 'info', message: 'Profiler not attached' };
+  }
+  const storms = profiler.storms.filter((s) => s.kind === 'write-storm');
+  if (storms.length > 0) {
+    const details = storms
+      .map((s) => `slot ${s.slot}: ${s.count} writes within ${s.windowMs}ms`)
+      .join('\n');
+    return {
+      name: 'write-storms',
+      passed: false,
+      severity: 'warning',
+      message: `${storms.length} write-storm(s) detected`,
+      details,
+    };
+  }
+  return { name: 'write-storms', passed: true, severity: 'info', message: 'No write storms detected' };
+}
+
+function checkFanoutCascades(profiler: CellProfiler | null): QualityCheck {
+  if (!profiler) {
+    return { name: 'fanout-cascades', passed: true, severity: 'info', message: 'Profiler not attached' };
+  }
+  const cascades = profiler.storms.filter((s) => s.kind === 'fanout-cascade');
+  if (cascades.length > 0) {
+    const details = cascades
+      .map((s) => `slot ${s.slot}: single write dirtied ${s.fanOut} dependents (threshold ${s.threshold})`)
+      .join('\n');
+    return {
+      name: 'fanout-cascades',
+      passed: false,
+      severity: 'warning',
+      message: `${cascades.length} fan-out cascade(s) detected`,
+      details,
+    };
+  }
+  return { name: 'fanout-cascades', passed: true, severity: 'info', message: 'No fan-out cascades detected' };
+}
+
 // ── Helpers ────────────────────────────────────────────────────────
 
 function hasTextContent(node: RenderNode): boolean {
-  if (node.type === 'text' && node.props.content) return true;
+  if (node.type === 'text' && textOf(node.props)) return true;
   return node.children.some(hasTextContent);
 }
 

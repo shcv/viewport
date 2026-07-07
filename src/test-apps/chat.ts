@@ -5,7 +5,7 @@
  * content growth, child insertion patches, focus handling.
  */
 
-import { defineApp, box, text, scroll, column, row, input, clickable, separator } from '../app-sdk/index.js';
+import { defineApp, box, text, scroll, column, row, input, clickable, separator, cellInput } from '../app-sdk/index.js';
 import type { AppConnection } from '../core/types.js';
 
 const ID = {
@@ -235,32 +235,19 @@ export const chatApp = defineApp({
 
     buildTree();
 
-    conn.onInput((event) => {
-      if (event.kind === 'value_change' && event.target === ID.MSG_INPUT) {
-        inputValue = event.value ?? '';
+    cellInput(conn)
+      .onTextCommit(ID.MSG_INPUT, (commit) => {
+        inputValue = commit.text;
         // Update send button appearance
         conn.patch([
           { target: ID.SEND_LABEL, set: { color: inputValue.trim() ? '#1e1e2e' : '#6c7086' } },
           { target: ID.SEND_BTN, set: { background: inputValue.trim() ? '#89b4fa' : '#313244' } },
         ]);
-      }
-
-      if (event.kind === 'click') {
-        if (event.target === ID.SEND_BTN || event.target === ID.SEND_LABEL) {
-          sendMessage();
-        }
-      }
-
-      if (event.kind === 'key') {
-        if (event.key === 'Enter') {
-          sendMessage();
-        }
-        // Special key to simulate bot response (for automation testing)
-        if (event.key === 'F5') {
-          simulateBotReply();
-        }
-      }
-    });
+      })
+      .onClick([ID.SEND_BTN, ID.SEND_LABEL], () => sendMessage())
+      .onKey('Enter', () => sendMessage())
+      // Special key to simulate bot response (for automation testing)
+      .onKey('F5', () => simulateBotReply());
 
     return {};
   },

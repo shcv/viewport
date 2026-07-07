@@ -9,8 +9,9 @@ import type {
   AppFactory,
   AppInstance,
   AppConnection,
-  InputEvent,
+  CellUpdate,
   OutputMode,
+  Subscription,
   VNode,
   PatchOp,
   SlotValue,
@@ -41,10 +42,13 @@ export function defineApp(config: {
  * Records all messages sent by the app for inspection.
  */
 export class RecordingConnection implements AppConnection {
-  private inputHandlers: Array<(event: InputEvent) => void> = [];
+  private cellUpdateHandlers: Array<(update: CellUpdate) => void> = [];
   private resizeHandlers: Array<(width: number, height: number) => void> = [];
   private _width: number;
   private _height: number;
+
+  /** All subscriptions requested by the app, in order. */
+  readonly subscriptions: Subscription[] = [];
 
   /** All messages sent by the app, in order. */
   readonly messages: RecordedMessage[] = [];
@@ -85,18 +89,24 @@ export class RecordingConnection implements AppConnection {
     this.messages.push({ kind: 'data', schemaSlot, row });
   }
 
-  onInput(handler: (event: InputEvent) => void): void {
-    this.inputHandlers.push(handler);
-  }
-
   onResize(handler: (width: number, height: number) => void): void {
     this.resizeHandlers.push(handler);
   }
 
-  /** Simulate an input event from the viewer. */
-  simulateInput(event: InputEvent): void {
-    for (const handler of this.inputHandlers) {
-      handler(event);
+  subscribe(cells: Array<number | Subscription>): void {
+    for (const cell of cells) {
+      this.subscriptions.push(typeof cell === 'number' ? { slot: cell } : cell);
+    }
+  }
+
+  onCellUpdate(handler: (update: CellUpdate) => void): void {
+    this.cellUpdateHandlers.push(handler);
+  }
+
+  /** Simulate a cell UPDATE from the viewer. */
+  simulateCellUpdate(update: CellUpdate): void {
+    for (const handler of this.cellUpdateHandlers) {
+      handler(update);
     }
   }
 

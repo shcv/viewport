@@ -25,13 +25,13 @@ type BoxProps = Pick<
   | 'padding' | 'margin' | 'border' | 'borderRadius'
   | 'background' | 'opacity' | 'shadow'
   | 'width' | 'height' | 'flex' | 'minWidth' | 'minHeight' | 'maxWidth' | 'maxHeight'
-  | 'interactive' | 'tabIndex' | 'style' | 'transition'
+  | 'interactive' | 'tabIndex' | 'style' | 'transition' | 'states'
 >;
 
 type TextProps = Pick<
   NodeProps,
-  | 'content' | 'fontFamily' | 'size' | 'weight' | 'color'
-  | 'decoration' | 'textAlign' | 'italic' | 'style'
+  | 'content' | 'runs' | 'fontFamily' | 'size' | 'weight' | 'color'
+  | 'decoration' | 'textAlign' | 'italic' | 'style' | 'states'
 >;
 
 type ScrollProps = BoxProps & Pick<
@@ -171,10 +171,10 @@ export function label(
   return text({ id, content, weight: 'bold' });
 }
 
-/** A dim/muted text. */
+/** A dim/muted text (references the standard text-secondary token). */
 export function muted(
   content: string,
   id?: number
 ): VNode {
-  return text({ id, content, color: '#6c7086' });
+  return text({ id, content, color: 2 /* TokenSlot.TEXT_SECONDARY */ });
 }

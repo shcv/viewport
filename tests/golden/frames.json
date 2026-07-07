@@ -1,0 +1,29 @@
+{
+  "description": "Viewport wire-format v2 full frames: 24-byte header + opaque payload bytes. Payloads are arbitrary bytes, not CBOR — canonical payload vectors come with the encoder-hygiene work.",
+  "vectors": [
+    {
+      "name": "define-hello",
+      "type": 1,
+      "session": "0x0",
+      "seq": "0x0",
+      "payload_hex": "68656c6c6f2076696577706f7274",
+      "frame_hex": "565002010e0000000000000000000000000000000000000068656c6c6f2076696577706f7274"
+    },
+    {
+      "name": "env-empty-payload",
+      "type": 6,
+      "session": "0x102030405060708",
+      "seq": "0x1",
+      "payload_hex": "",
+      "frame_hex": "565002060000000008070605040302010100000000000000"
+    },
+    {
+      "name": "update-binary",
+      "type": 12,
+      "session": "0x186e17e5f3a0001",
+      "seq": "0x7",
+      "payload_hex": "00017f80feff",
+      "frame_hex": "5650020c0600000001003a5f7ee18601070000000000000000017f80feff"
+    }
+  ]
+}

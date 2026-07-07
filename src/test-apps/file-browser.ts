@@ -5,7 +5,7 @@
  * scroll regions, virtualization, selection state, sorting.
  */
 
-import { defineApp, box, text, scroll, column, row, clickable } from '../app-sdk/index.js';
+import { defineApp, box, text, scroll, column, row, clickable, cellInput } from '../app-sdk/index.js';
 import type { AppConnection, SchemaColumn } from '../core/types.js';
 
 const ID = {
@@ -180,60 +180,59 @@ export const fileBrowserApp = defineApp({
 
     buildTree();
 
-    conn.onInput((event) => {
-      if (event.kind === 'click') {
-        // Column header clicks for sorting
-        const target = event.target ?? 0;
-        if (target === ID.COL_NAME || (target > ID.COL_NAME && target < ID.COL_SIZE)) {
-          sortColumn = sortColumn === 'name' && sortAsc ? 'name' : 'name';
-          sortAsc = sortColumn === 'name' ? !sortAsc : true;
-          buildTree();
-          return;
-        }
-        if (target === ID.COL_SIZE) {
-          sortAsc = sortColumn === 'size' ? !sortAsc : true;
-          sortColumn = 'size';
-          buildTree();
-          return;
-        }
-        if (target === ID.COL_DATE) {
-          sortAsc = sortColumn === 'modified' ? !sortAsc : true;
-          sortColumn = 'modified';
-          buildTree();
-          return;
-        }
-
-        // File row clicks
-        if (target >= ID.FILE_ROW_BASE) {
-          const index = (target - ID.FILE_ROW_BASE) % 1000;
-          if (index >= 0 && index < files.length) {
-            selectedIndex = index;
-            buildTree();
-          }
-        }
+    const input = cellInput(conn);
+    input.onClick((click) => {
+      // Column header clicks for sorting
+      const target = click.target ?? 0;
+      if (target === ID.COL_NAME || (target > ID.COL_NAME && target < ID.COL_SIZE)) {
+        sortColumn = sortColumn === 'name' && sortAsc ? 'name' : 'name';
+        sortAsc = sortColumn === 'name' ? !sortAsc : true;
+        buildTree();
+        return;
+      }
+      if (target === ID.COL_SIZE) {
+        sortAsc = sortColumn === 'size' ? !sortAsc : true;
+        sortColumn = 'size';
+        buildTree();
+        return;
+      }
+      if (target === ID.COL_DATE) {
+        sortAsc = sortColumn === 'modified' ? !sortAsc : true;
+        sortColumn = 'modified';
+        buildTree();
+        return;
       }
 
-      if (event.kind === 'key') {
-        switch (event.key) {
-          case 'ArrowUp':
-          case 'k':
-            selectedIndex = Math.max(0, selectedIndex - 1);
-            buildTree();
-            break;
-          case 'ArrowDown':
-          case 'j':
-            selectedIndex = Math.min(files.length - 1, selectedIndex + 1);
-            buildTree();
-            break;
-          case 'Home':
-            selectedIndex = 0;
-            buildTree();
-            break;
-          case 'End':
-            selectedIndex = files.length - 1;
-            buildTree();
-            break;
+      // File row clicks
+      if (target >= ID.FILE_ROW_BASE) {
+        const index = (target - ID.FILE_ROW_BASE) % 1000;
+        if (index >= 0 && index < files.length) {
+          selectedIndex = index;
+          buildTree();
         }
+      }
+    });
+
+    input.onKey((keyEvent) => {
+      switch (keyEvent.key) {
+        case 'ArrowUp':
+        case 'k':
+          selectedIndex = Math.max(0, selectedIndex - 1);
+          buildTree();
+          break;
+        case 'ArrowDown':
+        case 'j':
+          selectedIndex = Math.min(files.length - 1, selectedIndex + 1);
+          buildTree();
+          break;
+        case 'Home':
+          selectedIndex = 0;
+          buildTree();
+          break;
+        case 'End':
+          selectedIndex = files.length - 1;
+          buildTree();
+          break;
       }
     });
 

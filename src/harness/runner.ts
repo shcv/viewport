@@ -5,10 +5,12 @@
  * and collects comparative metrics.
  */
 
-import type { AppFactory, ProtocolBackend, ViewerBackend, EnvInfo, InputEvent } from '../core/types.js';
+import type { AppFactory, ProtocolBackend, ViewerBackend, EnvInfo, InputEvent, SubscribeMessage } from '../core/types.js';
+import { MessageType } from '../core/types.js';
 import { TestHarness, type HarnessMetrics } from './harness.js';
 import { summarizeMetrics, formatMetrics, compareMetrics, formatComparison, type MetricsSummary } from './metrics.js';
 import { runQualityChecks, type QualityReport } from './quality.js';
+import { CellProfiler, type SlotCounters, type StormEvent } from '../viewer/profiler.js';
 
 export interface RunConfig {
   apps: AppFactory[];
@@ -17,6 +19,26 @@ export interface RunConfig {
   env?: Partial<EnvInfo>;
   /** Input sequences to replay after app start (for interaction testing). */
   interactions?: Record<string, InputEvent[]>;
+  /** Attach a CellProfiler to each run and report hottest slots + storms. */
+  profileCells?: boolean;
+}
+
+/** Per-run cell profile summary, present only when profileCells was requested. */
+export interface ProfileSummary {
+  hottest: SlotCounters[];
+  storms: StormEvent[];
+}
+
+/**
+ * Best-effort profiler attachment: every ViewerCore-backed viewer exposes
+ * `core` (public on some, private-at-compile-time-only on others — `private`
+ * is a TS-only check, so the cast below reaches it on every implementation
+ * without editing each viewer file). Viewers not built on ViewerCore are
+ * silently skipped.
+ */
+function attachProfiler(viewer: ViewerBackend, profiler: CellProfiler): void {
+  const core = (viewer as unknown as { core?: { attachProfiler?: (p: CellProfiler) => void } }).core;
+  core?.attachProfiler?.(profiler);
 }
 
 export interface ViewerFactory {
@@ -33,6 +55,8 @@ export interface RunResult {
   quality: QualityReport;
   textProjection: string;
   error?: string;
+  /** Present only when the run requested --profile-cells. */
+  profile?: ProfileSummary;
 }
 
 export interface MatrixResult {
@@ -48,8 +72,11 @@ export function runSingle(
   viewer: ViewerBackend,
   interactions?: InputEvent[],
   env?: Partial<EnvInfo>,
+  profileCells = false,
 ): RunResult {
   const harness = new TestHarness({ app, protocol, viewer, env });
+  const profiler = profileCells ? new CellProfiler() : null;
+  if (profiler) attachProfiler(viewer, profiler);
 
   try {
     harness.start();
@@ -63,7 +90,11 @@ export function runSingle(
 
     const metrics = harness.getHarnessMetrics();
     const summary = summarizeMetrics(metrics);
-    const quality = runQualityChecks(harness.getTree());
+    const subscriptions = harness
+      .getMessageLog()
+      .filter((m) => m.direction === 'app-to-viewer' && m.message.type === MessageType.SUBSCRIBE)
+      .map((m) => m.message as SubscribeMessage);
+    const quality = runQualityChecks(harness.getTree(), { profiler, subscriptions });
     const textProj = harness.getTextProjection();
 
     harness.stop();
@@ -76,6 +107,7 @@ export function runSingle(
       summary,
       quality,
       textProjection: textProj,
+      profile: profiler ? { hottest: profiler.topHottest(10), storms: [...profiler.storms] } : undefined,
     };
   } catch (err) {
     harness.stop();
@@ -101,7 +133,7 @@ export function runMatrix(config: RunConfig): MatrixResult {
       for (const viewerFactory of config.viewers) {
         const viewer = viewerFactory.create();
         const interactions = config.interactions?.[app.name];
-        const result = runSingle(app, protocol, viewer, interactions, config.env);
+        const result = runSingle(app, protocol, viewer, interactions, config.env, config.profileCells);
         results.push(result);
       }
     }
@@ -181,6 +213,37 @@ export function formatMatrixReport(matrix: MatrixResult): string {
     for (const f of failures) {
       const failedChecks = f.quality.checks.filter((c) => !c.passed && c.severity === 'error');
       lines.push(`  ${f.app} / ${f.protocol}: ${failedChecks.map(c => c.message).join('; ')}`);
+    }
+  }
+
+  // Storm / cascade / subscription-policy warnings (not 'error' severity, so
+  // they don't show up in Quality failures above, but they're the whole
+  // point of --profile-cells).
+  const stormNames = new Set(['write-storms', 'fanout-cascades', 'subscription-policy-gaps']);
+  const stormWarnings = matrix.results.flatMap((r) =>
+    r.quality.checks
+      .filter((c) => stormNames.has(c.name) && !c.passed)
+      .map((c) => `  ${r.app} / ${r.protocol} / ${r.viewer}: ${c.message}`),
+  );
+  if (stormWarnings.length > 0) {
+    lines.push('\n⚠ Storm/cascade/policy-gap warnings:');
+    lines.push(...stormWarnings);
+  }
+
+  // Cell profile (only present when --profile-cells was passed)
+  const profiled = matrix.results.filter((r) => r.profile);
+  if (profiled.length > 0) {
+    lines.push('\nCell profile (hottest slots by write+eval activity):');
+    for (const r of profiled) {
+      const hot = r.profile!.hottest.slice(0, 5);
+      if (hot.length === 0) continue;
+      lines.push(`  ${r.app} / ${r.protocol} / ${r.viewer}:`);
+      for (const c of hot) {
+        lines.push(
+          `    slot ${c.slot}: ${c.writes} writes, ${c.evaluations} evals ` +
+          `(${c.evalTimeMs.toFixed(3)}ms), fan-out ${c.fanOut}, delivered ${c.delivered}`,
+        );
+      }
     }
   }
 

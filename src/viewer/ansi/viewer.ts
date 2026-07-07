@@ -21,6 +21,7 @@ import type {
   InputEvent,
   EnvInfo,
   NodeProps,
+  TextRun,
 } from '../../core/types.js';
 import { MessageType } from '../../core/types.js';
 import {
@@ -33,6 +34,31 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
+import { textOf, sliceRuns, hardLineOffsets } from '../../core/text-runs.js';
+import { ViewerCore } from '../viewer-core.js';
+import { parseColor as parseColorFull, colorToSrgb, srgbToColor, formatColor } from '../../core/color.js';
+
+/**
+ * Composite a possibly-translucent color over an opaque backdrop.
+ * Terminals have no transparency: alpha slot values (e.g. a translucent
+ * accent tint) must be flattened against the inherited background.
+ */
+function flattenAlpha(color: string, backdrop: string | null): string {
+  const c = parseColorFull(color);
+  if (!c) return color;
+  if (c.alpha >= 1) return color;
+  const back = backdrop ? parseColorFull(backdrop) : null;
+  if (!back) return formatColor({ ...c, alpha: 1 });
+  const a = colorToSrgb(c);
+  const b = colorToSrgb(back);
+  const t = c.alpha;
+  const blended = srgbToColor(
+    a.r * t + b.r * (1 - t),
+    a.g * t + b.g * (1 - t),
+    a.b * t + b.b * (1 - t),
+  );
+  return formatColor(blended);
+}
 
 // ── ANSI escape codes ──────────────────────────────────────────────
 
@@ -139,6 +165,14 @@ class TerminalBuffer {
     }
   }
 
+  fillRect(x: number, y: number, w: number, h: number, style: string): void {
+    for (let dy = 0; dy < h; dy++) {
+      for (let dx = 0; dx < w; dx++) {
+        this.set(x + dx, y + dy, ' ', style);
+      }
+    }
+  }
+
   drawBox(x: number, y: number, w: number, h: number, style: string): void {
     if (w < 2 || h < 2) return;
     this.set(x, y, '┌', style);
@@ -194,6 +228,11 @@ export class AnsiViewer implements ViewerBackend {
   private _metrics: AnsiInternalMetrics = createAnsiMetrics();
   private env: EnvInfo | null = null;
 
+  /** Slot/cell/state machinery (themes, expression cells, input cells). */
+  readonly core = new ViewerCore((msg) => {
+    for (const handler of this.messageHandlers) handler(msg);
+  });
+
   init(env: EnvInfo): void {
     this.env = env;
     this.tree = createRenderTree();
@@ -209,11 +248,16 @@ export class AnsiViewer implements ViewerBackend {
       case MessageType.DEFINE: {
         const prev = this.tree.slotVersions.get(msg.slot);
         if (prev !== undefined && version > 0n && prev > version) break;
+        if (!this.core.handleDefine(msg)) break;
         this.tree.slots.set(msg.slot, msg.value);
         this.tree.slotVersions.set(msg.slot, version);
         this._metrics.slotCount = this.tree.slots.size;
         break;
       }
+
+      case MessageType.SUBSCRIBE:
+        this.core.handleSubscribe(msg);
+        break;
 
       case MessageType.TREE:
         setTreeRoot(this.tree, msg.root, version);
@@ -253,12 +297,6 @@ export class AnsiViewer implements ViewerBackend {
         this._metrics.dataRowCount++;
         break;
       }
-
-      case MessageType.INPUT:
-        for (const handler of this.messageHandlers) {
-          handler(msg);
-        }
-        break;
 
       case MessageType.ENV:
         this.env = msg.env;
@@ -319,10 +357,7 @@ export class AnsiViewer implements ViewerBackend {
   }
 
   sendInput(event: InputEvent): void {
-    const msg: ProtocolMessage = { type: MessageType.INPUT, event };
-    for (const handler of this.messageHandlers) {
-      handler(msg);
-    }
+    this.core.processInputEvent(event);
   }
 
   onMessage(handler: (msg: ProtocolMessage) => void): void {
@@ -330,6 +365,7 @@ export class AnsiViewer implements ViewerBackend {
   }
 
   destroy(): void {
+    this.core.dispose();
     this.messageHandlers = [];
     this.tree = createRenderTree();
     this._metrics = createAnsiMetrics();
@@ -341,22 +377,41 @@ export class AnsiViewer implements ViewerBackend {
 
   // ── Rendering ─────────────────────────────────────────────────
 
-  private renderNode(node: RenderNode, buf: TerminalBuffer, rect: Rect): void {
+  private renderNode(
+    node: RenderNode,
+    buf: TerminalBuffer,
+    rect: Rect,
+    inheritedBg = '',
+    backdrop: string | null = null,
+  ): void {
     if (rect.w <= 0 || rect.h <= 0) return;
 
-    const style = this.nodeStyle(node);
+    // A node's background (literal or slot ref, state-resolved) fills its
+    // rect and is inherited by descendant text so themed surfaces are
+    // visible in the human render. Translucent values are composited
+    // against the inherited backdrop (terminals have no alpha).
+    const background = this.core.resolveProp(node, 'background');
+    let bgStyle = inheritedBg;
+    let bgColor = backdrop;
+    if (typeof background === 'string') {
+      bgColor = flattenAlpha(background, backdrop);
+      bgStyle = bg(bgColor);
+      buf.fillRect(rect.x, rect.y, rect.w, rect.h, bgStyle);
+    }
+
+    const style = bgStyle + this.nodeStyle(node);
 
     switch (node.type) {
       case 'text':
-        this.renderText(node, buf, rect, style);
+        this.renderText(node, buf, rect, style, bgStyle);
         break;
 
       case 'box':
-        this.renderBox(node, buf, rect, style);
+        this.renderBox(node, buf, rect, style, bgStyle, bgColor);
         break;
 
       case 'scroll':
-        this.renderScroll(node, buf, rect, style);
+        this.renderScroll(node, buf, rect, bgStyle, bgColor);
         break;
 
       case 'input':
@@ -370,28 +425,70 @@ export class AnsiViewer implements ViewerBackend {
       case 'canvas':
       case 'image': {
         const alt = node.props.altText ?? (node.type === 'canvas' ? '[canvas]' : '[image]');
-        buf.writeString(rect.x, rect.y, alt.slice(0, rect.w), DIM);
+        buf.writeString(rect.x, rect.y, alt.slice(0, rect.w), bgStyle + DIM);
         break;
       }
     }
   }
 
-  private renderText(node: RenderNode, buf: TerminalBuffer, rect: Rect, style: string): void {
-    const content = node.props.content ?? '';
-    const lines = content.split('\n');
-    for (let i = 0; i < lines.length && rect.y + i < rect.y + rect.h; i++) {
-      buf.writeString(rect.x, rect.y + i, lines[i].slice(0, rect.w), style);
+  private renderText(node: RenderNode, buf: TerminalBuffer, rect: Rect, style: string, bgStyle: string): void {
+    const text = textOf(node.props);
+    const runs = node.props.runs;
+    const lines = hardLineOffsets(text);
+    for (let i = 0; i < lines.length && i < rect.h; i++) {
+      const { start, end } = lines[i];
+      if (runs) {
+        let x = rect.x;
+        for (const seg of sliceRuns(runs, start, end)) {
+          const remaining = rect.w - (x - rect.x);
+          if (remaining <= 0) break;
+          const clipped = seg.text.slice(0, remaining);
+          buf.writeString(x, rect.y + i, clipped, bgStyle + this.runStyle(node, seg.run));
+          x += clipped.length;
+        }
+      } else {
+        buf.writeString(rect.x, rect.y + i, text.slice(start, end).slice(0, rect.w), style);
+      }
     }
   }
 
-  private renderBox(node: RenderNode, buf: TerminalBuffer, rect: Rect, style: string): void {
+  /** Per-run style, falling back to the node's own text props for anything the run doesn't override. */
+  private runStyle(node: RenderNode, run: Partial<TextRun>): string {
+    let style = '';
+    const weight = run.weight ?? node.props.weight;
+    const italic = run.italic ?? node.props.italic;
+    const decoration = run.decoration ?? node.props.decoration;
+    if (weight === 'bold') style += BOLD;
+    else if (weight === 'light') style += DIM;
+    if (italic) style += ITALIC;
+    if (decoration === 'underline') style += UNDERLINE;
+    else if (decoration === 'strikethrough') style += STRIKETHROUGH;
+
+    const color = run.color !== undefined
+      ? this.core.slots.resolveProp(run.color, this.core.statesFor(node))
+      : this.core.resolveProp(node, 'color');
+    if (typeof color === 'string') style += fg(color);
+
+    return style;
+  }
+
+  private renderBox(
+    node: RenderNode,
+    buf: TerminalBuffer,
+    rect: Rect,
+    style: string,
+    bgStyle = '',
+    bgColor: string | null = null,
+  ): void {
     const hasBorder = !!node.props.border;
     let innerRect = { ...rect };
 
     if (hasBorder) {
-      const borderStyle = node.props.border?.color
-        ? fg(String(node.props.border.color))
-        : '';
+      const borderColor = this.core.slots.resolveProp(
+        node.props.border?.color,
+        this.core.statesFor(node),
+      );
+      const borderStyle = typeof borderColor === 'string' ? fg(borderColor) : '';
       buf.drawBox(rect.x, rect.y, rect.w, rect.h, borderStyle);
       innerRect = {
         x: rect.x + 1,
@@ -421,7 +518,7 @@ export class AnsiViewer implements ViewerBackend {
       let x = innerRect.x;
       for (const child of node.children) {
         const w = Math.min(childWidth, innerRect.x + innerRect.w - x);
-        this.renderNode(child, buf, { x, y: innerRect.y, w, h: innerRect.h });
+        this.renderNode(child, buf, { x, y: innerRect.y, w, h: innerRect.h }, bgStyle, bgColor);
         x += childWidth + gap;
       }
     } else {
@@ -431,19 +528,25 @@ export class AnsiViewer implements ViewerBackend {
       for (const child of node.children) {
         const h = this.estimateNodeHeight(child, innerRect.w);
         const allocH = Math.min(h, innerRect.y + innerRect.h - y);
-        this.renderNode(child, buf, { x: innerRect.x, y, w: innerRect.w, h: allocH });
+        this.renderNode(child, buf, { x: innerRect.x, y, w: innerRect.w, h: allocH }, bgStyle, bgColor);
         y += allocH + gap;
       }
     }
   }
 
-  private renderScroll(node: RenderNode, buf: TerminalBuffer, rect: Rect, style: string): void {
+  private renderScroll(
+    node: RenderNode,
+    buf: TerminalBuffer,
+    rect: Rect,
+    bgStyle: string,
+    bgColor: string | null = null,
+  ): void {
     // Render children within the scroll area
     let y = rect.y;
     for (const child of node.children) {
       const h = this.estimateNodeHeight(child, rect.w);
       if (y + h > rect.y + rect.h) break; // clip
-      this.renderNode(child, buf, { x: rect.x, y, w: rect.w, h });
+      this.renderNode(child, buf, { x: rect.x, y, w: rect.w, h }, bgStyle, bgColor);
       y += h;
     }
   }
@@ -470,12 +573,12 @@ export class AnsiViewer implements ViewerBackend {
     if (props.decoration === 'underline') style += UNDERLINE;
     else if (props.decoration === 'strikethrough') style += STRIKETHROUGH;
 
-    if (props.color && typeof props.color === 'string') {
-      style += fg(props.color);
-    }
-    if (props.background && typeof props.background === 'string') {
-      style += bg(props.background);
-    }
+    // Numeric color props are slot refs — resolved through the slot table
+    // in the node's state context (theme tokens, expression cells,
+    // compound state values all land here). Background is handled by
+    // renderNode (rect fill + inheritance), not here.
+    const color = this.core.resolveProp(node, 'color');
+    if (typeof color === 'string') style += fg(color);
 
     return style;
   }
@@ -507,8 +610,7 @@ export class AnsiViewer implements ViewerBackend {
   private estimateNodeHeight(node: RenderNode, width: number): number {
     switch (node.type) {
       case 'text': {
-        const content = node.props.content ?? '';
-        const lines = content.split('\n');
+        const lines = textOf(node.props).split('\n');
         return Math.max(1, lines.length);
       }
       case 'separator':

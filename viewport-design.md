@@ -2,6 +2,11 @@
 
 ## Design Document — Draft v0.1
 
+> **Superseded.** This is the preserved original monolithic draft. The
+> authoritative, reconciled specifications live in `specs/`; where this document
+> disagrees with them (discovery env vars, frame header, message types, startup),
+> `specs/` wins.
+
 **Status:** Early design / pre-prototype  
 **Date:** February 2026
 

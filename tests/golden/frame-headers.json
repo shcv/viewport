@@ -1,0 +1,69 @@
+{
+  "description": "Viewport wire-format v2 frame headers: 24 bytes = magic(2 BE) version(1) type(1) length(4 LE) session(8 LE) seq(8 LE). See specs/protocol.md.",
+  "vectors": [
+    {
+      "name": "define-empty",
+      "type": 1,
+      "length": 0,
+      "session": "0x0",
+      "seq": "0x0",
+      "hex": "565002010000000000000000000000000000000000000000"
+    },
+    {
+      "name": "tree-basic",
+      "type": 2,
+      "length": 256,
+      "session": "0x102030405060708",
+      "seq": "0x2a",
+      "hex": "565002020001000008070605040302012a00000000000000"
+    },
+    {
+      "name": "patch-seq",
+      "type": 3,
+      "length": 12345,
+      "session": "0xdeadbeef12345678",
+      "seq": "0x3e7",
+      "hex": "565002033930000078563412efbeaddee703000000000000"
+    },
+    {
+      "name": "env-session-none",
+      "type": 6,
+      "length": 64,
+      "session": "0x0",
+      "seq": "0x1",
+      "hex": "565002064000000000000000000000000100000000000000"
+    },
+    {
+      "name": "update-cell",
+      "type": 12,
+      "length": 17,
+      "session": "0x186e17e5f3a0001",
+      "seq": "0x7",
+      "hex": "5650020c1100000001003a5f7ee186010700000000000000"
+    },
+    {
+      "name": "subscribe-policy",
+      "type": 13,
+      "length": 33,
+      "session": "0x186e17e5f3a0001",
+      "seq": "0x8",
+      "hex": "5650020d2100000001003a5f7ee186010800000000000000"
+    },
+    {
+      "name": "error-report",
+      "type": 11,
+      "length": 5,
+      "session": "0x186e17e5f3a0001",
+      "seq": "0x9",
+      "hex": "5650020b0500000001003a5f7ee186010900000000000000"
+    },
+    {
+      "name": "max-values",
+      "type": 10,
+      "length": 4294967295,
+      "session": "0xffffffffffffffff",
+      "seq": "0xffffffffffffffff",
+      "hex": "5650020affffffffffffffffffffffffffffffffffffffff"
+    }
+  ]
+}

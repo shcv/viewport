@@ -18,6 +18,7 @@ import { createHeadlessViewer } from '../viewer/headless/index.js';
 import { createDomViewer } from '../viewer/dom/index.js';
 import { createAnsiViewer } from '../viewer/ansi/index.js';
 import { createGpuViewer } from '../viewer/gpu/index.js';
+import { createNativeViewer } from '../viewer/native/index.js';
 import { runMatrix, runSingle, formatMatrixReport, type ViewerFactory, type RunConfig } from './runner.js';
 import { formatMetrics, summarizeMetrics } from './metrics.js';
 import { runQualityChecks } from './quality.js';
@@ -29,6 +30,7 @@ function parseArgs(): CLIOptions {
     matrix: false,
     benchmark: false,
     json: false,
+    profileCells: false,
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -45,6 +47,9 @@ function parseArgs(): CLIOptions {
       case '--json':
         opts.json = true;
         break;
+      case '--profile-cells':
+        opts.profileCells = true;
+        break;
       case '--help':
         printHelp();
         process.exit(0);
@@ -59,6 +64,7 @@ interface CLIOptions {
   matrix: boolean;
   benchmark: boolean;
   json: boolean;
+  profileCells: boolean;
 }
 
 function printHelp(): void {
@@ -72,6 +78,7 @@ Options:
   --app <name>    Run specific app(s) (can repeat). Default: all apps.
   --matrix        Run full protocol × viewer matrix.
   --benchmark     Include interaction sequences for benchmarking.
+  --profile-cells Attach a cell profiler; report hottest slots + storms.
   --json          Output results as JSON.
   --help          Show this help.
 
@@ -172,13 +179,14 @@ function main(): void {
     { name: 'DOM Viewer', create: createDomViewer },
     { name: 'ANSI Terminal Viewer', create: createAnsiViewer },
     { name: 'GPU Viewer', create: createGpuViewer },
+    { name: 'Native Pixel Viewer', create: createNativeViewer },
   ];
 
   const interactions = opts.benchmark ? getInteractions() : undefined;
 
   if (opts.matrix) {
     // Full matrix run
-    const config: RunConfig = { apps, protocols, viewers, interactions };
+    const config: RunConfig = { apps, protocols, viewers, interactions, profileCells: opts.profileCells };
     const result = runMatrix(config);
 
     if (opts.json) {
@@ -193,7 +201,7 @@ function main(): void {
       const viewer = viewers[0].create();
       const appInteractions = interactions?.[app.name];
 
-      const result = runSingle(app, protocol, viewer, appInteractions);
+      const result = runSingle(app, protocol, viewer, appInteractions, undefined, opts.profileCells);
 
       if (opts.json) {
         console.log(JSON.stringify({
@@ -204,6 +212,7 @@ function main(): void {
           quality: result.quality,
           textProjection: result.textProjection.slice(0, 500),
           error: result.error,
+          profile: result.profile,
         }, null, 2));
       } else {
         console.log(formatMetrics(result.summary, `${result.app} / ${result.protocol}`));
@@ -211,6 +220,18 @@ function main(): void {
         for (const check of result.quality.checks) {
           const icon = check.passed ? '✓' : check.severity === 'error' ? '✗' : '⚠';
           console.log(`  ${icon} ${check.name}: ${check.message}`);
+        }
+        if (result.profile) {
+          console.log('\nCell profile (hottest slots by write+eval activity):');
+          for (const c of result.profile.hottest) {
+            console.log(
+              `  slot ${c.slot}: ${c.writes} writes, ${c.evaluations} evals ` +
+              `(${c.evalTimeMs.toFixed(3)}ms), fan-out ${c.fanOut}, delivered ${c.delivered}`,
+            );
+          }
+          if (result.profile.storms.length > 0) {
+            console.log(`  ⚠ ${result.profile.storms.length} storm(s): ${result.profile.storms.map((s) => s.kind).join(', ')}`);
+          }
         }
         console.log('\nText Projection (first 20 lines):');
         console.log(result.textProjection.split('\n').slice(0, 20).map(l => `  │ ${l}`).join('\n'));

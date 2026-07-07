@@ -1,0 +1,166 @@
+#+TITLE: Input & Subscription Scaling Analysis
+#+DATE: 2026-07-06
+
+Analysis behind the input-unification direction (design-decisions.md →
+/Input unification/): does the cell/subscription model scale to large view
+spaces (Miro-class canvases, thousands of interactive widgets, game-engine
+usage)? What are the bad patterns, and how do we keep most apps out of them?
+
+* Why watchers get slow elsewhere (the failure mode to avoid)
+
+The user-reported concern is real and well-documented in web frameworks:
+
+- *Per-binding watchers.* AngularJS dirty-checking re-evaluated every watcher
+  per digest; MobX/Vue-style reactivity allocates a dependency edge per
+  bound property per component instance. 10k widgets × 10 bindings = 100k
+  live edges, and any hot value fans out through them.
+- *Unbounded fan-out.* One frequently-changing value (mouse position, scroll
+  offset, clock) observed by thousands of subscribers turns a 60 Hz signal
+  into 60 × N work.
+- *Observation coupled to rendering.* When every observed change immediately
+  re-renders, high-rate sources drag the whole pipeline to their rate.
+
+* Structural advantages the model already has
+
+The Viewport model avoids the per-widget-watcher shape /by construction/:
+
+1. *Input cells are global, not per-node.* There is one CLICK cell, one
+   pointer-position cell — with a =target= field — not one listener per
+   widget. Subscription count is O(cell kinds) (~a dozen), never O(widgets).
+   App-side routing by target id is a hash lookup. A Miro board with 10k
+   widgets that handles clicks holds exactly /one/ subscription.
+2. *Interaction styling never crosses the wire.* hover/pressed/
+   focus-visible are viewer-set states resolved locally against compound
+   slot values. The 10k-widget board gets hover highlights with /zero/
+   app traffic — the equivalent of CSS =:hover=, not of a mousemove
+   listener.
+3. *Subscription is explicit opt-in.* An app that never subscribes to
+   pointer-position never receives it. The default cost of input is zero;
+   apps pay per signal, and =maxRateHz= bounds continuous cells at the
+   subscription (viewer enforces — misbehaving apps can't demand 1 kHz).
+4. *Dirty propagation is a DAG walk over the dirty subgraph only*, with
+   depth (32) and op-count (512) caps per evaluation. Slot updates dirty
+   transitive dependents, not the world.
+5. *Text projection and the agent surface are pull-based* — computed on
+   demand, so high-churn frames don't multiply into three renders.
+
+* Case study: Miro-class canvas (thousands of interactive widgets)
+
+The tempting implementation is a =canvas= node with app-side hit-testing —
+which forfeits tri-consumption (no text projection, no agent surface, no
+accessibility) and must be treated as a failure of the tree model, not a
+success of the escape hatch. For the tree model to win, four pressure
+points need answers:
+
+** Hit-testing at scale
+The reference implementation walks paint order — O(n) per event. Fine to a
+few thousand nodes; a large flat canvas wants a spatial index (quadtree /
+R-tree over layout rects, rebuilt incrementally from dirty-layout marks).
+This is a viewer-internal optimization with zero protocol surface: the
+contract is "point → deepest node", not how. /Action: note as viewer
+implementation guidance; add a hit-test perf target to the conformance
+suite./
+
+** Layout at scale
+Current layout is full-tree per render. Incremental layout (dirty-subtree
+relayout with early-out when a node's size is unchanged) is the standard
+fix, again protocol-invisible. Widgets on a free-form canvas are typically
+absolutely positioned within the board — cheap to make incremental because
+siblings don't interact.
+
+** Pan/zoom (the make-or-break)
+If panning is implemented as the app patching 10k positions per frame, the
+model dies. It must be /viewer-owned/, like scrolling already is:
+
+- The =scroll= node already establishes the pattern: viewer owns the
+  offset, handles input + inertia locally, app subscribes to
+  scroll-position only if it cares.
+- The natural extension is a *pannable/zoomable 2D container* (a "camera"
+  or transform-group node — same concept GPUI is growing for exactly this
+  use case): viewer owns the transform, pan/zoom costs zero wire traffic,
+  and the app subscribes to a camera cell at a chosen rate for
+  level-of-detail decisions.
+- App-side virtualization composes with it: the app swaps widget subtrees
+  in/out based on the camera cell (coarse, e.g. 10 Hz), while the viewer
+  keeps motion at 120 Hz. The =scroll= node's =virtualHeight= already
+  models 1D virtualization; the camera container is its 2D sibling.
+
+/Action: "camera/transform container" recorded as the concrete candidate
+in the interactive-primitives open question./
+
+** Drag interaction
+Dragging a widget via pointer-move subscription = a wire round-trip per
+frame — unacceptable remotely (this is the =dragged= state's missing
+source). The direction consistent with everything else (transitions,
+scroll, text editing) is a *declarative drag*: the app marks a node
+draggable (constraints: axis/bounds/snap), the viewer moves it locally and
+sets =dragged=, and commits an occurrence (drag-end with final position)
+the app subscribes to. Zero-latency locally, one message per gesture
+remotely. /Action: same open question; the pointer-phase machinery built
+2026-07-06 is its prerequisite and is done./
+
+* Case study: "game engine" usage
+
+An immediate-mode world simulation re-emitting the tree at 60 fps is the
+wrong tool: retained tree + patches is a UI model, not a scene graph. The
+honest decomposition is:
+
+- *World rendering* → =canvas= (vector-2D command lists, later WebGPU) —
+  already the designed escape hatch, deliberately deferred.
+- *HUD / menus / dialogs* → the tree, where tri-consumption pays.
+- *Animation "juice"* → declarative transitions (one message, viewer
+  interpolates), not 60 patch frames.
+
+What keeps even abusive tree usage bounded: patches batch per flush (one
+frame = one message), staleness is per-node so late frames skip cheaply,
+and projection is pull-based. But the position stands: game loops are
+off-wedge; we should make canvas good /eventually/ rather than warp the
+tree model toward scene-graph duty.
+
+* Bad-pattern catalogue → guardrails
+
+| # | Bad pattern | Failure | Guardrail |
+|---+-------------+---------+-----------|
+| 1 | High-rate continuous subscription driving tree patches (pointer-move → PATCH) | app↔viewer feedback loop at pointer rate; latency-bound remotely | =maxRateHz= required-with-default on continuous cells; declarative drag/transitions for motion; attach-on-occurrence (below) for "position at click time" |
+| 2 | Per-widget derived cells over a hot input cell (10k expressions referencing pointer-position) | 10k evals per move | fan-out counter + profiler warning; docs: derive once, reference many |
+| 3 | Firehose subscription ("subscribe to everything, filter in app") | wire + wakeup churn | SDK defaults subscribe per-need (e.g. =onClick= helper subscribes CLICK once); metrics show bytes/sec per subscription |
+| 4 | Re-render-the-world app loops (any UPDATE → full tree rebuild) | O(app) work per event | SDK routes updates by target/cell to handlers; harness flags full-tree TREE messages after startup |
+| 5 | Unvirtualized huge boards/lists | layout + hit-test + memory | scroll virtualization (exists), camera container + swap-in/out (planned); node-count quality check |
+| 6 | Deep expression chains re-evaluating per tick | latency per update | existing depth/op caps; per-slot cumulative eval-time in profiler |
+
+The unifying principle: *high-frequency loops belong inside the viewer*
+(hover, pressed, scroll, pan, drag, text editing, animation), and the app
+hears /occurrences/ and /rate-bounded samples/. Every guardrail above is a
+specialization of that sentence.
+
+* Observability: the cell profiler (design sketch)
+
+Watchers-gone-wrong are diagnosed with tooling or not at all. Planned
+surface (viewer-side, exposed through metrics + MCP + harness):
+
+- *Per-slot counters:* writes, evaluations, propagation fan-out (dirtied
+  dependents), cumulative eval time, last-write source (input event id /
+  DEFINE / theme swap).
+- *Dependency-graph dump:* slots + edges + subscription endpoints as
+  JSON/DOT — "show me the graph" for any running app.
+- *Causality traces:* ring buffer of (input event → cell writes → dirtied
+  slots → dirtied nodes → paint) chains; answers "why did this re-render?"
+  — the question that kills debugging sessions in reactive systems.
+- *Storm detection:* sliding-window write and eval rates per slot with
+  thresholds; warnings surface in the harness quality checks (pattern #1,
+  #2 become machine-detectable).
+- *Wire attribution:* UPDATE bytes/sec per subscription (already have
+  per-message-type wire metrics; needs the per-subscription split).
+
+Cheap to build against SlotTable since all writes/evals already funnel
+through it; the counters are the same integers the dirty tracker touches.
+
+* Scale targets (proposed, for the conformance perf suite)
+
+- 10k-node tree: full relayout < 16 ms (CPU reference); incremental
+  relayout of a leaf change < 1 ms.
+- Hit-test on 10k nodes: < 0.1 ms with spatial index.
+- 1k patches/frame batched flush: encode+decode+apply < 8 ms.
+- Slot graph with 1k cells / 5k edges: single hot-cell write propagation
+  < 1 ms.
+- Camera pan on a 10k-widget board: 0 protocol messages (by construction).
