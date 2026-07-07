@@ -86,6 +86,109 @@ CBOR (RFC 8949) is the current payload encoding format.
   trust boundaries anyway, negating the benefit for small messages. Narrower ecosystem.
 - **JSON:** Too verbose for a binary protocol. No binary data support without base64.
 
+### 1.4 Canonical Encoding (`src/protocol/encoding.ts`)
+
+The canonical encoding wraps each payload in a `[opcode, ...args]` CBOR tuple, with
+nested property maps keyed by the integer registries in `src/core/prop-keys.ts`
+(`NodeKey`, `PatchKey`, `InputKey`, `SchemaKey`, `SlotKey`, `EnvKey`). This section
+records the encoder-hygiene decisions (`specs/roadmap.md` §4/§8.2 item 5, closed
+2026-07-07) that make it round-trip exactly; a canonical CBOR payload golden-vector
+corpus (`tests/golden/payloads.json`) pins the exact bytes for every message type,
+consumed by both the TypeScript and (upcoming) Zig implementations.
+
+**Opcode table.** Payload opcodes are their own numbering — never the raw
+`MessageType` byte from §2's table. Every message type constructible in the
+`ProtocolMessage` union has an explicit, exhaustive encode/decode case (enforced at
+compile time by a `never` check); no message type falls through to a generic
+"pass the type through" branch. This matters because a previous revision *did* pass
+`msg.type` straight through for any unhandled case, and `MessageType.REGION` (`0x07`)
+happened to equal the opcode used for `ENV` (`7`) — an encoded `REGION` silently
+decoded as `ENV`. Fixing this by construction (exhaustiveness, no passthrough
+default) rather than by picking fresh non-colliding numbers means the same class of
+bug can't recur when a new message type is added later.
+
+| Opcode | Constant       | Message type (§2) | Payload shape |
+|--------|----------------|--------------------|---------------|
+| 0      | `OP_SET`       | DEFINE (0x01)      | `[slot, value]` |
+| 1      | `OP_DEL`       | *(reserved)*       | future slot deletion |
+| 2      | `OP_PATCH`     | PATCH (0x03)       | `[ops[]]` |
+| 3      | `OP_TREE`      | TREE (0x02)        | `[root]` |
+| 4      | `OP_DATA`      | DATA (0x04)        | `[schema?, row]` |
+| 5      | `OP_SCHEMA`    | SCHEMA (0x0a)      | `[slot, columns[]]` |
+| 6      | `OP_INPUT`     | INPUT (0x05, retired) | `[event]` — decode tolerance only |
+| 7      | `OP_ENV`       | ENV (0x06)         | `[env]` |
+| 8      | `OP_ERROR`     | ERROR (0x0b)       | `[code, message, slot?, node?]` |
+| 9      | `OP_UPDATE`    | UPDATE (0x0c)      | `[[slot, value, seq, attach?], ...]` |
+| 10     | `OP_SUBSCRIBE` | SUBSCRIBE (0x0d)   | `[subscriptions[], unsubscribe[]]` |
+
+REGION/AUDIO/CANVAS have no `ProtocolMessage` payload shape yet (see §8, §9's status
+notes and design-decisions.md); they gain an opcode here when one is designed.
+
+**`EnvKey` registry.** ENV previously encoded as a raw string-keyed object — the one
+message type with no integer-key scheme at all, and consequently the one place the
+`useMaps: true` decode defect was directly visible (an ENV round trip produced a
+JS `Map`, not an `EnvInfo`). `EnvKey` (in `prop-keys.ts`) now covers every field of
+`EnvInfo` (§10):
+
+| Key | Field |
+|-----|-------|
+| 0   | `viewportVersion` |
+| 1   | `sizeUnit` |
+| 2   | `displayWidth` |
+| 3   | `displayHeight` |
+| 4   | `pixelDensity` |
+| 5   | `physicalWidthMm` |
+| 6   | `physicalHeightMm` |
+| 7   | `gpu` |
+| 8   | `gpuApi` |
+| 9   | `colorDepth` |
+| 10  | `videoDecode` |
+| 11  | `remote` |
+| 12  | `latencyMs` |
+
+**Map-vs-object round-tripping.** `cborg`'s `useMaps: true` decode mode (required to
+read integer-keyed maps at all) produces a `Map` at *every* nesting level, not just
+the top one — nested props (`border`, `shadow`), dict-shaped DATA rows, nested/
+compound DEFINE slot values, and ENV all decoded as JS `Map`s rather than plain
+objects. Earlier fixes patched this per-prop (e.g. only `runs` and UPDATE values were
+converted back). The encoder now applies one recursive Map→object pass across the
+entire decoded tuple before any message-specific decoding touches it, so every
+message type gets full-depth plain objects uniformly — no per-prop whack-a-mole, no
+remaining Map-shaped field to discover later.
+
+**Structural-key safety.** `NodeProps` is an open `[key: string]: unknown` bag, and
+`NodeKey`'s structural slots (`ID=0`, `TYPE=1`, `CHILDREN=2`, `TEXT_ALT=3`) share the
+same integer-keyed map as ordinary props. A prop literally named `id`/`type`/
+`children`/`textAlt` used to be looked up in the same registry used for structural
+encoding and would silently overwrite the node's actual id/type/children on the wire.
+Fixed by construction: those four names are excluded from the prop-name registry
+entirely (`STRUCTURAL_PROP_NAMES` in `prop-keys.ts`) — they are simply unrepresentable
+as a `NodeProps` key, not merely "discouraged."
+
+**Unknown-field passthrough policy.** §1's append-only forward-compat claim requires
+that a decode→re-encode round trip (e.g. a proxy relaying frames between a newer
+source and an older viewer, or vice versa) reproduce fields it doesn't understand,
+rather than silently drop them:
+
+- **Unknown *integer* keys** (a `NodeKey`/`PatchKey`/etc. value added by a later
+  protocol revision that this build doesn't recognize) **survive decode and
+  re-encode exactly.** They are stashed under a reserved prop name
+  (`` `$unknown:<n>` ``, disjoint from every registered name and from
+  `STRUCTURAL_PROP_NAMES` since real prop names never start with `$`) and re-emitted
+  at their original integer key on encode. This is the append-only contract's
+  concrete mechanism.
+- **Unknown *string* keys** — a `NodeProps`/`EnvInfo` field with no registered
+  integer key at all — are **dropped on encode**, explicitly and by design: only
+  registered names get a wire representation. This is not a gap in the append-only
+  story, because append-only evolution always adds a new *integer* key here first
+  (that's what makes it forward-compatible); an unregistered string key can only
+  arise from code bypassing the type system, which the wire format has no obligation
+  to preserve.
+- `EnvInfo` (unlike `NodeProps`) is a closed interface with no open extension point,
+  so unknown `EnvKey` integers are dropped on decode rather than stashed — there is
+  nowhere on `EnvInfo` to reversibly hold them. If ENV needs forward-compatible
+  passthrough later, that requires widening `EnvInfo` itself, not an encoder change.
+
 ---
 
 ## 2. Message Types

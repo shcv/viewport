@@ -75,11 +75,12 @@ export const enum NodeKey {
   ALT_TEXT    = 82,
   MODE        = 83,
 
-  // Interactive (90-94)
+  // Interactive (90-95)
   INTERACTIVE = 90,
   TAB_INDEX   = 91,
   STYLE       = 92,
   TRANSITION  = 93,
+  STATES      = 94,
 }
 
 /** Property keys for PatchOp serialization. */
@@ -130,14 +131,70 @@ export const enum SlotKey {
 }
 
 /**
+ * Property keys for EnvInfo serialization (additive, 2026-07-07).
+ * Mirrors every field of core/types.ts's EnvInfo.
+ */
+export const enum EnvKey {
+  VIEWPORT_VERSION    = 0,
+  SIZE_UNIT           = 1,
+  DISPLAY_WIDTH       = 2,
+  DISPLAY_HEIGHT      = 3,
+  PIXEL_DENSITY       = 4,
+  PHYSICAL_WIDTH_MM   = 5,
+  PHYSICAL_HEIGHT_MM  = 6,
+  GPU                 = 7,
+  GPU_API             = 8,
+  COLOR_DEPTH         = 9,
+  VIDEO_DECODE        = 10,
+  REMOTE              = 11,
+  LATENCY_MS          = 12,
+}
+
+/**
+ * Bidirectional mapping from EnvKey integers to EnvInfo field names.
+ * Used by encode/decode to translate between wire format and EnvInfo.
+ */
+export const ENV_KEY_TO_FIELD: Record<number, string> = {
+  [EnvKey.VIEWPORT_VERSION]: 'viewportVersion',
+  [EnvKey.SIZE_UNIT]: 'sizeUnit',
+  [EnvKey.DISPLAY_WIDTH]: 'displayWidth',
+  [EnvKey.DISPLAY_HEIGHT]: 'displayHeight',
+  [EnvKey.PIXEL_DENSITY]: 'pixelDensity',
+  [EnvKey.PHYSICAL_WIDTH_MM]: 'physicalWidthMm',
+  [EnvKey.PHYSICAL_HEIGHT_MM]: 'physicalHeightMm',
+  [EnvKey.GPU]: 'gpu',
+  [EnvKey.GPU_API]: 'gpuApi',
+  [EnvKey.COLOR_DEPTH]: 'colorDepth',
+  [EnvKey.VIDEO_DECODE]: 'videoDecode',
+  [EnvKey.REMOTE]: 'remote',
+  [EnvKey.LATENCY_MS]: 'latencyMs',
+};
+
+/** Reverse mapping: EnvInfo field name → EnvKey integer. */
+export const FIELD_TO_ENV_KEY: Record<string, number> = {};
+for (const [key, field] of Object.entries(ENV_KEY_TO_FIELD)) {
+  FIELD_TO_ENV_KEY[field] = Number(key);
+}
+
+/**
+ * Structural VNode keys (id/type/children/textAlt) — NOT NodeProps keys.
+ * These occupy NodeKey slots 0-3 in the wire map but are never looked up
+ * through NODE_KEY_TO_PROP/PROP_TO_NODE_KEY, because a NodeProps object
+ * (an open `[key: string]: unknown` bag) must never be able to place a
+ * value at those same map slots and corrupt the structural fields. Any
+ * incoming prop literally named 'id'/'type'/'children'/'textAlt' is
+ * unrepresentable on the wire by construction (see encodeNode).
+ */
+export const STRUCTURAL_PROP_NAMES = new Set(['id', 'type', 'children', 'textAlt']);
+
+/**
  * Bidirectional mapping from NodeKey integers to property name strings.
  * Used by encode/decode to translate between wire format and VNode props.
+ * Deliberately excludes NodeKey.ID/TYPE/CHILDREN/TEXT_ALT — those are
+ * structural VNode fields, encoded directly by encodeNode/decodeNode, and
+ * must not be reachable as ordinary NodeProps keys (see STRUCTURAL_PROP_NAMES).
  */
 export const NODE_KEY_TO_PROP: Record<number, string> = {
-  [NodeKey.ID]: 'id',
-  [NodeKey.TYPE]: 'type',
-  [NodeKey.CHILDREN]: 'children',
-  [NodeKey.TEXT_ALT]: 'textAlt',
   [NodeKey.DIRECTION]: 'direction',
   [NodeKey.WRAP]: 'wrap',
   [NodeKey.JUSTIFY]: 'justify',
@@ -183,10 +240,46 @@ export const NODE_KEY_TO_PROP: Record<number, string> = {
   [NodeKey.TAB_INDEX]: 'tabIndex',
   [NodeKey.STYLE]: 'style',
   [NodeKey.TRANSITION]: 'transition',
+  [NodeKey.STATES]: 'states',
 };
 
 /** Reverse mapping: property name → NodeKey integer. */
 export const PROP_TO_NODE_KEY: Record<string, number> = {};
 for (const [key, prop] of Object.entries(NODE_KEY_TO_PROP)) {
   PROP_TO_NODE_KEY[prop] = Number(key);
+}
+
+// ── Unknown-field passthrough (append-only forward-compat) ─────────
+//
+// The wire format is append-only: a newer peer may send a NodeKey/PatchKey/
+// InputKey/SchemaKey/EnvKey integer this build doesn't recognize yet (a
+// field added by a later protocol revision). Per specs/protocol.md's
+// append-only claim, decode must not discard it — a decode→re-encode round
+// trip (e.g. a proxy) has to reproduce it byte-for-byte.
+//
+// Policy: unknown *integer* keys survive decode, reversibly, stashed under
+// a reserved prop-name pattern this module owns end-to-end
+// (`$unknown:<n>`, disjoint from STRUCTURAL_PROP_NAMES and every
+// registered name, since real prop names are never allowed to start with
+// `$`). encodeNode/encodePatchOp re-emit them at their original integer
+// key. Unknown *string* keys (e.g. an unregistered NodeProps field with no
+// NodeKey) are dropped on encode — silently, by design: only registered
+// names get wire representation at all, so "unknown string key" can only
+// arise from hand-built props bypassing the type system, not from
+// append-only evolution (which always adds integer keys here first).
+export const UNKNOWN_PROP_PREFIX = '$unknown:';
+
+/** Wrap a decoded-but-unrecognized integer key as a passthrough prop name. */
+export function unknownPropName(key: number): string {
+  return `${UNKNOWN_PROP_PREFIX}${key}`;
+}
+
+/** True if a prop name is a passthrough slot for an unrecognized integer key. */
+export function isUnknownPropName(name: string): boolean {
+  return name.startsWith(UNKNOWN_PROP_PREFIX);
+}
+
+/** Extract the original integer key from a passthrough prop name. */
+export function unknownPropKey(name: string): number {
+  return Number(name.slice(UNKNOWN_PROP_PREFIX.length));
 }

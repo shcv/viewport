@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { encodeHeader, encodeFrame } from '../../src/core/wire.js';
 import { MessageType } from '../../src/core/types.js';
 import './generate-pixels.js';
+import './generate-payloads.js';
 
 const OUT_DIR = dirname(fileURLToPath(import.meta.url));
 

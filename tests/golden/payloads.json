@@ -1,0 +1,360 @@
+{
+  "description": "Canonical CBOR payload vectors: [opcode, ...args] tuples with integer-keyed prop maps (src/core/prop-keys.ts), produced by src/protocol/encoding.ts (CanonicalBackend). Each vector pins `message` (ProtocolMessage as plain JSON) to exact `cbor` bytes (lowercase hex). This is the cross-language contract for the canonical wire encoding — the Zig implementation reproduces these bytes exactly. Regenerate with `npx tsx tests/golden/generate.ts`; regeneration must be byte-identical unless the canonical encoding itself changes (a spec decision recorded in specs/protocol.md). Never hand-edit this file.",
+  "vectors": [
+    {
+      "name": "tree-nested-styled",
+      "message": {
+        "type": 2,
+        "root": {
+          "id": 1,
+          "type": "box",
+          "props": {
+            "direction": "column",
+            "gap": 4,
+            "padding": [
+              1,
+              2,
+              3,
+              4
+            ],
+            "border": {
+              "width": 1,
+              "color": "#333333",
+              "style": "solid"
+            },
+            "background": "#ffffff",
+            "states": [
+              "selected",
+              "hover"
+            ]
+          },
+          "children": [
+            {
+              "id": 2,
+              "type": "text",
+              "props": {
+                "content": "plain fallback",
+                "runs": [
+                  {
+                    "text": "added ",
+                    "color": "#22c55e",
+                    "weight": "bold"
+                  },
+                  {
+                    "text": "removed",
+                    "color": "#ef4444",
+                    "decoration": "strikethrough"
+                  }
+                ]
+              }
+            },
+            {
+              "id": 3,
+              "type": "box",
+              "props": {
+                "shadow": {
+                  "x": 0,
+                  "y": 2,
+                  "blur": 8,
+                  "color": "#00000055"
+                },
+                "borderRadius": 6,
+                "opacity": 0.9
+              },
+              "textAlt": "a decorative box"
+            }
+          ]
+        }
+      },
+      "cbor": "8203a900010163626f780282a40002016474657874182d6e706c61696e2066616c6c6261636b183582a364746578746661646465642065636f6c6f7267233232633535656677656967687464626f6c64a364746578746772656d6f76656465636f6c6f7267236566343434346a6465636f726174696f6e6d737472696b657468726f756768a600030163626f78037061206465636f72617469766520626f78181a06181cfb3feccccccccccccd181da461780061790264626c75720865636f6c6f72692330303030303035350a66636f6c756d6e0e041484010203041819a365636f6c6f726723333333333333657374796c6565736f6c696465776964746801181b6723666666666666185e826873656c656374656465686f766572"
+    },
+    {
+      "name": "patch-set-and-structural",
+      "message": {
+        "type": 3,
+        "ops": [
+          {
+            "target": 2,
+            "set": {
+              "content": "updated text",
+              "color": "#000000"
+            }
+          },
+          {
+            "target": 3,
+            "remove": true
+          },
+          {
+            "target": 1,
+            "childrenInsert": {
+              "index": 1,
+              "node": {
+                "id": 4,
+                "type": "separator",
+                "props": {}
+              }
+            }
+          },
+          {
+            "target": 1,
+            "childrenRemove": {
+              "index": 0
+            }
+          },
+          {
+            "target": 1,
+            "childrenMove": {
+              "from": 2,
+              "to": 0
+            }
+          },
+          {
+            "target": 5,
+            "replace": {
+              "id": 5,
+              "type": "text",
+              "props": {
+                "content": "replaced"
+              }
+            },
+            "transition": 40
+          }
+        ]
+      },
+      "cbor": "820286a2000201a2182d6c75706461746564207465787418316723303030303030a2000302f5a2000104a2080109a200040169736570617261746f72a2000105a10800a2000106a20a020b00a3000503a30005016474657874182d687265706c61636564071828"
+    },
+    {
+      "name": "define-compound-cell",
+      "message": {
+        "type": 1,
+        "slot": 10,
+        "value": {
+          "kind": "cell",
+          "value": {
+            "states": {
+              "hover": "#f59e0b",
+              "selected": [
+                "add",
+                "#3b82f6",
+                0.1
+              ],
+              "default": "#1f2937"
+            }
+          }
+        }
+      },
+      "cbor": "83000aa2006463656c6c6576616c7565a166737461746573a365686f76657267236635396530626764656661756c7467233166323933376873656c656374656483636164646723336238326636fb3fb999999999999a"
+    },
+    {
+      "name": "define-expression-cell",
+      "message": {
+        "type": 1,
+        "slot": 11,
+        "value": {
+          "kind": "cell",
+          "value": [
+            "if",
+            [
+              "ref",
+              200
+            ],
+            "#ffffff",
+            "#000000"
+          ]
+        }
+      },
+      "cbor": "83000ba2006463656c6c6576616c756584626966826372656618c867236666666666666723303030303030"
+    },
+    {
+      "name": "data-positional-row",
+      "message": {
+        "type": 4,
+        "schema": 20,
+        "row": [
+          1,
+          "abc123",
+          1720310400,
+          true
+        ]
+      },
+      "cbor": "8304148401666162633132331a6689da80f5"
+    },
+    {
+      "name": "data-dict-row",
+      "message": {
+        "type": 4,
+        "row": {
+          "id": 7,
+          "name": "origin/main",
+          "ahead": 3,
+          "behind": 0
+        }
+      },
+      "cbor": "8304f6a462696407646e616d656b6f726967696e2f6d61696e6561686561640366626568696e6400"
+    },
+    {
+      "name": "env-full",
+      "message": {
+        "type": 6,
+        "env": {
+          "viewportVersion": 2,
+          "sizeUnit": "px",
+          "displayWidth": 2560,
+          "displayHeight": 1440,
+          "pixelDensity": 2,
+          "physicalWidthMm": 597,
+          "physicalHeightMm": 336,
+          "gpu": true,
+          "gpuApi": "webgpu",
+          "colorDepth": 10,
+          "videoDecode": [
+            "h264",
+            "av1"
+          ],
+          "remote": false,
+          "latencyMs": 0
+        }
+      },
+      "cbor": "8207ad00020162707802190a00031905a00402051902550619015007f50866776562677075090a0a826468323634636176310bf40c00"
+    },
+    {
+      "name": "env-minimal",
+      "message": {
+        "type": 6,
+        "env": {
+          "viewportVersion": 2,
+          "displayWidth": 80,
+          "displayHeight": 24,
+          "pixelDensity": 1,
+          "gpu": false,
+          "colorDepth": 8,
+          "remote": false,
+          "latencyMs": 12
+        }
+      },
+      "cbor": "8207a80002021850031818040107f409080bf40c0c"
+    },
+    {
+      "name": "error-define-cycle",
+      "message": {
+        "type": 11,
+        "code": "define_cycle",
+        "message": "defining slot 300 would create a dependency cycle through slot 301",
+        "slot": 300
+      },
+      "cbor": "85086c646566696e655f6379636c657842646566696e696e6720736c6f742033303020776f756c6420637265617465206120646570656e64656e6379206379636c65207468726f75676820736c6f742033303119012cf6"
+    },
+    {
+      "name": "error-minimal",
+      "message": {
+        "type": 11,
+        "code": "subscribe_invalid",
+        "message": "slot 5 is not subscribable"
+      },
+      "cbor": "8508717375627363726962655f696e76616c6964781a736c6f742035206973206e6f7420737562736372696261626c65f6f6"
+    },
+    {
+      "name": "update-with-attach",
+      "message": {
+        "type": 12,
+        "updates": [
+          {
+            "slot": 130,
+            "value": "click",
+            "seq": 42,
+            "attach": {
+              "140": 100,
+              "141": 200
+            }
+          },
+          {
+            "slot": 132,
+            "value": "a",
+            "seq": 43
+          }
+        ]
+      },
+      "cbor": "82098284188265636c69636b182aa26331343018646331343118c88418846161182bf6"
+    },
+    {
+      "name": "subscribe-with-policy",
+      "message": {
+        "type": 13,
+        "subscriptions": [
+          {
+            "slot": 130,
+            "attach": [
+              140,
+              141
+            ]
+          },
+          {
+            "slot": 150,
+            "maxRateHz": 30,
+            "coalesce": "latest"
+          },
+          {
+            "slot": 151,
+            "debounceMs": 150,
+            "coalesce": "batch"
+          }
+        ],
+        "unsubscribe": [
+          160,
+          161
+        ]
+      },
+      "cbor": "830a83851882f6f6f682188c188d851896181ef6666c6174657374f6851897f61896656261746368f68218a018a1"
+    },
+    {
+      "name": "tree-runs-only",
+      "message": {
+        "type": 2,
+        "root": {
+          "id": 1,
+          "type": "text",
+          "props": {
+            "runs": [
+              {
+                "text": "hello "
+              },
+              {
+                "text": "world",
+                "italic": true,
+                "decoration": "underline"
+              }
+            ]
+          }
+        }
+      },
+      "cbor": "8203a30001016474657874183582a164746578746668656c6c6f20a3647465787465776f726c64666974616c6963f56a6465636f726174696f6e69756e6465726c696e65"
+    },
+    {
+      "name": "schema-columns",
+      "message": {
+        "type": 10,
+        "slot": 20,
+        "columns": [
+          {
+            "id": 0,
+            "name": "id",
+            "type": "uint64"
+          },
+          {
+            "id": 1,
+            "name": "sha",
+            "type": "string"
+          },
+          {
+            "id": 2,
+            "name": "timestamp",
+            "type": "timestamp",
+            "unit": "s",
+            "format": "relative_time"
+          }
+        ]
+      },
+      "cbor": "83051483a3000001626964026675696e743634a3000101637368610266737472696e67a50002016974696d657374616d70026974696d657374616d70036173046d72656c61746976655f74696d65"
+    }
+  ]
+}

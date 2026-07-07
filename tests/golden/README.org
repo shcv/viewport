@@ -11,10 +11,21 @@ cross-language contract that pins them to identical wire behavior.
   strings, since u64 exceeds JSON-safe integers) and the expected
   24-byte header as lowercase hex.
 - =frames.json= :: Full frames (header + opaque payload bytes). The
-  payloads are arbitrary bytes, /not/ CBOR — canonical CBOR payload
-  vectors arrive with the encoder-hygiene work (=specs/roadmap.md= §4)
-  once the canonical encoder's round-trip defects are fixed. Pinning
-  payload bytes before that would freeze bugs.
+  payloads here are arbitrary bytes, /not/ CBOR — this file predates the
+  canonical CBOR payload vectors below and stays scoped to opaque-payload
+  framing.
+- =payloads.json= :: Canonical CBOR *payload* vectors (encoder-hygiene
+  work, =specs/roadmap.md= §4/§8.2 item 5, done 2026-07-07). Each vector
+  is =\{name, message, cbor\}=: =message= is a =ProtocolMessage= as plain
+  JSON, =cbor= is the exact bytes
+  =src/protocol/encoding.ts='s =CanonicalBackend.encode(message)= must
+  produce (lowercase hex). Covers TREE (nested nodes, border/shadow/
+  padding/states props, text runs), PATCH (set + every structural op),
+  DEFINE (compound and expression cell values), DATA (positional and dict
+  rows), ENV (integer-keyed — see =EnvKey= below), ERROR, UPDATE (with
+  attach), SUBSCRIBE (with policy fields), and SCHEMA. This is the
+  cross-language contract for the *canonical* encoding specifically — a
+  Zig CBOR implementation is written against it next.
 - =pixels.json= :: Cross-implementation *pixel*-parity vectors (Zig
   phase 4). Each scene is a small, viewer-neutral tree — a JSON shape
   mirroring TypeScript's =VNode= (=id=/=type=/=props=/=children=), using
@@ -33,16 +44,21 @@ cross-language contract that pins them to identical wire behavior.
   implementation on either side just to check pixels.
 - =generate.ts= :: Deterministic generator; runs the TypeScript
   reference implementation for the wire vectors and (via
-  =generate-pixels.ts=) the pixel vectors. Regenerate with
-  =npx tsx tests/golden/generate.ts=. Regeneration must be
-  byte-identical unless the wire format itself changes — that is a spec
-  decision recorded in =specs/protocol.md= and bumps =PROTOCOL_VERSION=
-  (pixel vectors instead track font/layout/paint changes in either
-  reference — see =pixel-scenes.ts='s doc comment).
+  =generate-pixels.ts= / =generate-payloads.ts=) the pixel and canonical
+  payload vectors. Regenerate with =npx tsx tests/golden/generate.ts=.
+  Regeneration must be byte-identical unless the wire format itself
+  changes — that is a spec decision recorded in =specs/protocol.md= and
+  bumps =PROTOCOL_VERSION= (pixel vectors instead track font/layout/paint
+  changes in either reference — see =pixel-scenes.ts='s doc comment).
 - =generate-pixels.ts= :: Renders every scene in =pixel-scenes.ts=
   through the TS native viewer (=src/viewer/native/=) and writes
   =pixels.json=. Invoked as a side effect of importing it from
   =generate.ts=; can also be run directly.
+- =generate-payloads.ts= :: Encodes a fixed set of hand-built
+  =ProtocolMessage= cases through =CanonicalBackend=
+  (=src/protocol/encoding.ts=) and writes =payloads.json=. Invoked as a
+  side effect of importing it from =generate.ts=; can also be run
+  directly.
 - =pixel-scenes.ts= :: The scene definitions (~8 small trees: plain
   text, inline text runs, box border/background/padding, row flex +
   gap, column flex + grow, greedy word wrap, a themed separator
@@ -55,6 +71,13 @@ cross-language contract that pins them to identical wire behavior.
 
 - TypeScript wire vectors: =tests/unit/golden-vectors.test.ts= (runs
   under =npm test=)
+- TypeScript canonical payload vectors:
+  =tests/unit/golden-payloads.test.ts= — verifies both directions
+  (=encode(message) === cbor= and =decode(cbor) equals message=) for
+  every vector, plus additional hand-built cases exercising every
+  =ProtocolMessage= variant, structural-key safety, and unknown-field
+  passthrough that don't need pinned bytes to be worth checking. A Zig
+  consumer is expected next.
 - TypeScript pixel vectors: =tests/unit/golden-pixels.test.ts= — guards
   against regressions/nondeterminism in the TS native viewer itself (it
   re-renders from =pixel-scenes.ts= and compares to the checked-in
@@ -77,6 +100,11 @@ cross-language contract that pins them to identical wire behavior.
 
 Wire vectors: add cases to =generate.ts=, regenerate, and confirm both
 =npm test= and =cd zig && zig build test= stay green.
+
+Canonical payload vectors: add a case to =generate-payloads.ts='s
+=cases= array, regenerate with =npx tsx tests/golden/generate.ts=, and
+confirm =npm test= stays green (run generation twice and diff
+=payloads.json= to confirm byte-stability). Never hand-edit the JSON.
 
 Pixel vectors: add a scene to =pixel-scenes.ts= (keep the tree to the
 prop subset both native renderers already support — check
