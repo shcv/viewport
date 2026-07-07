@@ -94,27 +94,30 @@ See `src/slice/CLAUDE.md` for the code-level detail.
 These are the honest liabilities a new session should know about. None are fatal;
 several are scheduled below.
 
-- **Cross-language wire incompatibility.** TS is on v2 (24-byte header + integer-keyed
-  CBOR tuples); Go and Zig are on the abandoned v1 (8-byte header). Go additionally
-  uses string-keyed CBOR maps; Zig's CBOR is unimplemented (`error.NotImplemented`).
-  The "same wire format across languages" claim is currently **false**.
-- **Zig build broken** on Zig 0.15.2 (`addStaticLibrary` removed; `std.ArrayList`
-  API migration ripples through every file).
-- **The "canonical" encoder is used by nothing.** `src/protocol/encoding.ts` is billed
-  as authoritative but only a test imports it; the harness/MCP/automation all run the
-  three "comparison variants." Two round-trip defects in it: `cborg useMaps:true` makes
-  nested props (border/shadow) and dict DATA rows decode to JS `Map`s; unknown node
-  props are silently **dropped** on encode (contradicting the append-only forward-compat
-  claim).
-- **Source-side state model half-built + untested.** The advertised "two published
-  states converge" is not implemented (`published.tree` never advanced by PATCH);
-  `ViewerState`/`consumeDirty` is dead scaffolding never instantiated; two coalescing
-  data-loss bugs (patch-after-`setTree` dropped; multiple structural ops to one target
-  collapse to the last). The slice sidesteps these by using `PATCH(set)`.
+- **Cross-language wire incompatibility.** *(Zig side resolved 2026-07-07: v2
+  header, canonical CBOR codec, golden-verified — see §8.2 items 2 and 5.)*
+  Go remains on the abandoned v1 (8-byte header) with string-keyed CBOR maps.
+  The "same wire format across languages" claim now holds for TS↔Zig; Go
+  realignment is still open (§6).
+- ~~**Zig build broken** on Zig 0.15.2~~ *(fixed 2026-07-06, phase 1).*
+- **The "canonical" encoder is used by nothing** — still true: the
+  harness/MCP/automation run the three "comparison variants." *(Its
+  round-trip defects, however, were fixed 2026-07-07 — encoder hygiene,
+  §8.2 item 5 — and it is now golden-vector-pinned; the remaining step is
+  the switchover making it the default backend.)*
+- **Source-side state model half-built + untested (TS).** The advertised
+  "two published states converge" is not implemented (`published.tree` never
+  advanced by PATCH); `ViewerState`/`consumeDirty` is dead scaffolding never
+  instantiated; two coalescing data-loss bugs (patch-after-`setTree`
+  dropped; multiple structural ops to one target collapse to the last). The
+  slice sidesteps these by using `PATCH(set)`. *(The Zig `SourceState`
+  implemented 2026-07-07 fixes all of these by design and is the semantic
+  reference for the eventual TS repair — see zig/CLAUDE.md.)*
 - **REGION / AUDIO / CANVAS** are spec-listed message types with no payload schema and
   no model in any implementation (7 of 10 message types are real).
-- **No cross-language golden-vector conformance corpus** — which is *why* the ports
-  drifted silently.
+- ~~**No cross-language golden-vector conformance corpus**~~ *(stood up
+  2026-07-06/07: `tests/golden/` — frame headers, frames, CBOR payloads,
+  pixel scenes — verified by TS and Zig both.)*
 
 **Addendum (2026-07-02, verified review):** a follow-up multi-agent review confirmed
 every claim above (210/210 tests pass; the slice demo works) and added these
@@ -543,10 +546,34 @@ in design-decisions.md, analysis in `specs/research/`:
    verified by both TS (`tests/unit/golden-pixels.test.ts`) and Zig
    (`golden_pixels.zig`) — TS and Zig matched byte-for-byte on first
    attempt. 173 Zig tests green (GPU-active; 4 skip without one).
-   Remaining Zig work: platform text shaping (FreeType/HarfBuzz —
-   after text layer 2), subpixel glyph variants, SDF rounded corners,
-   windowed surface, wiring the GPU renderer into
-   `Viewer.render()`/`screenshot()`, and Zig CBOR (item 5).
+   **Zig thread COMPLETE 2026-07-07** (second batch, six parallel
+   subagent workstreams): SourceState implemented for real (arena
+   deep-copy ownership, flush/commit/discard two-step, the TS
+   reference's coalescing bugs deliberately fixed rather than ported);
+   GPU renderer wired into `Viewer.render()`/`screenshot()`
+   (`RenderTarget.texture`, lazy once-per-size init,
+   `error.GpuUnavailable` latch + `gpuAvailable()` probe);
+   borderRadius rendered in all three pixel renderers from one IQ
+   rounded-box SDF (TS↔Zig CPU byte-exact via a new golden scene, GPU
+   within the ≤1 contract); Zig CBOR + canonical codec
+   (`core/cbor.zig` cborg-canonical subset, `core/encoding.zig`
+   WireMessage for all 11 opcodes, unknown-key passthrough, wire-frame
+   integration — 14/14 payload vectors, two narrow documented
+   re-encode exceptions in `zig/CLAUDE.md`); opt-in platform text
+   shaping (FreeType+HarfBuzz via dlopen, TextStack abstraction,
+   shaped-line cache, subpixel atlas variants, ENV `textMetrics`
+   declaration per design-decisions.md → *Text metrics & shaping*;
+   canonical goldens unchanged); windowed surface (GLFW via dlopen +
+   wgpu surface, X11/Wayland runtime detection, input through the
+   cell path, `zig build window` — verified live on Wayland/RADV).
+   Full-env test matrix: 242/243 Zig (the 1 skip is an
+   inverse-availability test), 226 + 17 env-gated skips plain,
+   427/427 TS, CPU/GPU demo PNGs still byte-identical. Still open on
+   the Zig side (small, tracked in `zig/CLAUDE.md`): viewer
+   consumption of WireMessage end-to-end (decodeWireFrame →
+   processMessage plumbing), resizable GPU atlas (512×512 cap),
+   platform-advance re-wrap, BiDi itemization, RGB subpixel,
+   swapchain readback, Win32/Cocoa surfaces.
 3. ~~Text model layer 1 (inline runs)~~ — **DONE 2026-07-06**:
    `TextRun` (`{text, color?, weight?, italic?, decoration?}`) as an
    additive `runs?: TextRun[]` on NodeProps (`content` stays canonical
@@ -567,9 +594,18 @@ in design-decisions.md, analysis in `specs/research/`:
    subscription-policy-gap detection; `--profile-cells` CLI flag reports
    hottest slots. No false positives across the 120-combination matrix.
    See architecture.md §10 (Observability).
-5. Encoder hygiene + canonical-payload golden vectors (extends the
-   `tests/golden/` corpus from item 2 to CBOR payloads once the canonical
-   encoder's round-trip defects are fixed).
+5. ~~Encoder hygiene + canonical-payload golden vectors~~ — **DONE
+   2026-07-07**: the canonical encoder's confirmed defects are fixed
+   (systematic Map→object decode, EnvKey integer registry 0–13,
+   exhaustive opcode switch killing the REGION/ENV collision,
+   structural-prop-name exclusion by construction, symmetric
+   unknown-integer-key passthrough via `$unknown:<n>`); policy +
+   tables recorded in protocol.md §1.4; `tests/golden/payloads.json`
+   holds 14 pinned hex vectors verified by TS
+   (`tests/unit/golden-payloads.test.ts`) and Zig
+   (`zig/src/core/golden_payloads.zig`). The canonical encoder is
+   still not wired in as the default backend (the harness/slice run
+   the comparison variants) — that switchover is its own future step.
 6. IME reverse-direction geometry query; `window-active`/`dragged`
    sources (dragged arrives with declarative drag).
 7. RenderTree.slots vs SlotTable unification when ViewerState becomes the

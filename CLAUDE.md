@@ -143,9 +143,12 @@ integers (0-23) in a single byte, making this more compact than string keys.
 Note the current state honestly: `src/protocol/encoding.ts` is not yet wired in as
 the default — the harness, MCP server, automation, and vertical slice all run the
 comparison variants (Protocol A: tree-patch, B: slot-graph, C: opcodes, preserved
-under `src/protocol/variants/` for benchmarking), and the canonical encoder has
-known round-trip defects scheduled for the encoder-hygiene work (see
-`specs/roadmap.md` §4).
+under `src/protocol/variants/` for benchmarking). Its round-trip defects were
+fixed 2026-07-07 (encoder hygiene): full-depth Map→object decode, EnvKey integer
+registry, exhaustive opcode switch, structural-prop-name exclusion, and symmetric
+unknown-integer-key passthrough — see `specs/protocol.md` §1.4 and the pinned
+payload vectors in `tests/golden/payloads.json` (verified by TS and Zig). The
+remaining step is the switchover making it the default backend.
 
 ## Design Documents
 
@@ -286,12 +289,12 @@ See `src/viewer/native/CLAUDE.md` for details.
 Each language directory (`zig/`, `go/`) has its own `CLAUDE.md` with
 language-specific instructions. All implementations are meant to share:
 
-- Same wire format (24-byte header + CBOR payload) — **partially true**: Zig is
-  aligned to the 24-byte v2 header and verified against the golden-vector corpus
-  in `tests/golden/` (2026-07-06), but its CBOR is unimplemented; Go is still on
-  the abandoned v1 8-byte header with string-keyed CBOR maps (realignment
-  scheduled, see `specs/roadmap.md` §6). Canonical CBOR payload vectors arrive
-  with encoder hygiene (`specs/roadmap.md` §4).
+- Same wire format (24-byte header + CBOR payload) — **true for TS↔Zig**
+  as of 2026-07-07: Zig implements the v2 header AND the canonical CBOR
+  payload codec (`zig/src/core/cbor.zig` + `encoding.zig`), both verified
+  against the golden-vector corpus in `tests/golden/` (headers, frames,
+  payloads, pixels). Go is still on the abandoned v1 8-byte header with
+  string-keyed CBOR maps (realignment scheduled, see `specs/roadmap.md` §6).
 - Same tree operations (set tree, apply patches, walk, find)
 - Same text projection rules
 - Same local state model (source + viewer)
