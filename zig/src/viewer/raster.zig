@@ -1,0 +1,261 @@
+// raster.zig — RGBA framebuffer with clip-rect stack, source-over alpha
+// compositing, and bitmap text drawing.
+//
+// Mirrors ../../../src/viewer/native/raster.ts. Unlike the terminal
+// viewers there is no alpha-flattening special case here: translucent
+// slot values composite naturally, painter's-algorithm order. A clip-rect
+// stack scopes drawing (scroll regions). All drawing is pure CPU pixel
+// work — no canvas, no GPU, no terminal — so output is byte-deterministic
+// across platforms.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const color_mod = @import("../core/color.zig");
+const font = @import("font.zig");
+
+pub const RGBA = struct {
+    r: u8 = 0,
+    g: u8 = 0,
+    b: u8 = 0,
+    /// 0–1.
+    a: f32 = 1,
+};
+
+fn to255(v: f64) u8 {
+    const clamped = @max(0.0, @min(1.0, v));
+    return @intFromFloat(@round(clamped * 255.0));
+}
+
+/// Parse any supported color string (hex, oklch, rgb, …) to RGBA.
+pub fn toRGBA(str: []const u8) ?RGBA {
+    const c = color_mod.parseColor(str) orelse return null;
+    const srgb = color_mod.colorToSrgb(c);
+    return .{
+        .r = to255(srgb.r),
+        .g = to255(srgb.g),
+        .b = to255(srgb.b),
+        .a = @floatCast(c.alpha),
+    };
+}
+
+const Clip = struct { x0: i32, y0: i32, x1: i32, y1: i32 };
+
+pub const TextOptions = struct {
+    bold: bool = false,
+    underline: bool = false,
+    strikethrough: bool = false,
+};
+
+fn ifloor(v: f32) i32 {
+    return @intFromFloat(@floor(v));
+}
+fn iceil(v: f32) i32 {
+    return @intFromFloat(@ceil(v));
+}
+
+pub const Framebuffer = struct {
+    width: u32,
+    height: u32,
+    /// RGBA8, row-major.
+    data: []u8,
+    clips: std.ArrayList(Clip),
+    allocator: Allocator,
+
+    pub fn init(allocator: Allocator, width: u32, height: u32) !Framebuffer {
+        const w = @max(1, width);
+        const h = @max(1, height);
+        const data = try allocator.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+        @memset(data, 0);
+        return .{ .width = w, .height = h, .data = data, .clips = .empty, .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Framebuffer) void {
+        self.allocator.free(self.data);
+        self.clips.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *Framebuffer, color: RGBA) void {
+        var i: usize = 0;
+        while (i < self.data.len) : (i += 4) {
+            self.data[i] = color.r;
+            self.data[i + 1] = color.g;
+            self.data[i + 2] = color.b;
+            self.data[i + 3] = 255;
+        }
+    }
+
+    pub fn pushClip(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32) void {
+        const prev = self.clip();
+        self.clips.append(self.allocator, .{
+            .x0 = @max(prev.x0, ifloor(x)),
+            .y0 = @max(prev.y0, ifloor(y)),
+            .x1 = @min(prev.x1, iceil(x + w)),
+            .y1 = @min(prev.y1, iceil(y + h)),
+        }) catch {};
+    }
+
+    pub fn popClip(self: *Framebuffer) void {
+        _ = self.clips.pop();
+    }
+
+    fn clip(self: *const Framebuffer) Clip {
+        if (self.clips.items.len == 0) {
+            return .{ .x0 = 0, .y0 = 0, .x1 = @intCast(self.width), .y1 = @intCast(self.height) };
+        }
+        return self.clips.items[self.clips.items.len - 1];
+    }
+
+    /// Composite a single pixel (source-over).
+    pub fn blend(self: *Framebuffer, x: i32, y: i32, color: RGBA) void {
+        const c = self.clip();
+        if (x < c.x0 or x >= c.x1 or y < c.y0 or y >= c.y1) return;
+        const i = (@as(usize, @intCast(y)) * self.width + @as(usize, @intCast(x))) * 4;
+        const a = color.a;
+        if (a <= 0) return;
+        if (a >= 1) {
+            self.data[i] = color.r;
+            self.data[i + 1] = color.g;
+            self.data[i + 2] = color.b;
+            self.data[i + 3] = 255;
+            return;
+        }
+        self.data[i] = blend8(self.data[i], color.r, a);
+        self.data[i + 1] = blend8(self.data[i + 1], color.g, a);
+        self.data[i + 2] = blend8(self.data[i + 2], color.b, a);
+        self.data[i + 3] = 255;
+    }
+
+    fn blend8(dst: u8, src: u8, a: f32) u8 {
+        const v = @as(f32, @floatFromInt(src)) * a + @as(f32, @floatFromInt(dst)) * (1 - a);
+        return @intFromFloat(@max(0.0, @min(255.0, @round(v))));
+    }
+
+    pub fn fillRect(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, color: RGBA) void {
+        const c = self.clip();
+        const x0 = @max(c.x0, ifloor(x));
+        const y0 = @max(c.y0, ifloor(y));
+        const x1 = @min(c.x1, iceil(x + w));
+        const y1 = @min(c.y1, iceil(y + h));
+        var py = y0;
+        while (py < y1) : (py += 1) {
+            var px = x0;
+            while (px < x1) : (px += 1) {
+                self.blend(px, py, color);
+            }
+        }
+    }
+
+    /// Stroke a rectangle border of the given width, inset into the rect.
+    pub fn strokeRect(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, width: f32, color: RGBA) void {
+        const bw = @max(1.0, @round(width));
+        self.fillRect(x, y, w, bw, color); // top
+        self.fillRect(x, y + h - bw, w, bw, color); // bottom
+        self.fillRect(x, y + bw, bw, h - 2 * bw, color); // left
+        self.fillRect(x + w - bw, y + bw, bw, h - 2 * bw, color); // right
+    }
+
+    /// Draw one line of text at (x, y) = top-left of the line box. `bold`
+    /// renders a second pass offset 1px right (synthetic bold). Returns
+    /// the advance width in px.
+    pub fn drawText(self: *Framebuffer, x: f32, y: f32, text: []const u8, size: ?f32, color: RGBA, opts: TextOptions) f32 {
+        const s = font.scaleFor(size);
+        const cx0: f32 = @round(x);
+        var cx = cx0;
+        const top: f32 = @round(y) + font.ASCENT_PAD * s;
+
+        var it = (std.unicode.Utf8View.init(text) catch return 0).iterator();
+        while (it.nextCodepointSlice()) |ch| {
+            const rows = font.glyph(ch);
+            const drop: f32 = if (font.isDescender(ch)) 2 * s else 0;
+            for (rows, 0..) |row, gy| {
+                for (row, 0..) |ink, gx| {
+                    if (ink != 'X') continue;
+                    const gxf: f32 = @floatFromInt(gx);
+                    const gyf: f32 = @floatFromInt(gy);
+                    self.fillRect(cx + gxf * s, top + drop + gyf * s, s, s, color);
+                    if (opts.bold) self.fillRect(cx + gxf * s + 1, top + drop + gyf * s, s, s, color);
+                }
+            }
+            cx += font.ADVANCE * s;
+        }
+        const advance = cx - cx0;
+        if (opts.underline) {
+            self.fillRect(x, y + (font.ASCENT_PAD + @as(f32, @floatFromInt(font.GLYPH_H))) * s + 1, advance, s, color);
+        }
+        if (opts.strikethrough) {
+            self.fillRect(x, y + (font.ASCENT_PAD + @floor(@as(f32, @floatFromInt(font.GLYPH_H)) / 2)) * s, advance, s, color);
+        }
+        return advance;
+    }
+
+    pub fn lineHeight(self: *const Framebuffer, size: ?f32) f32 {
+        _ = self;
+        return font.LINE_HEIGHT * font.scaleFor(size);
+    }
+};
+
+// ── Tests ──────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+fn pixelAt(fb: *const Framebuffer, x: u32, y: u32) [4]u8 {
+    const i = (y * fb.width + x) * 4;
+    return .{ fb.data[i], fb.data[i + 1], fb.data[i + 2], fb.data[i + 3] };
+}
+
+test "toRGBA parses hex colors" {
+    const c = toRGBA("#ff0000").?;
+    try testing.expectEqual(@as(u8, 255), c.r);
+    try testing.expectEqual(@as(u8, 0), c.g);
+    try testing.expectEqual(@as(u8, 0), c.b);
+}
+
+test "clear fills every pixel opaque" {
+    var fb = try Framebuffer.init(testing.allocator, 4, 4);
+    defer fb.deinit();
+    fb.clear(.{ .r = 10, .g = 20, .b = 30, .a = 1 });
+    try testing.expectEqual([4]u8{ 10, 20, 30, 255 }, pixelAt(&fb, 2, 2));
+}
+
+test "fillRect respects the active clip" {
+    var fb = try Framebuffer.init(testing.allocator, 10, 10);
+    defer fb.deinit();
+    fb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    fb.pushClip(0, 0, 5, 5);
+    fb.fillRect(0, 0, 10, 10, .{ .r = 255, .g = 255, .b = 255, .a = 1 });
+    fb.popClip();
+
+    try testing.expectEqual([4]u8{ 255, 255, 255, 255 }, pixelAt(&fb, 2, 2));
+    try testing.expectEqual([4]u8{ 0, 0, 0, 255 }, pixelAt(&fb, 7, 7));
+}
+
+test "blend composites translucent colors over the backdrop" {
+    var fb = try Framebuffer.init(testing.allocator, 2, 2);
+    defer fb.deinit();
+    fb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    fb.blend(0, 0, .{ .r = 255, .g = 255, .b = 255, .a = 0.5 });
+    const p = pixelAt(&fb, 0, 0);
+    try testing.expect(p[0] > 100 and p[0] < 155);
+    try testing.expectEqual(@as(u8, 255), p[3]); // output is always opaque
+}
+
+test "drawText paints ink pixels for a known glyph" {
+    var fb = try Framebuffer.init(testing.allocator, 20, 20);
+    defer fb.deinit();
+    fb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    const advance = fb.drawText(0, 0, "I", 12, .{ .r = 255, .g = 255, .b = 255, .a = 1 }, .{});
+    try testing.expectEqual(@as(f32, font.ADVANCE), advance);
+    // The 'I' glyph's top row is "..X..": column 2 should be lit near the top.
+    const p = pixelAt(&fb, 2, @intFromFloat(font.ASCENT_PAD));
+    try testing.expectEqual(@as(u8, 255), p[0]);
+}
+
+test "bold synthesizes a second offset pass" {
+    var fb = try Framebuffer.init(testing.allocator, 20, 20);
+    defer fb.deinit();
+    fb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    const white: RGBA = .{ .r = 255, .g = 255, .b = 255, .a = 1 };
+    _ = fb.drawText(0, 0, "I", 12, white, .{ .bold = true });
+    const p = pixelAt(&fb, 3, @intFromFloat(font.ASCENT_PAD));
+    try testing.expectEqual(@as(u8, 255), p[0]);
+}

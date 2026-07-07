@@ -8,6 +8,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const tree_mod = @import("tree.zig");
+const text_runs = @import("text_runs.zig");
 const Allocator = std.mem.Allocator;
 
 const RenderNode = types.RenderNode;
@@ -86,7 +87,8 @@ pub fn projectNode(
 // ── Per-node-type projection helpers ───────────────────────────────
 
 fn projectText(allocator: Allocator, node: *const RenderNode, indent: []const u8) ![]u8 {
-    const content = node.props.content orelse "";
+    const content = try text_runs.textOf(allocator, node.props);
+    defer allocator.free(content);
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, content });
 }
 

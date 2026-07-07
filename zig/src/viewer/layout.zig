@@ -21,6 +21,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
+const text_runs = @import("../core/text_runs.zig");
 
 const RenderNode = types.RenderNode;
 const ComputedLayout = types.ComputedLayout;
@@ -53,53 +54,82 @@ pub fn textWidth(text: []const u8, scale: f32) f32 {
     return @as(f32, @floatFromInt(charLen(text))) * ADVANCE * scale;
 }
 
-/// Greedy word wrap. Explicit '\n' always breaks. Lines are allocated
-/// from `allocator` (pass an arena — every line is a fresh owned copy,
-/// not a borrow of `content`, since wrapping may rejoin words).
-pub fn wrapText(allocator: Allocator, content: []const u8, max_width: f32, size: ?f32) ![][]const u8 {
+pub const WrappedLine = struct {
+    text: []const u8,
+    /// Start byte offset (inclusive) of this line within the joined
+    /// plain text passed to `wrapTextWithOffsets`.
+    start: usize,
+};
+
+/// Greedy word wrap, same algorithm as `wrapText`, but also reporting each
+/// output line's start offset in `content`. This is what lets a caller with
+/// per-run styling (see core/text_runs.zig → sliceRuns) map a wrapped line
+/// back onto the runs that cover it, without changing wrap behavior. Lines
+/// are allocated from `allocator` (pass an arena — every line is a fresh
+/// owned copy, not a borrow of `content`, since wrapping may rejoin words).
+pub fn wrapTextWithOffsets(allocator: Allocator, content: []const u8, max_width: f32, size: ?f32) ![]WrappedLine {
     const scale = scaleFor(size);
     const char_w = ADVANCE * scale;
     const cols_f = @floor(max_width / char_w);
     const cols: usize = if (cols_f < 1) 1 else @intFromFloat(cols_f);
 
-    var out: std.ArrayList([]const u8) = .empty;
+    var out: std.ArrayList(WrappedLine) = .empty;
+    var hard_start: usize = 0;
     var hard_it = std.mem.splitScalar(u8, content, '\n');
     while (hard_it.next()) |hard| {
         if (charLen(hard) <= cols) {
-            try out.append(allocator, try allocator.dupe(u8, hard));
-            continue;
+            try out.append(allocator, .{ .text = try allocator.dupe(u8, hard), .start = hard_start });
+        } else {
+            var line: std.ArrayList(u8) = .empty;
+            var line_start: usize = hard_start;
+            var word_pos: usize = 0;
+            var word_it = std.mem.splitScalar(u8, hard, ' ');
+            while (word_it.next()) |word| {
+                var candidate: std.ArrayList(u8) = .empty;
+                if (line.items.len != 0) {
+                    try candidate.appendSlice(allocator, line.items);
+                    try candidate.append(allocator, ' ');
+                }
+                try candidate.appendSlice(allocator, word);
+                if (charLen(candidate.items) <= cols) {
+                    if (line.items.len == 0) line_start = hard_start + word_pos;
+                    line.deinit(allocator);
+                    line = candidate;
+                    word_pos += word.len + 1;
+                    continue;
+                }
+                candidate.deinit(allocator);
+                if (line.items.len > 0) {
+                    try out.append(allocator, .{ .text = try line.toOwnedSlice(allocator), .start = line_start });
+                    line = .empty;
+                }
+                // A single word longer than the line hard-breaks.
+                var rest = word;
+                var rest_start = hard_start + word_pos;
+                while (charLen(rest) > cols) {
+                    const cut = @min(cols, rest.len);
+                    try out.append(allocator, .{ .text = try allocator.dupe(u8, rest[0..cut]), .start = rest_start });
+                    rest = rest[cut..];
+                    rest_start += cut;
+                }
+                line_start = rest_start;
+                try line.appendSlice(allocator, rest);
+                word_pos += word.len + 1;
+            }
+            try out.append(allocator, .{ .text = try line.toOwnedSlice(allocator), .start = line_start });
         }
-        var line: std.ArrayList(u8) = .empty;
-        var word_it = std.mem.splitScalar(u8, hard, ' ');
-        while (word_it.next()) |word| {
-            var candidate: std.ArrayList(u8) = .empty;
-            if (line.items.len != 0) {
-                try candidate.appendSlice(allocator, line.items);
-                try candidate.append(allocator, ' ');
-            }
-            try candidate.appendSlice(allocator, word);
-            if (charLen(candidate.items) <= cols) {
-                line.deinit(allocator);
-                line = candidate;
-                continue;
-            }
-            candidate.deinit(allocator);
-            if (line.items.len > 0) {
-                try out.append(allocator, try line.toOwnedSlice(allocator));
-                line = .empty;
-            }
-            // A single word longer than the line hard-breaks.
-            var rest = word;
-            while (charLen(rest) > cols) {
-                const cut = @min(cols, rest.len);
-                try out.append(allocator, try allocator.dupe(u8, rest[0..cut]));
-                rest = rest[cut..];
-            }
-            try line.appendSlice(allocator, rest);
-        }
-        try out.append(allocator, try line.toOwnedSlice(allocator));
+        hard_start += hard.len + 1; // +1 skips the consumed '\n'
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// Greedy word wrap. Explicit '\n' always breaks.
+pub fn wrapText(allocator: Allocator, content: []const u8, max_width: f32, size: ?f32) ![][]const u8 {
+    const lines = try wrapTextWithOffsets(allocator, content, max_width, size);
+    defer allocator.free(lines);
+    const out = try allocator.alloc([]const u8, lines.len);
+    for (lines, 0..) |l, i| out[i] = l.text;
+    return out;
 }
 
 pub const TextBlock = struct {
@@ -212,7 +242,8 @@ pub const LayoutEngine = struct {
 
         switch (node.node_type) {
             .text => {
-                const block = try measureTextBlock(self.arena.allocator(), node.props.content orelse "", ew orelse avail_w, node.props.size);
+                const content = try text_runs.textOf(self.arena.allocator(), node.props);
+                const block = try measureTextBlock(self.arena.allocator(), content, ew orelse avail_w, node.props.size);
                 w = block.width;
                 h = block.height;
             },

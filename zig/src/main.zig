@@ -15,6 +15,7 @@ pub const types = @import("core/types.zig");
 pub const wire = @import("core/wire.zig");
 pub const tree = @import("core/tree.zig");
 pub const text_projection = @import("core/text_projection.zig");
+pub const text_runs = @import("core/text_runs.zig");
 pub const slots = @import("core/slots.zig");
 pub const color = @import("core/color.zig");
 pub const expr = @import("core/expr.zig");
@@ -22,6 +23,11 @@ pub const slot_table = @import("core/slot_table.zig");
 pub const viewer_mod = @import("viewer/viewer.zig");
 pub const viewer_core = @import("viewer/viewer_core.zig");
 pub const layout = @import("viewer/layout.zig");
+pub const font = @import("viewer/font.zig");
+pub const raster = @import("viewer/raster.zig");
+pub const png = @import("viewer/png.zig");
+pub const paint = @import("viewer/paint.zig");
+pub const ansi_render = @import("viewer/ansi_render.zig");
 pub const source = @import("source/source.zig");
 
 // ── Convenience re-exports ─────────────────────────────────────────
@@ -86,6 +92,7 @@ test {
     _ = wire;
     _ = tree;
     _ = text_projection;
+    _ = text_runs;
     _ = slots;
     _ = color;
     _ = expr;
@@ -93,6 +100,11 @@ test {
     _ = viewer_mod;
     _ = viewer_core;
     _ = layout;
+    _ = font;
+    _ = raster;
+    _ = png;
+    _ = paint;
+    _ = ansi_render;
     _ = source;
     _ = @import("core/golden.zig");
 }

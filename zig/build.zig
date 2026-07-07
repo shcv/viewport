@@ -66,4 +66,26 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run the example");
     run_step.dependOn(&run_cmd.step);
+
+    // ── Demo: render a counter-like tree to a PNG (phase 3) ──────────
+
+    const demo_exe = b.addExecutable(.{
+        .name = "viewport-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/viewer/demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "viewport", .module = viewport_mod },
+            },
+        }),
+    });
+    b.installArtifact(demo_exe);
+
+    const demo_cmd = b.addRunArtifact(demo_exe);
+    demo_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| demo_cmd.addArgs(args);
+
+    const demo_step = b.step("demo", "Render a counter-like tree to zig-out/demo.png");
+    demo_step.dependOn(&demo_cmd.step);
 }

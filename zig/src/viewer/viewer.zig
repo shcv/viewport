@@ -18,9 +18,20 @@ const text_proj = @import("../core/text_projection.zig");
 const wire = @import("../core/wire.zig");
 const viewer_core_mod = @import("viewer_core.zig");
 const layout_mod = @import("layout.zig");
+const raster = @import("raster.zig");
+const png_mod = @import("png.zig");
+const paint_mod = @import("paint.zig");
+const ansi_render = @import("ansi_render.zig");
 const Allocator = std.mem.Allocator;
 const ViewerCore = viewer_core_mod.ViewerCore;
 const LayoutEngine = layout_mod.LayoutEngine;
+const Framebuffer = raster.Framebuffer;
+
+/// Pixel dimensions capped the same way the TS native viewer caps its
+/// framebuffer (src/viewer/native/viewer.ts: MAX_DIM).
+const MAX_DIM: u32 = 4096;
+const DEFAULT_WIDTH: u32 = 800;
+const DEFAULT_HEIGHT: u32 = 600;
 
 const RenderTree = types.RenderTree;
 const RenderNode = types.RenderNode;
@@ -131,6 +142,15 @@ pub const Viewer = struct {
     pending_cell_updates: std.ArrayList(viewer_core_mod.CellUpdate),
     pending_cell_errors: std.ArrayList(viewer_core_mod.ErrorPayload),
 
+    /// RGBA framebuffer for `.framebuffer` render targets (phase 3). Lazily
+    /// (re)allocated in `ensureFramebuffer` when the viewport size changes.
+    pixel_fb: ?Framebuffer = null,
+    /// Separate from `metrics.dirty` (which `render()` consumes/reports as
+    /// its own "did anything change" signal): tracks whether the pixel
+    /// framebuffer specifically is stale, so `screenshot()` can repaint
+    /// without depending on whether `render()` was called first.
+    pixel_dirty: bool = true,
+
     /// Create a new viewer in headless mode.
     pub fn init(allocator: Allocator) !Viewer {
         return initWithTarget(allocator, .{ .headless = {} });
@@ -162,6 +182,7 @@ pub const Viewer = struct {
         for (self.pending_cell_updates.items) |*u| u.deinit(self.allocator);
         self.pending_cell_updates.deinit(self.allocator);
         self.pending_cell_errors.deinit(self.allocator);
+        if (self.pixel_fb) |*fb| fb.deinit();
     }
 
     /// Bind viewer_core's emit callback to this (now address-stable)
@@ -181,6 +202,7 @@ pub const Viewer = struct {
         self.tree.deinit();
         self.tree = RenderTree.init(self.allocator);
         self.metrics.reset();
+        self.pixel_dirty = true;
     }
 
     /// Set the root tree directly (no serialization).
@@ -193,6 +215,7 @@ pub const Viewer = struct {
         self.metrics.tree_node_count = tree_mod.countNodes(self.tree.root);
         self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
         self.metrics.dirty = true;
+        self.pixel_dirty = true;
 
         if (timer) |*t| {
             const elapsed = t.read();
@@ -211,6 +234,7 @@ pub const Viewer = struct {
         self.metrics.tree_node_count = tree_mod.countNodes(self.tree.root);
         self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
         self.metrics.dirty = true;
+        self.pixel_dirty = true;
 
         if (timer) |*t| {
             const elapsed = t.read();
@@ -270,10 +294,12 @@ pub const Viewer = struct {
         switch (self.render_target) {
             .headless => {},
             .ansi => |_| {
-                // TODO: ANSI terminal rendering
+                // ANSI rendering is on-demand (screenshot()); no persistent
+                // buffer to repaint here, matching the TS AnsiViewer, which
+                // renders fresh on every screenshot() call.
             },
             .framebuffer => |_| {
-                // TODO: framebuffer rendering
+                self.ensureFramebuffer() catch {};
             },
             .texture => {
                 // TODO: GPU texture rendering
@@ -353,6 +379,7 @@ pub const Viewer = struct {
 
         self.metrics.messages_processed += 1;
         self.metrics.dirty = true;
+        self.pixel_dirty = true;
 
         if (timer) |*t| {
             const elapsed = t.read();
@@ -393,15 +420,31 @@ pub const Viewer = struct {
         return try text_proj.textProjectionWithOptions(self.allocator, &self.tree, options);
     }
 
-    /// Capture a text representation (headless screenshot).
-    pub fn screenshot(self: *const Viewer) !ScreenshotResult {
-        const text = try self.renderToAnsi();
-        return .{
-            .format = .ansi,
-            .data = text,
-            .width = if (self.env) |e| e.display_width else 800,
-            .height = if (self.env) |e| e.display_height else 600,
-        };
+    /// Capture a screenshot. `.framebuffer` render targets get real PNG
+    /// bytes (rasterized via the phase-3 paint pass); every other target
+    /// (headless/ansi/texture/html) gets a grid-rendered ANSI string, on
+    /// demand — matching the TS `AnsiViewer`, which has no persistent
+    /// buffer and repaints fresh on each call.
+    pub fn screenshot(self: *Viewer) !ScreenshotResult {
+        switch (self.render_target) {
+            .framebuffer => {
+                try self.ensureFramebuffer();
+                const fb = &self.pixel_fb.?;
+                const data = try png_mod.encodePng(self.allocator, fb.width, fb.height, fb.data);
+                return .{ .format = .png, .data = data, .width = fb.width, .height = fb.height };
+            },
+            else => {
+                const cols = @min(120, (self.env orelse EnvInfo{}).display_width / 8);
+                const rows = @min(40, (self.env orelse EnvInfo{}).display_height / 16);
+                const text = try ansi_render.renderTree(self.allocator, &self.viewer_core, self.tree.root, @max(1, cols), @max(1, rows));
+                return .{
+                    .format = .ansi,
+                    .data = text,
+                    .width = if (self.env) |e| e.display_width else DEFAULT_WIDTH,
+                    .height = if (self.env) |e| e.display_height else DEFAULT_HEIGHT,
+                };
+            },
+        }
     }
 
     /// Get current performance/state metrics.
@@ -452,22 +495,34 @@ pub const Viewer = struct {
 
     // ── Internal helpers ───────────────────────────────────────────
 
-    /// Render the tree to a simple ANSI text representation.
-    fn renderToAnsi(self: *const Viewer) ![]u8 {
-        if (self.tree.root == null) {
-            return try self.allocator.dupe(u8, "(empty tree)");
+    /// Viewport pixel size for the framebuffer target: env-declared size,
+    /// capped at MAX_DIM, defaulting to DEFAULT_WIDTH × DEFAULT_HEIGHT
+    /// (mirrors src/viewer/native/viewer.ts's `viewportSize`).
+    fn viewportSize(self: *const Viewer) struct { w: u32, h: u32 } {
+        return .{
+            .w = @min(if (self.env) |e| e.display_width else DEFAULT_WIDTH, MAX_DIM),
+            .h = @min(if (self.env) |e| e.display_height else DEFAULT_HEIGHT, MAX_DIM),
+        };
+    }
+
+    /// (Re)allocate the pixel framebuffer if the viewport size changed,
+    /// run layout, and repaint — but only when `pixel_dirty` or the size
+    /// changed (matches the TS native viewer's dirty-gated `render()`).
+    fn ensureFramebuffer(self: *Viewer) !void {
+        const size = self.viewportSize();
+        const size_changed = self.pixel_fb == null or self.pixel_fb.?.width != size.w or self.pixel_fb.?.height != size.h;
+        if (size_changed) {
+            if (self.pixel_fb) |*old| old.deinit();
+            self.pixel_fb = try Framebuffer.init(self.allocator, size.w, size.h);
         }
+        if (!self.pixel_dirty and !size_changed) return;
 
-        var lines: std.ArrayList([]u8) = .empty;
-        defer {
-            for (lines.items) |line| self.allocator.free(line);
-            lines.deinit(self.allocator);
+        if (self.tree.root) |root| {
+            var result = try self.layout_engine.layout(root, @floatFromInt(size.w), @floatFromInt(size.h));
+            result.deinit(self.allocator);
         }
-
-        try renderNodeAnsi(self.allocator, self.tree.root.?, &lines, 0);
-
-        // Join lines with newline
-        return try joinOwned(self.allocator, lines.items, "\n");
+        try paint_mod.paint(self.allocator, &self.viewer_core, self.tree.root, &self.pixel_fb.?);
+        self.pixel_dirty = false;
     }
 
     /// Rough memory estimate for the tree.
@@ -508,83 +563,6 @@ fn onCellEmit(ctx: ?*anyopaque, msg: viewer_core_mod.OutMessage) void {
             self.pending_cell_errors.append(self.allocator, e) catch {};
         },
     }
-}
-
-/// Render a single node to ANSI lines.
-fn renderNodeAnsi(
-    allocator: Allocator,
-    node: *const RenderNode,
-    lines: *std.ArrayList([]u8),
-    depth: u32,
-) !void {
-    const indent = try allocator.alloc(u8, depth * 2);
-    defer allocator.free(indent);
-    @memset(indent, ' ');
-
-    const line = switch (node.node_type) {
-        .text => try std.fmt.allocPrint(allocator, "{s}{s}", .{
-            indent,
-            node.props.content orelse "",
-        }),
-        .box => try std.fmt.allocPrint(allocator, "{s}[box#{d} {s}]", .{
-            indent,
-            node.id,
-            if (node.props.direction) |d|
-                (if (d == .row) "row" else "col")
-            else
-                "col",
-        }),
-        .scroll => try std.fmt.allocPrint(allocator, "{s}[scroll#{d}]", .{
-            indent,
-            node.id,
-        }),
-        .input => try std.fmt.allocPrint(allocator, "{s}[input#{d}: {s}]", .{
-            indent,
-            node.id,
-            node.props.value orelse (node.props.placeholder orelse ""),
-        }),
-        .separator => try std.fmt.allocPrint(allocator, "{s}" ++ text_proj.SEPARATOR_LINE, .{indent}),
-        .canvas => try std.fmt.allocPrint(allocator, "{s}[canvas#{d}: {s}]", .{
-            indent,
-            node.id,
-            node.props.alt_text orelse "",
-        }),
-        .image => try std.fmt.allocPrint(allocator, "{s}[image#{d}: {s}]", .{
-            indent,
-            node.id,
-            node.props.alt_text orelse "",
-        }),
-    };
-    try lines.append(allocator, line);
-
-    for (node.children.items) |child| {
-        try renderNodeAnsi(allocator, child, lines, depth + 1);
-    }
-}
-
-/// Join owned slices with a separator, returning a new owned slice.
-fn joinOwned(allocator: Allocator, slices: []const []u8, sep: []const u8) ![]u8 {
-    if (slices.len == 0) return try allocator.alloc(u8, 0);
-
-    var total: usize = 0;
-    for (slices, 0..) |s, i| {
-        total += s.len;
-        if (i > 0) total += sep.len;
-    }
-
-    const result = try allocator.alloc(u8, total);
-    var pos: usize = 0;
-
-    for (slices, 0..) |s, i| {
-        if (i > 0) {
-            @memcpy(result[pos .. pos + sep.len], sep);
-            pos += sep.len;
-        }
-        @memcpy(result[pos .. pos + s.len], s);
-        pos += s.len;
-    }
-
-    return result;
 }
 
 // ── Viewer errors ──────────────────────────────────────────────────
@@ -729,7 +707,10 @@ test "Viewer screenshot" {
     const ss = try viewer.screenshot();
     defer allocator.free(ss.data);
 
-    try std.testing.expectEqualStrings("Hello", ss.data);
+    // Grid-based ANSI rendering (phase 3) pads/positions text within the
+    // character grid rather than emitting a bare tree dump, so this
+    // checks for the content rather than exact-matching the whole grid.
+    try std.testing.expect(std.mem.indexOf(u8, ss.data, "Hello") != null);
     try std.testing.expectEqual(types.ScreenshotFormat.ansi, ss.format);
 }
 

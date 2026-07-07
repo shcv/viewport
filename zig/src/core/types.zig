@@ -187,6 +187,30 @@ pub const ShadowStyle = struct {
     color: []const u8 = "",
 };
 
+// ── Text runs: inline styled spans within a text node ──────────────
+//
+// Mirrors ../../../src/core/text-runs.ts + the `TextRun` shape in
+// src/core/types.ts (`{text, color?, weight?, italic?, decoration?}`).
+// Additive: a text node with `content` set and no `runs` behaves exactly
+// as before; `runs`, when present, wins (see core/text_runs.zig's
+// `textOf`). `color` mirrors the TS `string | number` union (literal
+// color string vs. slot ref) via `ColorRef` — this is new plumbing, not
+// yet available on the older plain-string `NodeProps.color`/`background`
+// fields (see zig/CLAUDE.md "Deliberate deviations").
+
+pub const ColorRef = union(enum) {
+    literal: []const u8,
+    slot: u32,
+};
+
+pub const TextRun = struct {
+    text: []const u8,
+    color: ?ColorRef = null,
+    weight: ?FontWeight = null,
+    italic: ?bool = null,
+    decoration: ?TextDecoration = null,
+};
+
 // ── NodeProps: union of all possible node properties ───────────────
 //
 // Which fields are relevant depends on the node type. Nullable fields
@@ -229,6 +253,10 @@ pub const NodeProps = struct {
     decoration: ?TextDecoration = null,
     text_align: ?TextAlign = null,
     italic: ?bool = null,
+    /// Styled inline spans; additive to `content` (see `ColorRef`/`TextRun`
+    /// above). When present, `core/text_runs.zig`'s `textOf` joins these
+    /// for the plain-text projection instead of using `content`.
+    runs: ?[]const TextRun = null,
 
     // Scroll
     virtual_height: ?f32 = null,
