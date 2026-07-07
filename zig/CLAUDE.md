@@ -2,8 +2,9 @@
 
 **Status: Viewer substrate (cells, theming, layout) + render path
 (framebuffer/PNG, ANSI, text runs) + headless GPU render path (wgpu-native) +
-opt-in platform text shaping (FreeType/HarfBuzz) + source-side local state
-(SourceState) + canonical CBOR wire encoding implemented**
+windowed surface (GLFW + wgpu, real on-screen window) + opt-in platform
+text shaping (FreeType/HarfBuzz) + source-side local state (SourceState) +
+canonical CBOR wire encoding implemented**
 
 ## Overview
 
@@ -55,6 +56,10 @@ src/
       wgpu_native.zig         Runtime-loaded (dlopen) bindings to vendored wgpu-native
       wgpu_renderer.zig       Instance/adapter/device → 2 pipelines → offscreen texture → readback
       demo.zig                `zig build gpu-demo` — same demo tree, rendered via wgpu
+    window/                 Windowed surface (phase 5, 2026-07-07)
+      glfw.zig                Runtime-loaded (dlopen) bindings to libglfw.so.3
+      window_viewer.zig       WindowRenderer: GLFW window + wgpu surface + swapchain
+      demo.zig                `zig build window` — interactive windowed counter demo
   main.zig                  Root module, re-exports all public symbols
 tools/
   gen_font.mjs              Regenerates viewer/font.zig from ../src/viewer/native/font.ts
@@ -70,6 +75,7 @@ zig build test     # Run unit tests
 zig build run      # Run the example
 zig build demo     # Render a counter-like tree to zig-out/demo.png
 zig build gpu-demo # Render the same tree via the wgpu (GPU) path to zig-out/gpu-demo.png
+zig build window   # Open a real on-screen window (interactive counter demo)
 ```
 
 Requires Zig 0.15.2+ (build API and unmanaged-ArrayList migration done
@@ -583,8 +589,6 @@ target (`viewer.zig`, not `gpu/`):
   an approximation, even in platform mode).
 - **SDF rounded corners** — `RectPrimitive.corner_radius` is a stub field;
   the shader ignores it (plain rectangles only).
-- **A windowed surface** — this is a headless/offscreen-only renderer
-  (readback via `copyTextureToBuffer`); no `wgpuSurface*` calls anywhere.
 - **RGB-subpixel (ClearType-style) rendering** — a config knob the Zed
   notes mention for standard-DPI displays; not implemented (only the 4
   quarter-pixel x-offset variants from the design decision are).
@@ -942,6 +946,248 @@ below (those notes are left as historical record of what changed).
   unrelated), zero leaks (`std.testing.allocator` catches leaks
   automatically and none were reported).
 
+A windowed surface (`wgpuSurface*`, a real on-screen window) is no longer
+deferred — see the next section.
+
+## Windowed Surface (phase 5, 2026-07-07)
+
+A real on-screen window: GLFW for window/input, a wgpu-native surface for
+presentation. This is the last piece of "Zig as the primary standalone
+viewer" — every render path before this one was headless/offscreen-only.
+
+```
+src/viewer/window/
+  glfw.zig            Runtime-dlopen bindings to libglfw.so.3 (hand-declared
+                       extern surface, not @cImport — see its doc comment)
+  window_viewer.zig    WindowRenderer: GLFW window + wgpu surface + swapchain,
+                       reusing gpu/wgpu_renderer.zig's shared pipeline code
+  demo.zig             `zig build window` — interactive windowed counter demo
+```
+
+### Architecture
+
+```
+GLFW window (glfw.zig, dlopen)
+     │  glfwGetX11Display/Window or glfwGetWaylandDisplay/Window
+     ▼
+wgpuInstanceCreateSurface(instance, SurfaceDescriptorFrom{Xlib,Wayland})
+     │
+     ▼
+wgpuSurfaceGetCapabilities(surface, adapter)  — pick preferred format
+wgpuSurfaceConfigure(surface, {device, format, usage, width, height, Fifo})
+     │  once per frame, only when dirty:
+     ▼
+wgpuSurfaceGetCurrentTexture(surface) → WGPUSurfaceTexture{texture, status}
+     │  wgpuTextureCreateView
+     ▼
+gpu_renderer.recordSceneDraws(...)   — same shared draw-recording code the
+     │                                 headless Renderer.render uses
+     ▼
+wgpuQueueSubmit + wgpuSurfacePresent (no readback — the swapchain IS the
+                                       destination)
+```
+
+- **`window/glfw.zig`** — the needed GLFW subset (init/terminate, window
+  create/destroy/poll, framebuffer size, cursor pos, the input callbacks,
+  and the X11/Wayland native-handle getters), resolved at runtime via
+  `std.DynLib` exactly like `gpu/wgpu_native.zig`. **Hand-declared, not
+  `@cImport`-ed**: `glfw3native.h`'s native-handle getters are guarded by
+  `#include <X11/Xlib.h>` / `#include <wayland-client.h>`, which would make
+  those system headers a *build-time* dependency; a runtime-resolved
+  binding only needs the small, stable C ABI shape (opaque `?*anyopaque`
+  handles), not the full header. GLFW's own naming convention already
+  includes the `glfw` prefix in each symbol, so the loader looks functions
+  up by field name directly (no title-casing trick, unlike
+  `wgpu_native.zig`'s `Api.load`).
+- **`displayAvailable()`** — a cheap, side-effect-free probe (env vars +
+  a dlopen-and-close, no `glfwInit()`) tests/callers can call before paying
+  any GLFW/wgpu cost; `WindowRenderer.init` itself returns a `WindowError`
+  (never crashes) for every "can't do this right now" case: `LibraryNotFound`
+  /`MissingSymbol` (GLFW itself unavailable — `WindowUnavailable`), or
+  `NoDisplay` (GLFW loaded but `glfwInit()`/window/surface creation failed).
+- **`window/window_viewer.zig`**'s `WindowRenderer.init` opens the GLFW
+  window, then creates the wgpu surface by probing X11 first
+  (`glfwGetX11Display`/`glfwGetX11Window`, both non-null/non-zero only when
+  GLFW is actually running under X11), falling back to Wayland
+  (`glfwGetWaylandDisplay`/`glfwGetWaylandWindow`). The adapter is requested
+  with `compatibleSurface` set (unlike the headless path's
+  `requestAdapterSync(..., null)`), so its capabilities are meaningful;
+  `wgpuSurfaceGetCapabilities` picks the surface's first-preferred format
+  (often `BGRA8Unorm` on Linux, not the offscreen path's fixed
+  `RGBA8Unorm`) and `wgpuSurfaceConfigure` sets up the swapchain at
+  `PresentMode_Fifo` (classic vsync — every backend supports it per the
+  WebGPU spec, unlike Mailbox/Immediate; this is also what keeps the render
+  loop from spinning as fast as possible, see the event loop below).
+- **Reuse, not reimplementation, of `gpu/wgpu_renderer.zig`'s machinery**
+  (the refactor this phase needed — see that file's updated doc comments):
+  `makeInstancedPipeline` became a module-level function taking an explicit
+  `color_format` parameter (previously hardcoded to `RGBA8Unorm` inside
+  `Renderer.init`, via a new `makeRgba8Pipeline` thin forwarder that
+  preserves the offscreen path's exact prior behavior) so the windowed path
+  can build the *same* rect/glyph pipelines targeting the surface's own
+  format instead. `recordSceneDraws` (a new free function, `RecordTarget`
+  struct bundling everything it needs) extracted the render-pass
+  recording loop out of `Renderer.render` verbatim — same clear, same
+  per-layer rect/glyph instanced draws — so both the offscreen readback
+  path and the windowed present path share one draw-recording
+  implementation instead of two copies that could drift. `RECT_SHADER`/
+  `GLYPH_SHADER` (renamed `RECT_SHADER_SRC`/`GLYPH_SHADER_SRC`),
+  `RectInstance`/`GlyphInstance`, `RECT_ATTRIBUTES`/`GLYPH_ATTRIBUTES`,
+  `makeShaderModule`, and `AdapterInfo.dupeInfoPublic` were all made
+  `pub`/module-level for the same reason. **This refactor's conformance
+  anchor is the existing CPU/GPU parity tests in `wgpu_renderer.zig`**
+  (byte-identical framebuffer-vs-GPU-render comparison, plus
+  `zig build demo`/`zig build gpu-demo` producing byte-identical PNGs) —
+  verified to still pass/match exactly after the split (188/195→195/195
+  passing with a real GPU present, zero behavior change).
+- **Per-frame render**: `WindowRenderer.renderAndPresent` acquires the
+  current surface texture (`wgpuSurfaceGetCurrentTexture`, checking
+  `.status` — `Outdated`/`Lost` surface `error.SurfaceOutdated`/
+  `error.SurfaceLost` back to the caller, which should `resize()` and
+  retry rather than presenting garbage), creates a view, runs the shared
+  `recordSceneDraws` into it, submits, and calls `wgpuSurfacePresent` — no
+  readback anywhere in this path (contrast with the headless
+  `Renderer.render`'s `copyTextureToBuffer`+map+readback tail).
+- **`resize()`** reconfigures the surface (new width/height, same format/
+  present mode) and rewrites the uniform buffer's viewport-size — called
+  from the demo's framebuffer-size callback (see event loop below).
+
+### Event loop + input (`window/demo.zig`)
+
+Redraw-on-dirty, not a busy loop: the event loop only calls
+`renderAndPresent` when `AppState.dirty` is set (by `setTree`/
+`applyPatches`, a resize, or any input event that might change what's
+rendered — hover/hit-target changes, in particular), and blocks on
+`PresentMode_Fifo` otherwise capping the *rate* dirty frames actually
+present at. GLFW callbacks (bridged through
+`glfwSetWindowUserPointer`/`glfwGetWindowUserPointer`, since C callbacks
+only receive a `?*Window`) route every input kind through the viewer's
+*existing* input path — `ViewerCore.processInputEvent` — the same one
+the embeddable API's automation/test harness use, not a parallel window-
+specific input mechanism:
+
+- **Cursor move** → hit-tests the last-computed layout
+  (`layout.interactiveTargetAt`, behavior `.clickable`) for a target, then
+  `pointer_move`.
+- **Mouse button press/release** → `pointer_down`/`pointer_up` (with the
+  same hit-tested target); `ViewerCore` synthesizes a `click` when
+  down-target and up-target match, exactly like the embeddable API's
+  existing press/release→click synthesis (see the phase-2 section above) —
+  the window demo does not synthesize clicks itself.
+- **Key press/repeat/release** → `key` events with a small
+  `GLFW_KEY_*`→name table (`Enter`/`Tab`/`Backspace`/`Space`/arrows/
+  `Escape`; extend as needed). `Escape` also calls
+  `glfwSetWindowShouldClose` directly (a window-level affordance, not
+  routed through the cell model).
+- **Scroll** → `scroll` events (`scroll_top`/`scroll_left` derived from
+  GLFW's `xoffset`/`yoffset`).
+- **Window resize** → the framebuffer-size callback calls
+  `WindowRenderer.resize()` then `Viewer.updateEnv()` (a new, additive
+  `Viewer` method — see below) then marks the layout stale for the next
+  frame's `relayout()`.
+- **Click → input cell → app-side PATCH**: the demo subscribes to
+  `InputCell.click` (`processMessage(.subscribe)`) so `writeCell` actually
+  populates `pending_cell_updates` (an unsubscribed occurrence cell writes
+  but never emits to a caller — see viewer_core.zig's `writeCell`); each
+  frame, `AppState.drainClickUpdates` reads the target node id back out of
+  the cell's `RawObject` fields and calls `applyClick`, which
+  `viewer.applyPatches` a new `"Count: N"` string onto the count text
+  node. This is the click → input cell → app-side handler → PATCH path a
+  real split source/viewer process pair would use over the wire, collapsed
+  into one binary here (there is no separate "app process" in this demo,
+  matching `../demo.zig`/`../gpu/demo.zig`'s existing single-binary
+  posture).
+
+**`Viewer.updateEnv` (new, additive, `viewer.zig`)**: `initEnv` resets the
+tree (it mirrors the wire protocol's ENV message — a fresh session starts
+with an empty tree), which is wrong for a live window resize: the app's
+tree and cell/subscription state must survive it. `updateEnv` just updates
+`self.env` and marks the pixel/GPU framebuffers dirty, leaving the tree
+alone; the caller is still responsible for re-running layout at the new
+size before the next repaint (same as after any other tree mutation).
+
+### `zig build window`
+
+Builds `viewport-window`: opens a window showing the interactive counter
+demo tree (same node ids/layout as `../demo.zig`/`../gpu/demo.zig`, titled
+"Counter App (windowed)"), clicking `+`/`-` really increments/decrements the
+displayed count via the path described above.
+
+Flags:
+- `--frames N` — auto-quit after N frames (smoke testing; no window-manager
+  interaction needed).
+- `--screenshot PATH` — writes a PNG. **Not a surface readback**: the
+  swapchain's current texture isn't created with `CopySrc` usage, and
+  reconfiguring the surface's usage flags just for an occasional debug
+  screenshot seemed like the wrong tradeoff. Instead this renders one
+  *headless* frame of the identical tree via `gpu/wgpu_renderer.zig`'s
+  offscreen `Renderer` (same scene, same shared `recordSceneDraws`
+  pipeline code) and writes that PNG — pixels match what's on screen, they
+  just come from the offscreen path rather than a surface readback.
+
+### Tests
+
+Window tests skip (`error.SkipZigTest`) when no display is reachable —
+gated by `displayAvailable()` up front, so `zig build test` never depends
+on GLFW/a display existing, mirroring the GPU tests' `skipIfUnavailable`
+posture exactly. A dedicated test asserts the *other* half: when a display
+genuinely is not reachable, `WindowRenderer.init` returns
+`WindowError.NoDisplay` (a distinct, catchable error), not a crash. The
+`glfw.zig` bindings have their own small unit tests (symbol-naming
+convention; `Api.load` against a nonexistent path returns
+`error.LibraryNotFound`) that run unconditionally, same posture as
+`wgpu_native.zig`'s.
+
+### Running `zig build window` locally (sandbox recipe)
+
+Extends the GPU section's Guix-Mesa recipe: this dev sandbox's Zig
+toolchain is Guix-glibc, while the system's GLFW/X11/Wayland libraries are
+Arch-glibc — the same "two incompatible glibcs on one machine" situation
+that motivated the Guix-Mesa workaround, and it bites here too (dlopen-ing
+the system's `libglfw.so.3` from this Guix-glibc process either fails to
+find it cleanly if nothing else on the search path resolves it, or — if
+partially mixed with system libraries some other way — is unsound the same
+way mixing glibcs always is). The fix is the same shape: get Guix-native
+builds of the whole GLFW+X11 stack and keep everything on one glibc:
+
+```sh
+GCC_LIB=$(guix build gcc-toolchain | grep -v -e -debug -e -static | tail -1)/lib
+GLFW_LIB=$(guix build glfw | tail -1)/lib
+X11_LIB=$(guix build libx11 | tail -1)/lib   # GLFW dlopens libX11.so.6 itself
+VK_LIB=$(guix build vulkan-loader | tail -1)/lib
+MESA=$(guix build mesa | tail -1)
+LD_LIBRARY_PATH="$GCC_LIB:$GLFW_LIB:$X11_LIB:$VK_LIB" \
+  VK_ICD_FILENAMES="$MESA/share/vulkan/icd.d/radeon_icd.x86_64.json" \
+  zig build window -- --frames 60 --screenshot /tmp/window.png
+```
+
+(swap `radeon_icd` for the ICD matching your GPU vendor, same as the GPU
+section.) On this dev machine, GLFW auto-selects **Wayland** (since
+`WAYLAND_DISPLAY` is set and GLFW prefers native Wayland over XWayland),
+so `libx11`/`libxcb`/etc. are actually only needed if X11 ends up being
+the platform GLFW picks (e.g. `GLFW_PLATFORM=x11` forced, or no
+`WAYLAND_DISPLAY`) — fetched here anyway since either path should work.
+Without any of this `LD_LIBRARY_PATH` setup, `zig build test`/
+`zig build window` still don't fail the *build* — `displayAvailable()`
+returns `false` cleanly (dlopen fails to find a usable `libglfw.so.3`) and
+window tests skip, matching the GPU path's posture when its library/driver
+isn't reachable either.
+
+**Verified on this machine (2026-07-07)**: with the recipe above, a real
+window opened via Wayland, presented for 60/180 frames against a real GPU
+(`AMD Radeon RX 9070 XT`, `radv`/Mesa 26.0.2), and `--screenshot` wrote a
+correct 320×200 PNG of the counter tree. Click-routing (pointer_down→
+pointer_up→click synthesis→subscribed cell update→app PATCH) was verified
+against the real `ViewerCore` (not a mock) via a synthetic
+`processInputEvent` sequence exercising the exact same code path
+`window/demo.zig`'s `onMouseButton` callback calls, since driving a real
+mouse click through this sandbox's Wayland compositor programmatically
+(`ydotool` needs a root-privileged daemon; `xdotool` needs XWayland, which
+crashed when GLFW was forced into X11 mode here — a separate, not-yet-
+diagnosed gap in this sandbox's Guix X11 stack, likely a missing
+transitive dependency such as `libxcb`/`libxkbcommon`/`libXau` beyond
+`libx11` alone) wasn't available in this environment.
+
 ## Local State Architecture
 
 ### Source-side: `SourceState` (`src/source/source.zig`)
@@ -1105,6 +1351,12 @@ The viewer already implements the viewer-side state model:
 - `RenderTarget.texture` wired into `Viewer.render()`/`.screenshot()`
   (lazy-init/reused GPU renderer, `error.GpuUnavailable` error surface,
   `gpuAvailable()` — see the GPU section's "`Viewer` integration" above)
+- Windowed surface (`window/`): GLFW bindings, wgpu-native surface
+  creation/swapchain (X11 or Wayland, runtime-detected), per-frame
+  acquire/render/present reusing the GPU path's shared pipeline code,
+  event loop with input routed through the existing `ViewerCore` cell
+  path, live resize, `zig build window` interactive demo — see the
+  Windowed Surface section above
 - Metrics collection
 - SourceState (pending + published state, flush/commit/discard)
 
@@ -1128,6 +1380,16 @@ The viewer already implements the viewer-side state model:
   GPU paths; a later phase (see the GPU section's "Deferred" list)
 - **Cross-implementation pixel parity**: no automated PNG-vs-PNG (decoded
   RGBA) comparison against the TS native viewer's goldens yet
+- **Windowed surface readback**: `--screenshot` on `zig build window`
+  renders an equivalent *headless* frame rather than reading the
+  presented surface back (the swapchain texture isn't `CopySrc`-usage by
+  default) — see the Windowed Surface section
+- **Text input (char callback)**: `glfw.CharFun`/`glfwSetCharCallback` are
+  bound but not yet wired into `window/demo.zig`'s event loop (no text
+  field in the demo tree to route it to); key events are wired
+- **Platform-specific native-handle probing beyond X11/Wayland**: no
+  Win32/Cocoa surface descriptors (this is a Linux-first port, matching
+  the rest of this codebase's dev environment)
 
 ## Reference
 

@@ -249,6 +249,22 @@ pub const Viewer = struct {
         self.gpu_dirty = true;
     }
 
+    /// Updates environment info (most commonly a display-size change from a
+    /// live window resize — see `../window/demo.zig`'s framebuffer-size
+    /// callback) *without* resetting the tree. Distinct from `initEnv`,
+    /// which mirrors the wire protocol's ENV message (fresh session, empty
+    /// tree): a resize is not a new session, so the app's existing tree
+    /// (and cell/subscription state) must survive it. Marks the pixel/GPU
+    /// framebuffers dirty so the next `render()`/`screenshot()` repaints at
+    /// the new size (the caller is still responsible for re-running
+    /// `computeLayout`/its own layout pass at the new dimensions before
+    /// that repaint, same as after any tree mutation).
+    pub fn updateEnv(self: *Viewer, env: EnvInfo) void {
+        self.env = env;
+        self.pixel_dirty = true;
+        self.gpu_dirty = true;
+    }
+
     /// Set the root tree directly (no serialization).
     pub fn setTree(self: *Viewer, root: VNode) !void {
         var timer = std.time.Timer.start() catch null;

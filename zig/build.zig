@@ -172,4 +172,27 @@ pub fn build(b: *std.Build) void {
 
     const gpu_demo_step = b.step("gpu-demo", "Render the same demo tree through the wgpu (GPU) render path to zig-out/gpu-demo.png");
     gpu_demo_step.dependOn(&gpu_demo_cmd.step);
+
+    // ── Windowed viewer: a real on-screen window (GLFW + wgpu surface) ──
+
+    const window_exe = b.addExecutable(.{
+        .name = "viewport-window",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/viewer/window/demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "viewport", .module = viewport_mod },
+            },
+        }),
+    });
+    b.installArtifact(window_exe);
+
+    const window_cmd = b.addRunArtifact(window_exe);
+    window_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| window_cmd.addArgs(args);
+
+    const window_step = b.step("window", "Open a real on-screen window (GLFW + wgpu surface) showing an interactive counter demo");
+    window_step.dependOn(&window_cmd.step);
 }

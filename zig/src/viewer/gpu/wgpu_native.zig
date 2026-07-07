@@ -33,6 +33,9 @@ pub const Api = struct {
     createInstance: *const fn (?*const c.WGPUInstanceDescriptor) callconv(.c) c.WGPUInstance,
     instanceRequestAdapter: *const fn (c.WGPUInstance, ?*const c.WGPURequestAdapterOptions, c.WGPUInstanceRequestAdapterCallback, ?*anyopaque) callconv(.c) void,
     instanceRelease: *const fn (c.WGPUInstance) callconv(.c) void,
+    /// Windowed surface (../window/window_viewer.zig) only — the headless
+    /// path (wgpu_renderer.zig proper) never calls this.
+    instanceCreateSurface: *const fn (c.WGPUInstance, *const c.WGPUSurfaceDescriptor) callconv(.c) c.WGPUSurface,
 
     adapterGetInfo: *const fn (c.WGPUAdapter, *c.WGPUAdapterInfo) callconv(.c) void,
     adapterInfoFreeMembers: *const fn (c.WGPUAdapterInfo) callconv(.c) void,
@@ -89,6 +92,14 @@ pub const Api = struct {
 
     setLogCallback: *const fn (?*const fn (c_int, [*c]const u8, ?*anyopaque) callconv(.c) void, ?*anyopaque) callconv(.c) void,
     setLogLevel: *const fn (c_uint) callconv(.c) void,
+
+    // ── Surface (windowed viewer only, ../window/window_viewer.zig) ──────
+    surfaceGetCapabilities: *const fn (c.WGPUSurface, c.WGPUAdapter, *c.WGPUSurfaceCapabilities) callconv(.c) void,
+    surfaceCapabilitiesFreeMembers: *const fn (c.WGPUSurfaceCapabilities) callconv(.c) void,
+    surfaceConfigure: *const fn (c.WGPUSurface, *const c.WGPUSurfaceConfiguration) callconv(.c) void,
+    surfaceGetCurrentTexture: *const fn (c.WGPUSurface, *c.WGPUSurfaceTexture) callconv(.c) void,
+    surfacePresent: *const fn (c.WGPUSurface) callconv(.c) void,
+    surfaceRelease: *const fn (c.WGPUSurface) callconv(.c) void,
 
     pub fn load(path: []const u8) !Api {
         var lib = std.DynLib.open(path) catch return error.LibraryNotFound;

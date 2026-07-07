@@ -23,7 +23,7 @@ const Atlas = atlas_mod.Atlas;
 
 // ── Instance data layouts (must match the WGSL structs below field-for-field) ──
 
-const RectInstance = extern struct {
+pub const RectInstance = extern struct {
     rect: [4]f32, // x, y, w, h
     color: [4]f32, // r, g, b, a (0..1)
     clip: [4]f32, // x0, y0, x1, y1
@@ -34,7 +34,7 @@ const RectInstance = extern struct {
     style: [4]f32,
 };
 
-const GlyphInstance = extern struct {
+pub const GlyphInstance = extern struct {
     rect: [4]f32,
     uv: [4]f32, // u0, v0, u1, v1
     color: [4]f32,
@@ -46,7 +46,45 @@ const UniformData = extern struct {
     _pad: [2]f32 = .{ 0, 0 },
 };
 
-const RECT_SHADER =
+/// `RectInstance` field layout as WGSL vertex attributes — shared by the
+/// offscreen (`makeRgba8Pipeline`) and windowed (`window_viewer.zig`)
+/// pipeline-creation call sites, so the two can never drift apart.
+pub const RECT_ATTRIBUTES = [_]c.WGPUVertexAttribute{
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "rect"), .shaderLocation = 0 },
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "color"), .shaderLocation = 1 },
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "clip"), .shaderLocation = 2 },
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "style"), .shaderLocation = 3 },
+};
+
+/// `GlyphInstance` field layout as WGSL vertex attributes (see
+/// `RECT_ATTRIBUTES`'s doc comment).
+pub const GLYPH_ATTRIBUTES = [_]c.WGPUVertexAttribute{
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "rect"), .shaderLocation = 0 },
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "uv"), .shaderLocation = 1 },
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "color"), .shaderLocation = 2 },
+    .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "clip"), .shaderLocation = 3 },
+};
+
+/// Compiles a WGSL shader module from source. Free function so the
+/// windowed surface renderer can build the same rect/glyph shaders as the
+/// offscreen path without depending on `Renderer`'s struct shape.
+pub fn makeShaderModule(api: *const wgpu.Api, device: c.WGPUDevice, src: [:0]const u8) !c.WGPUShaderModule {
+    var wgsl: c.WGPUShaderModuleWGSLDescriptor = std.mem.zeroes(c.WGPUShaderModuleWGSLDescriptor);
+    wgsl.chain.sType = @intCast(c.WGPUSType_ShaderModuleWGSLDescriptor);
+    wgsl.code = src;
+    var desc: c.WGPUShaderModuleDescriptor = std.mem.zeroes(c.WGPUShaderModuleDescriptor);
+    desc.nextInChain = @ptrCast(&wgsl.chain);
+    return api.deviceCreateShaderModule(device, &desc);
+}
+
+/// Path to the vendored wgpu-native shared library, exposed for the
+/// windowed renderer (`window_viewer.zig`) — same `build.zig`-injected
+/// `wgpu_paths` option the offscreen `Renderer.init` uses.
+pub fn libPathForWindow() []const u8 {
+    return wgpu_paths.lib_path;
+}
+
+pub const RECT_SHADER_SRC =
     \\struct Uniforms { viewport_size: vec2f, _pad: vec2f };
     \\@group(0) @binding(0) var<uniform> uniforms: Uniforms;
     \\
@@ -131,7 +169,7 @@ const RECT_SHADER =
     \\}
 ;
 
-const GLYPH_SHADER =
+pub const GLYPH_SHADER_SRC =
     \\struct Uniforms { viewport_size: vec2f, _pad: vec2f };
     \\@group(0) @binding(0) var<uniform> uniforms: Uniforms;
     \\@group(1) @binding(0) var atlas_tex: texture_2d<f32>;
@@ -181,6 +219,202 @@ const GLYPH_SHADER =
     \\}
 ;
 
+fn colorToArray(c4: scene_mod.Color) [4]f32 {
+    return .{
+        @as(f32, @floatFromInt(c4.r)) / 255.0,
+        @as(f32, @floatFromInt(c4.g)) / 255.0,
+        @as(f32, @floatFromInt(c4.b)) / 255.0,
+        c4.a,
+    };
+}
+
+fn clipToArray(clip: scene_mod.ClipRect) [4]f32 {
+    return .{ clip.x0, clip.y0, clip.x1, clip.y1 };
+}
+
+/// Uploads `items` as a vertex (instance-stepped) buffer. Free function
+/// (not a `Renderer` method) so both the headless `Renderer.render` and the
+/// windowed surface renderer (`../window/window_viewer.zig`) can share it
+/// without either depending on the other's struct shape.
+fn uploadInstancesWith(api: *const wgpu.Api, device: c.WGPUDevice, queue: c.WGPUQueue, comptime T: type, items: []const T) !c.WGPUBuffer {
+    var desc: c.WGPUBufferDescriptor = std.mem.zeroes(c.WGPUBufferDescriptor);
+    desc.usage = c.WGPUBufferUsage_Vertex | c.WGPUBufferUsage_CopyDst;
+    // wgpu-native rejects zero-size buffers; keep a harmless 1-instance
+    // floor for empty layers (never drawn: instanceCount stays 0).
+    desc.size = @max(1, items.len) * @sizeOf(T);
+    const buf = api.deviceCreateBuffer(device, &desc);
+    if (items.len > 0) {
+        api.queueWriteBuffer(queue, buf, 0, items.ptr, items.len * @sizeOf(T));
+    }
+    return buf;
+}
+
+/// Everything `recordSceneDraws` needs, gathered so both the headless
+/// offscreen path (`Renderer.render`) and the windowed surface path
+/// (`../window/window_viewer.zig`) can call it identically — the only
+/// difference between the two callers is *where* `color_view` points (an
+/// offscreen texture view vs. a swapchain-acquired surface texture view)
+/// and what happens to the encoder afterwards (readback vs. present).
+pub const RecordTarget = struct {
+    allocator: Allocator,
+    api: *const wgpu.Api,
+    device: c.WGPUDevice,
+    queue: c.WGPUQueue,
+    encoder: c.WGPUCommandEncoder,
+    color_view: c.WGPUTextureView,
+    uniform_bind_group: c.WGPUBindGroup,
+    atlas_bind_group: c.WGPUBindGroup,
+    rect_pipeline: c.WGPURenderPipeline,
+    glyph_pipeline: c.WGPURenderPipeline,
+};
+
+/// Records a clear + one instanced draw call per primitive kind per layer
+/// into `target.encoder`, matching `Renderer.render`'s pre-refactor body
+/// exactly (see zig/CLAUDE.md's GPU section for the shader/instance-layout
+/// rationale). Does not submit or finish the encoder — the caller (offscreen
+/// readback or windowed present) owns that, since what happens to the
+/// command buffer afterwards differs between the two.
+pub fn recordSceneDraws(target: RecordTarget, scene: *const Scene) !void {
+    const arena_alloc = target.allocator;
+    const api = target.api;
+
+    var rect_buffers: std.ArrayList(c.WGPUBuffer) = .empty;
+    defer {
+        for (rect_buffers.items) |b| api.bufferRelease(b);
+        rect_buffers.deinit(arena_alloc);
+    }
+    var glyph_buffers: std.ArrayList(c.WGPUBuffer) = .empty;
+    defer {
+        for (glyph_buffers.items) |b| api.bufferRelease(b);
+        glyph_buffers.deinit(arena_alloc);
+    }
+
+    var color_attachment: c.WGPURenderPassColorAttachment = std.mem.zeroes(c.WGPURenderPassColorAttachment);
+    color_attachment.view = target.color_view;
+    color_attachment.depthSlice = c.WGPU_DEPTH_SLICE_UNDEFINED;
+    color_attachment.loadOp = c.WGPULoadOp_Clear;
+    color_attachment.storeOp = c.WGPUStoreOp_Store;
+    const cc = scene.clear_color;
+    color_attachment.clearValue = .{
+        .r = @as(f64, @floatFromInt(cc.r)) / 255.0,
+        .g = @as(f64, @floatFromInt(cc.g)) / 255.0,
+        .b = @as(f64, @floatFromInt(cc.b)) / 255.0,
+        .a = 1.0,
+    };
+
+    var pass_desc: c.WGPURenderPassDescriptor = std.mem.zeroes(c.WGPURenderPassDescriptor);
+    pass_desc.colorAttachmentCount = 1;
+    pass_desc.colorAttachments = &color_attachment;
+    const pass = api.commandEncoderBeginRenderPass(target.encoder, &pass_desc);
+
+    api.renderPassEncoderSetBindGroup(pass, 0, target.uniform_bind_group, 0, null);
+
+    for (scene.layers.items) |layer| {
+        if (layer.rects.items.len > 0) {
+            var rect_instances = try arena_alloc.alloc(RectInstance, layer.rects.items.len);
+            defer arena_alloc.free(rect_instances);
+            for (layer.rects.items, 0..) |r, i| {
+                rect_instances[i] = .{
+                    .rect = .{ r.x, r.y, r.w, r.h },
+                    .color = colorToArray(r.color),
+                    .clip = clipToArray(r.clip),
+                    .style = .{ r.corner_radius, r.border_width, 0, 0 },
+                };
+            }
+            const buf = try uploadInstancesWith(api, target.device, target.queue, RectInstance, rect_instances);
+            try rect_buffers.append(arena_alloc, buf);
+
+            api.renderPassEncoderSetPipeline(pass, target.rect_pipeline);
+            api.renderPassEncoderSetVertexBuffer(pass, 0, buf, 0, rect_instances.len * @sizeOf(RectInstance));
+            api.renderPassEncoderDraw(pass, 6, @intCast(rect_instances.len), 0, 0);
+        }
+
+        if (layer.glyphs.items.len > 0) {
+            var glyph_instances = try arena_alloc.alloc(GlyphInstance, layer.glyphs.items.len);
+            defer arena_alloc.free(glyph_instances);
+            for (layer.glyphs.items, 0..) |g, i| {
+                glyph_instances[i] = .{
+                    .rect = .{ g.x, g.y, g.w, g.h },
+                    .uv = .{ g.uv.u0, g.uv.v0, g.uv.u1, g.uv.v1 },
+                    .color = colorToArray(g.color),
+                    .clip = clipToArray(g.clip),
+                };
+            }
+            const buf = try uploadInstancesWith(api, target.device, target.queue, GlyphInstance, glyph_instances);
+            try glyph_buffers.append(arena_alloc, buf);
+
+            api.renderPassEncoderSetPipeline(pass, target.glyph_pipeline);
+            api.renderPassEncoderSetBindGroup(pass, 1, target.atlas_bind_group, 0, null);
+            api.renderPassEncoderSetVertexBuffer(pass, 0, buf, 0, glyph_instances.len * @sizeOf(GlyphInstance));
+            api.renderPassEncoderDraw(pass, 6, @intCast(glyph_instances.len), 0, 0);
+        }
+    }
+
+    api.renderPassEncoderEnd(pass);
+    api.renderPassEncoderRelease(pass);
+}
+
+/// Builds one of the two instanced-draw pipelines (rect or glyph), targeting
+/// `color_format`. Module-level (not a `Renderer` method) so the windowed
+/// surface renderer can build pipelines matching its *surface's* preferred
+/// format (frequently `BGRA8Unorm` on Linux, per `wgpuSurfaceGetCapabilities`)
+/// — a render pipeline's color target format must match its render pass's
+/// attachment format exactly, so this can't be hardcoded to the offscreen
+/// path's `RGBA8Unorm` the way it was before this refactor (behavior for the
+/// offscreen path is unchanged: `Renderer.init` calls `makeRgba8Pipeline`,
+/// which forwards here with `color_format = RGBA8Unorm`, exactly as before).
+pub fn makeInstancedPipeline(
+    api: *const wgpu.Api,
+    device: c.WGPUDevice,
+    shader: c.WGPUShaderModule,
+    layout: c.WGPUPipelineLayout,
+    color_format: c.WGPUTextureFormat,
+    comptime Instance: type,
+    attributes: []const c.WGPUVertexAttribute,
+) !c.WGPURenderPipeline {
+    var vertex_buffer_layout: c.WGPUVertexBufferLayout = std.mem.zeroes(c.WGPUVertexBufferLayout);
+    vertex_buffer_layout.arrayStride = @sizeOf(Instance);
+    vertex_buffer_layout.stepMode = c.WGPUVertexStepMode_Instance;
+    vertex_buffer_layout.attributeCount = attributes.len;
+    vertex_buffer_layout.attributes = attributes.ptr;
+
+    var blend: c.WGPUBlendState = .{
+        .color = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_SrcAlpha, .dstFactor = c.WGPUBlendFactor_OneMinusSrcAlpha },
+        // Alpha channel is pinned at whatever the clear left it at
+        // (1.0 = opaque): Zero*src + One*dst. Framebuffer.zig's CPU
+        // blend always forces output alpha to 255 too (see raster.zig
+        // `blend()`) — this is the GPU equivalent of that invariant.
+        .alpha = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_Zero, .dstFactor = c.WGPUBlendFactor_One },
+    };
+    var color_target: c.WGPUColorTargetState = std.mem.zeroes(c.WGPUColorTargetState);
+    color_target.format = color_format;
+    color_target.blend = &blend;
+    color_target.writeMask = c.WGPUColorWriteMask_All;
+
+    var fragment: c.WGPUFragmentState = std.mem.zeroes(c.WGPUFragmentState);
+    fragment.module = shader;
+    fragment.entryPoint = "fs_main";
+    fragment.targetCount = 1;
+    fragment.targets = &color_target;
+
+    var desc: c.WGPURenderPipelineDescriptor = std.mem.zeroes(c.WGPURenderPipelineDescriptor);
+    desc.layout = layout;
+    desc.vertex.module = shader;
+    desc.vertex.entryPoint = "vs_main";
+    desc.vertex.bufferCount = 1;
+    desc.vertex.buffers = &vertex_buffer_layout;
+    desc.primitive.topology = c.WGPUPrimitiveTopology_TriangleList;
+    desc.primitive.frontFace = c.WGPUFrontFace_CCW;
+    desc.primitive.cullMode = c.WGPUCullMode_None;
+    desc.multisample.count = 1;
+    desc.multisample.mask = 0xFFFFFFFF;
+    desc.fragment = &fragment;
+
+    const pipeline = api.deviceCreateRenderPipeline(device, &desc);
+    if (pipeline == null) return error.PipelineCreationFailed;
+    return pipeline;
+}
+
 pub const AdapterInfo = struct {
     vendor: []u8,
     device: []u8,
@@ -188,7 +422,10 @@ pub const AdapterInfo = struct {
     backend: c.WGPUBackendType,
     adapter_type: c.WGPUAdapterType,
 
-    fn dupeInfo(allocator: Allocator, info: c.WGPUAdapterInfo) !AdapterInfo {
+    /// Public so the windowed surface renderer (`window_viewer.zig`) can
+    /// build the same `AdapterInfo` shape from its own (surface-compatible)
+    /// adapter request.
+    pub fn dupeInfoPublic(allocator: Allocator, info: c.WGPUAdapterInfo) !AdapterInfo {
         return .{
             .vendor = try allocator.dupe(u8, std.mem.span(@as([*c]const u8, info.vendor orelse ""))),
             .device = try allocator.dupe(u8, std.mem.span(@as([*c]const u8, info.device orelse ""))),
@@ -274,7 +511,7 @@ pub const Renderer = struct {
 
         var raw_info: c.WGPUAdapterInfo = std.mem.zeroes(c.WGPUAdapterInfo);
         api.adapterGetInfo(adapter, &raw_info);
-        var adapter_info = try AdapterInfo.dupeInfo(allocator, raw_info);
+        var adapter_info = try AdapterInfo.dupeInfoPublic(allocator, raw_info);
         errdefer adapter_info.deinit(allocator);
         api.adapterInfoFreeMembers(raw_info);
 
@@ -414,12 +651,7 @@ pub const Renderer = struct {
         errdefer api.bindGroupRelease(atlas_bind_group);
 
         // ── Rect pipeline ────────────────────────────────────────────
-        var rect_wgsl: c.WGPUShaderModuleWGSLDescriptor = std.mem.zeroes(c.WGPUShaderModuleWGSLDescriptor);
-        rect_wgsl.chain.sType = @intCast(c.WGPUSType_ShaderModuleWGSLDescriptor);
-        rect_wgsl.code = RECT_SHADER;
-        var rect_shader_desc: c.WGPUShaderModuleDescriptor = std.mem.zeroes(c.WGPUShaderModuleDescriptor);
-        rect_shader_desc.nextInChain = @ptrCast(&rect_wgsl.chain);
-        const rect_shader = api.deviceCreateShaderModule(device, &rect_shader_desc);
+        const rect_shader = try makeShaderModule(&api, device, RECT_SHADER_SRC);
         errdefer api.shaderModuleRelease(rect_shader);
 
         var rect_pl_bgls = [_]c.WGPUBindGroupLayout{uniform_bind_group_layout};
@@ -429,21 +661,11 @@ pub const Renderer = struct {
         const rect_pipeline_layout = api.deviceCreatePipelineLayout(device, &rect_pl_desc);
         errdefer api.pipelineLayoutRelease(rect_pipeline_layout);
 
-        const rect_pipeline = try makeInstancedPipeline(&api, device, rect_shader, rect_pipeline_layout, RectInstance, &.{
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "rect"), .shaderLocation = 0 },
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "color"), .shaderLocation = 1 },
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "clip"), .shaderLocation = 2 },
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(RectInstance, "style"), .shaderLocation = 3 },
-        });
+        const rect_pipeline = try makeRgba8Pipeline(&api, device, rect_shader, rect_pipeline_layout, RectInstance, &RECT_ATTRIBUTES);
         errdefer api.renderPipelineRelease(rect_pipeline);
 
         // ── Glyph pipeline ───────────────────────────────────────────
-        var glyph_wgsl: c.WGPUShaderModuleWGSLDescriptor = std.mem.zeroes(c.WGPUShaderModuleWGSLDescriptor);
-        glyph_wgsl.chain.sType = @intCast(c.WGPUSType_ShaderModuleWGSLDescriptor);
-        glyph_wgsl.code = GLYPH_SHADER;
-        var glyph_shader_desc: c.WGPUShaderModuleDescriptor = std.mem.zeroes(c.WGPUShaderModuleDescriptor);
-        glyph_shader_desc.nextInChain = @ptrCast(&glyph_wgsl.chain);
-        const glyph_shader = api.deviceCreateShaderModule(device, &glyph_shader_desc);
+        const glyph_shader = try makeShaderModule(&api, device, GLYPH_SHADER_SRC);
         errdefer api.shaderModuleRelease(glyph_shader);
 
         var glyph_pl_bgls = [_]c.WGPUBindGroupLayout{ uniform_bind_group_layout, atlas_bind_group_layout };
@@ -453,12 +675,7 @@ pub const Renderer = struct {
         const glyph_pipeline_layout = api.deviceCreatePipelineLayout(device, &glyph_pl_desc);
         errdefer api.pipelineLayoutRelease(glyph_pipeline_layout);
 
-        const glyph_pipeline = try makeInstancedPipeline(&api, device, glyph_shader, glyph_pipeline_layout, GlyphInstance, &.{
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "rect"), .shaderLocation = 0 },
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "uv"), .shaderLocation = 1 },
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "color"), .shaderLocation = 2 },
-            .{ .format = c.WGPUVertexFormat_Float32x4, .offset = @offsetOf(GlyphInstance, "clip"), .shaderLocation = 3 },
-        });
+        const glyph_pipeline = try makeRgba8Pipeline(&api, device, glyph_shader, glyph_pipeline_layout, GlyphInstance, &GLYPH_ATTRIBUTES);
         errdefer api.renderPipelineRelease(glyph_pipeline);
 
         return .{
@@ -491,7 +708,14 @@ pub const Renderer = struct {
         };
     }
 
-    fn makeInstancedPipeline(
+    /// Thin forwarder kept for call-site brevity inside `init` below;
+    /// always targets `RGBA8Unorm` (the offscreen color texture's format).
+    /// The windowed surface renderer (`../window/window_viewer.zig`) calls
+    /// the module-level `makeInstancedPipeline` directly with the surface's
+    /// own preferred format instead (often `BGRA8Unorm` on Linux), since a
+    /// render pipeline's target format must match its render pass's
+    /// attachment format exactly.
+    fn makeRgba8Pipeline(
         api: *const wgpu.Api,
         device: c.WGPUDevice,
         shader: c.WGPUShaderModule,
@@ -499,47 +723,7 @@ pub const Renderer = struct {
         comptime Instance: type,
         attributes: []const c.WGPUVertexAttribute,
     ) !c.WGPURenderPipeline {
-        var vertex_buffer_layout: c.WGPUVertexBufferLayout = std.mem.zeroes(c.WGPUVertexBufferLayout);
-        vertex_buffer_layout.arrayStride = @sizeOf(Instance);
-        vertex_buffer_layout.stepMode = c.WGPUVertexStepMode_Instance;
-        vertex_buffer_layout.attributeCount = attributes.len;
-        vertex_buffer_layout.attributes = attributes.ptr;
-
-        var blend: c.WGPUBlendState = .{
-            .color = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_SrcAlpha, .dstFactor = c.WGPUBlendFactor_OneMinusSrcAlpha },
-            // Alpha channel is pinned at whatever the clear left it at
-            // (1.0 = opaque): Zero*src + One*dst. Framebuffer.zig's CPU
-            // blend always forces output alpha to 255 too (see raster.zig
-            // `blend()`) — this is the GPU equivalent of that invariant.
-            .alpha = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_Zero, .dstFactor = c.WGPUBlendFactor_One },
-        };
-        var color_target: c.WGPUColorTargetState = std.mem.zeroes(c.WGPUColorTargetState);
-        color_target.format = c.WGPUTextureFormat_RGBA8Unorm;
-        color_target.blend = &blend;
-        color_target.writeMask = c.WGPUColorWriteMask_All;
-
-        var fragment: c.WGPUFragmentState = std.mem.zeroes(c.WGPUFragmentState);
-        fragment.module = shader;
-        fragment.entryPoint = "fs_main";
-        fragment.targetCount = 1;
-        fragment.targets = &color_target;
-
-        var desc: c.WGPURenderPipelineDescriptor = std.mem.zeroes(c.WGPURenderPipelineDescriptor);
-        desc.layout = layout;
-        desc.vertex.module = shader;
-        desc.vertex.entryPoint = "vs_main";
-        desc.vertex.bufferCount = 1;
-        desc.vertex.buffers = &vertex_buffer_layout;
-        desc.primitive.topology = c.WGPUPrimitiveTopology_TriangleList;
-        desc.primitive.frontFace = c.WGPUFrontFace_CCW;
-        desc.primitive.cullMode = c.WGPUCullMode_None;
-        desc.multisample.count = 1;
-        desc.multisample.mask = 0xFFFFFFFF;
-        desc.fragment = &fragment;
-
-        const pipeline = api.deviceCreateRenderPipeline(device, &desc);
-        if (pipeline == null) return error.PipelineCreationFailed;
-        return pipeline;
+        return makeInstancedPipeline(api, device, shader, layout, c.WGPUTextureFormat_RGBA8Unorm, Instance, attributes);
     }
 
     pub fn deinit(self: *Renderer) void {
@@ -567,30 +751,8 @@ pub const Renderer = struct {
         self.api.close();
     }
 
-    fn colorToArray(c4: scene_mod.Color) [4]f32 {
-        return .{
-            @as(f32, @floatFromInt(c4.r)) / 255.0,
-            @as(f32, @floatFromInt(c4.g)) / 255.0,
-            @as(f32, @floatFromInt(c4.b)) / 255.0,
-            c4.a,
-        };
-    }
-
-    fn clipToArray(clip: scene_mod.ClipRect) [4]f32 {
-        return .{ clip.x0, clip.y0, clip.x1, clip.y1 };
-    }
-
     fn uploadInstances(self: *Renderer, comptime T: type, items: []const T) !c.WGPUBuffer {
-        var desc: c.WGPUBufferDescriptor = std.mem.zeroes(c.WGPUBufferDescriptor);
-        desc.usage = c.WGPUBufferUsage_Vertex | c.WGPUBufferUsage_CopyDst;
-        // wgpu-native rejects zero-size buffers; keep a harmless 1-instance
-        // floor for empty layers (never drawn: instanceCount stays 0).
-        desc.size = @max(1, items.len) * @sizeOf(T);
-        const buf = self.api.deviceCreateBuffer(self.device, &desc);
-        if (items.len > 0) {
-            self.api.queueWriteBuffer(self.queue, buf, 0, items.ptr, items.len * @sizeOf(T));
-        }
-        return buf;
+        return uploadInstancesWith(&self.api, self.device, self.queue, T, items);
     }
 
     /// Re-uploads `self.atlas.pixels` to the GPU atlas texture — call after
@@ -619,86 +781,22 @@ pub const Renderer = struct {
     /// layout as `raster.Framebuffer.data` / what `png.encodePng` expects).
     /// Caller owns the returned slice.
     pub fn render(self: *Renderer, scene: *const Scene) ![]u8 {
-        const arena_alloc = self.allocator;
-
-        var rect_buffers: std.ArrayList(c.WGPUBuffer) = .empty;
-        defer {
-            for (rect_buffers.items) |b| self.api.bufferRelease(b);
-            rect_buffers.deinit(arena_alloc);
-        }
-        var glyph_buffers: std.ArrayList(c.WGPUBuffer) = .empty;
-        defer {
-            for (glyph_buffers.items) |b| self.api.bufferRelease(b);
-            glyph_buffers.deinit(arena_alloc);
-        }
-
         var encoder_desc: c.WGPUCommandEncoderDescriptor = std.mem.zeroes(c.WGPUCommandEncoderDescriptor);
         const encoder = self.api.deviceCreateCommandEncoder(self.device, &encoder_desc);
         defer self.api.commandEncoderRelease(encoder);
 
-        var color_attachment: c.WGPURenderPassColorAttachment = std.mem.zeroes(c.WGPURenderPassColorAttachment);
-        color_attachment.view = self.color_view;
-        color_attachment.depthSlice = c.WGPU_DEPTH_SLICE_UNDEFINED;
-        color_attachment.loadOp = c.WGPULoadOp_Clear;
-        color_attachment.storeOp = c.WGPUStoreOp_Store;
-        const cc = scene.clear_color;
-        color_attachment.clearValue = .{
-            .r = @as(f64, @floatFromInt(cc.r)) / 255.0,
-            .g = @as(f64, @floatFromInt(cc.g)) / 255.0,
-            .b = @as(f64, @floatFromInt(cc.b)) / 255.0,
-            .a = 1.0,
-        };
-
-        var pass_desc: c.WGPURenderPassDescriptor = std.mem.zeroes(c.WGPURenderPassDescriptor);
-        pass_desc.colorAttachmentCount = 1;
-        pass_desc.colorAttachments = &color_attachment;
-        const pass = self.api.commandEncoderBeginRenderPass(encoder, &pass_desc);
-
-        self.api.renderPassEncoderSetBindGroup(pass, 0, self.uniform_bind_group, 0, null);
-
-        for (scene.layers.items) |layer| {
-            if (layer.rects.items.len > 0) {
-                var rect_instances = try arena_alloc.alloc(RectInstance, layer.rects.items.len);
-                defer arena_alloc.free(rect_instances);
-                for (layer.rects.items, 0..) |r, i| {
-                    rect_instances[i] = .{
-                        .rect = .{ r.x, r.y, r.w, r.h },
-                        .color = colorToArray(r.color),
-                        .clip = clipToArray(r.clip),
-                        .style = .{ r.corner_radius, r.border_width, 0, 0 },
-                    };
-                }
-                const buf = try self.uploadInstances(RectInstance, rect_instances);
-                try rect_buffers.append(arena_alloc, buf);
-
-                self.api.renderPassEncoderSetPipeline(pass, self.rect_pipeline);
-                self.api.renderPassEncoderSetVertexBuffer(pass, 0, buf, 0, rect_instances.len * @sizeOf(RectInstance));
-                self.api.renderPassEncoderDraw(pass, 6, @intCast(rect_instances.len), 0, 0);
-            }
-
-            if (layer.glyphs.items.len > 0) {
-                var glyph_instances = try arena_alloc.alloc(GlyphInstance, layer.glyphs.items.len);
-                defer arena_alloc.free(glyph_instances);
-                for (layer.glyphs.items, 0..) |g, i| {
-                    glyph_instances[i] = .{
-                        .rect = .{ g.x, g.y, g.w, g.h },
-                        .uv = .{ g.uv.u0, g.uv.v0, g.uv.u1, g.uv.v1 },
-                        .color = colorToArray(g.color),
-                        .clip = clipToArray(g.clip),
-                    };
-                }
-                const buf = try self.uploadInstances(GlyphInstance, glyph_instances);
-                try glyph_buffers.append(arena_alloc, buf);
-
-                self.api.renderPassEncoderSetPipeline(pass, self.glyph_pipeline);
-                self.api.renderPassEncoderSetBindGroup(pass, 1, self.atlas_bind_group, 0, null);
-                self.api.renderPassEncoderSetVertexBuffer(pass, 0, buf, 0, glyph_instances.len * @sizeOf(GlyphInstance));
-                self.api.renderPassEncoderDraw(pass, 6, @intCast(glyph_instances.len), 0, 0);
-            }
-        }
-
-        self.api.renderPassEncoderEnd(pass);
-        self.api.renderPassEncoderRelease(pass);
+        try recordSceneDraws(.{
+            .allocator = self.allocator,
+            .api = &self.api,
+            .device = self.device,
+            .queue = self.queue,
+            .encoder = encoder,
+            .color_view = self.color_view,
+            .uniform_bind_group = self.uniform_bind_group,
+            .atlas_bind_group = self.atlas_bind_group,
+            .rect_pipeline = self.rect_pipeline,
+            .glyph_pipeline = self.glyph_pipeline,
+        }, scene);
 
         // ── Readback: copy texture -> buffer -> map -> tightly-packed RGBA ──
         const unpadded_bytes_per_row = self.width * 4;
