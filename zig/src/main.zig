@@ -35,6 +35,8 @@ pub const gpu_scene = @import("viewer/gpu/scene.zig");
 pub const gpu_atlas = @import("viewer/gpu/atlas.zig");
 pub const gpu_wgpu_native = @import("viewer/gpu/wgpu_native.zig");
 pub const gpu_wgpu_renderer = @import("viewer/gpu/wgpu_renderer.zig");
+pub const ft_hb = @import("viewer/ft_hb.zig");
+pub const text_stack = @import("viewer/text_stack.zig");
 
 // ── Convenience re-exports ─────────────────────────────────────────
 
@@ -125,6 +127,8 @@ test {
     _ = gpu_atlas;
     _ = gpu_wgpu_native;
     _ = gpu_wgpu_renderer;
+    _ = ft_hb;
+    _ = text_stack;
     _ = @import("core/golden.zig");
     _ = @import("core/golden_payloads.zig");
     _ = @import("viewer/golden_pixels.zig");

@@ -670,6 +670,12 @@ pub const InputEvent = struct {
 
 // ── Environment info ───────────────────────────────────────────────
 
+/// Mirrors `EnvInfo.textMetrics` (`src/core/types.ts`): which text stack the
+/// viewer's layout/measurement runs on. See `specs/design-decisions.md` →
+/// "Text metrics & shaping: hybrid canonical/platform" and
+/// `viewer/text_stack.zig`'s `Kind`, which this is kept in sync with (an
+/// additive `core/` mirror of that `viewer/`-layer enum: `core/` stays free
+/// of any `viewer/` import).
 pub const TextMetrics = enum {
     canonical,
     platform,
@@ -703,8 +709,12 @@ pub const EnvInfo = struct {
     remote: bool = false,
     latency_ms: f32 = 0,
     /// Which text stack the viewer's layout/measurement runs on (EnvKey 13,
-    /// additive 2026-07-07 — see specs/protocol.md §1.4). Absent on the
-    /// wire defaults to `.canonical` (see decodeEnv in encoding.zig).
+    /// additive 2026-07-07 — see specs/protocol.md §1.4). `null` (the wire
+    /// default, matching the TS reference's optional `textMetrics`) means
+    /// "canonical" — a viewer that never sets this is on the deterministic
+    /// bitmap-font stack. Set by `Viewer.setTextStack` (viewer/viewer.zig)
+    /// to reflect which stack is actually active; decodeEnv in
+    /// core/encoding.zig applies the absent-means-canonical default.
     text_metrics: ?TextMetrics = null,
 };
 

@@ -26,8 +26,10 @@ const paint_mod = @import("paint.zig");
 const ansi_render = @import("ansi_render.zig");
 const gpu_scene = @import("gpu/scene.zig");
 const gpu_renderer_mod = @import("gpu/wgpu_renderer.zig");
+const text_stack_mod = @import("text_stack.zig");
 const Allocator = std.mem.Allocator;
 const GpuRenderer = gpu_renderer_mod.Renderer;
+const TextStack = text_stack_mod.TextStack;
 const ViewerCore = viewer_core_mod.ViewerCore;
 const LayoutEngine = layout_mod.LayoutEngine;
 const Framebuffer = raster.Framebuffer;
@@ -173,6 +175,22 @@ pub const Viewer = struct {
     /// Mirrors `pixel_dirty`'s role, scoped to the GPU framebuffer.
     gpu_dirty: bool = true,
 
+    /// Text stack selection (`specs/design-decisions.md`'s hybrid
+    /// canonical/platform decision): `null` (the default) means every
+    /// render path below keeps calling the pre-existing canonical
+    /// functions directly (byte-identical output, existing goldens
+    /// unaffected) — the CPU paint pass, the GPU scene builder, and the
+    /// layout engine all check `text_stack` and fall back to their
+    /// original canonical-only code path when it's `null`, exactly as if
+    /// this field didn't exist. Set via `setTextStack(.platform)`.
+    /// `platform_backing` owns the actual `PlatformStack` (FreeType/
+    /// HarfBuzz handles, the shaped-line cache) when active; `text_stack`
+    /// is the `TextStack` vtable pointing at it (or at the shared
+    /// `text_stack.canonical()` singleton for `.canonical`), threaded into
+    /// `layout_engine`/paint/scene calls.
+    text_stack: ?TextStack = null,
+    platform_backing: ?text_stack_mod.PlatformStack = null,
+
     /// Create a new viewer in headless mode.
     pub fn init(allocator: Allocator) !Viewer {
         return initWithTarget(allocator, .{ .headless = {} });
@@ -207,6 +225,7 @@ pub const Viewer = struct {
         if (self.pixel_fb) |*fb| fb.deinit();
         if (self.gpu_pixels) |px| self.allocator.free(px);
         if (self.gpu_renderer) |*r| r.deinit();
+        if (self.platform_backing) |*p| p.deinit();
     }
 
     /// Bind viewer_core's emit callback to this (now address-stable)
@@ -313,6 +332,77 @@ pub const Viewer = struct {
         const root = self.tree.root orelse return;
         var result = try self.layout_engine.layout(root, width, height);
         result.deinit(self.allocator);
+    }
+
+    /// Select which text stack this viewer measures/shapes/rasterizes
+    /// through — the opt-in switch from `specs/design-decisions.md`'s
+    /// hybrid canonical/platform decision.
+    ///
+    /// `.canonical` (also the default at `init`, i.e. never calling this at
+    /// all): the embedded bitmap font, exactly as before this feature
+    /// existed. Always succeeds, never allocates a `PlatformStack`.
+    ///
+    /// `.platform`: constructs a `text_stack.PlatformStack` (dlopen
+    /// FreeType/HarfBuzz, load a font — `font_path_override` forces a
+    /// specific file, otherwise the default search list / `VIEWPORT_FONT`
+    /// env var, see `text_stack.zig`). On success, every subsequent
+    /// `computeLayout`/`render`/`screenshot` call measures and rasterizes
+    /// through it, and `env.text_metrics` reports `.platform` (see
+    /// `initEnv`/the EnvInfo passed to `getEnv`-style callers). On failure
+    /// — library not found, no usable font — returns
+    /// `error.PlatformUnavailable` and the viewer **stays on whatever
+    /// stack it already had** (unlike the GPU path's permanent latch: a
+    /// failed `setTextStack(.platform)` call doesn't prevent a later retry,
+    /// e.g. after the caller fixes `VIEWPORT_FONT`), mirroring
+    /// `ensureGpuFramebuffer`'s "distinct error, no silent fallback,
+    /// documented recovery" contract one layer up from the GPU-specific
+    /// latch itself.
+    pub fn setTextStack(self: *Viewer, kind: text_stack_mod.Kind, font_path_override: ?[]const u8) !void {
+        switch (kind) {
+            .canonical => {
+                if (self.platform_backing) |*p| p.deinit();
+                self.platform_backing = null;
+                self.text_stack = null; // null = canonical, see layout_engine/paint/scene call sites
+                self.layout_engine.setTextStack(null);
+                self.pixel_dirty = true;
+                self.gpu_dirty = true;
+            },
+            .platform => {
+                const stack = text_stack_mod.PlatformStack.init(self.allocator, font_path_override) catch |err| return switch (err) {
+                    text_stack_mod.PlatformError.LibraryNotFound,
+                    text_stack_mod.PlatformError.MissingSymbol,
+                    text_stack_mod.PlatformError.FontNotFound,
+                    text_stack_mod.PlatformError.FreetypeInitFailed,
+                    text_stack_mod.PlatformError.FaceLoadFailed,
+                    => error.PlatformUnavailable,
+                    text_stack_mod.PlatformError.OutOfMemory => error.OutOfMemory,
+                };
+                if (self.platform_backing) |*old| old.deinit();
+                self.platform_backing = stack;
+                self.text_stack = self.platform_backing.?.asTextStack();
+                self.layout_engine.setTextStack(&self.text_stack.?);
+                self.pixel_dirty = true;
+                self.gpu_dirty = true;
+            },
+        }
+    }
+
+    /// Which text stack is currently active — surfaced for `EnvInfo.
+    /// text_metrics` (see `getEnvInfo`) and for callers that want to check
+    /// before assuming platform-quality rendering is in effect.
+    pub fn textMetrics(self: *const Viewer) types.TextMetrics {
+        return if (self.text_stack) |ts| (if (ts.kind == .platform) .platform else .canonical) else .canonical;
+    }
+
+    /// `EnvInfo` this viewer would report to a connecting source, with
+    /// `text_metrics` filled in from the active text stack — additive over
+    /// whatever `self.env` already holds (e.g. from `initEnv`), since a
+    /// source needs to see *both* the display geometry it declared *and*
+    /// which stack now backs measurement.
+    pub fn envInfoWithTextMetrics(self: *const Viewer) EnvInfo {
+        var info = self.env orelse EnvInfo{};
+        info.text_metrics = self.textMetrics();
+        return info;
     }
 
     /// Render to the target output. Returns whether anything changed.
@@ -569,7 +659,8 @@ pub const Viewer = struct {
             var result = try self.layout_engine.layout(root, @floatFromInt(size.w), @floatFromInt(size.h));
             result.deinit(self.allocator);
         }
-        try paint_mod.paint(self.allocator, &self.viewer_core, self.tree.root, &self.pixel_fb.?);
+        const stack_ptr: ?*const TextStack = if (self.text_stack) |*ts| ts else null;
+        try paint_mod.paintWithStack(self.allocator, &self.viewer_core, self.tree.root, &self.pixel_fb.?, stack_ptr);
         self.pixel_dirty = false;
     }
 
@@ -617,8 +708,10 @@ pub const Viewer = struct {
             result.deinit(self.allocator);
         }
 
-        var scene = try gpu_scene.buildScene(self.allocator, &self.viewer_core, self.tree.root, &self.gpu_renderer.?.atlas);
+        const stack_ptr: ?*const TextStack = if (self.text_stack) |*ts| ts else null;
+        var scene = try gpu_scene.buildSceneWithStack(self.allocator, &self.viewer_core, self.tree.root, &self.gpu_renderer.?.atlas, stack_ptr);
         defer scene.deinit();
+        if (stack_ptr != null) self.gpu_renderer.?.reuploadAtlas();
         const pixels = try self.gpu_renderer.?.render(&scene);
 
         if (self.gpu_pixels) |old| self.allocator.free(old);
@@ -696,6 +789,13 @@ pub const ViewerError = error{
     /// an explicit fallback can check `gpuAvailable()` before picking a
     /// render target instead of catching this after the fact.
     GpuUnavailable,
+    /// `setTextStack(.platform)` couldn't reach a usable FreeType/HarfBuzz +
+    /// font combination (library dlopen failure or no discoverable font).
+    /// Unlike `GpuUnavailable`, this is not latched: the viewer stays on
+    /// whichever stack it already had, and a later `setTextStack(.platform)`
+    /// call (e.g. after the caller sets `VIEWPORT_FONT`) may succeed. See
+    /// `setTextStack`'s doc comment.
+    PlatformUnavailable,
 };
 
 // ── Tests ──────────────────────────────────────────────────────────
@@ -1176,4 +1276,93 @@ test "Viewer .texture target: GPU renderer is lazily created once and reused" {
     _ = viewer.render();
 
     try std.testing.expectEqual(first_ptr, &viewer.gpu_renderer.?);
+}
+
+// ── Text stack (platform text shaping, opt-in) ─────────────────────
+
+test "Viewer defaults to canonical text metrics" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    try std.testing.expectEqual(types.TextMetrics.canonical, viewer.textMetrics());
+    try std.testing.expect(viewer.env == null);
+    const info = viewer.envInfoWithTextMetrics();
+    try std.testing.expectEqual(types.TextMetrics.canonical, info.text_metrics.?);
+}
+
+test "Viewer.setTextStack(.canonical) is a no-op that always succeeds" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    try viewer.setTextStack(.canonical, null);
+    try std.testing.expectEqual(types.TextMetrics.canonical, viewer.textMetrics());
+    try std.testing.expect(viewer.platform_backing == null);
+}
+
+test "Viewer.setTextStack(.platform) fails with a distinct, documented error when unavailable (or succeeds cleanly)" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    viewer.setTextStack(.platform, null) catch |err| {
+        try std.testing.expectEqual(error.PlatformUnavailable, err);
+        // A failed attempt must not have mutated the active stack away
+        // from canonical (no silent partial state).
+        try std.testing.expectEqual(types.TextMetrics.canonical, viewer.textMetrics());
+        return;
+    };
+    try std.testing.expectEqual(types.TextMetrics.platform, viewer.textMetrics());
+}
+
+fn setPlatformOrSkip(viewer: *Viewer) !void {
+    viewer.setTextStack(.platform, null) catch return error.SkipZigTest;
+}
+
+test "Viewer.setTextStack(.platform): EnvInfo reports text_metrics = platform" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    setPlatformOrSkip(&viewer) catch return error.SkipZigTest;
+
+    const info = viewer.envInfoWithTextMetrics();
+    try std.testing.expectEqual(types.TextMetrics.platform, info.text_metrics.?);
+}
+
+test "Viewer.setTextStack(.platform): framebuffer render produces nonzero coverage for text" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.initWithTarget(allocator, .{ .framebuffer = .{ .ptr = 0 } });
+    defer viewer.deinit();
+    viewer.initEnv(.{ .display_width = 200, .display_height = 60 });
+
+    setPlatformOrSkip(&viewer) catch return error.SkipZigTest;
+
+    const root = VNode{
+        .id = 1,
+        .node_type = .text,
+        .props = .{ .content = "Platform", .color = "#ffffff" },
+        .children = &.{},
+    };
+    try viewer.setTree(root);
+    _ = viewer.render();
+
+    const fb = &viewer.pixel_fb.?;
+    var coverage_sum: u32 = 0;
+    for (fb.data) |b| coverage_sum += b;
+    try std.testing.expect(coverage_sum > 0);
+}
+
+test "Viewer.setTextStack(.platform) then back to .canonical restores canonical rendering" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.init(allocator);
+    defer viewer.deinit();
+
+    setPlatformOrSkip(&viewer) catch return error.SkipZigTest;
+    try std.testing.expectEqual(types.TextMetrics.platform, viewer.textMetrics());
+
+    try viewer.setTextStack(.canonical, null);
+    try std.testing.expectEqual(types.TextMetrics.canonical, viewer.textMetrics());
+    try std.testing.expect(viewer.platform_backing == null);
 }

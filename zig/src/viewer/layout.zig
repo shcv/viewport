@@ -22,6 +22,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
 const text_runs = @import("../core/text_runs.zig");
+const text_stack_mod = @import("text_stack.zig");
+const TextStack = text_stack_mod.TextStack;
 
 const RenderNode = types.RenderNode;
 const ComputedLayout = types.ComputedLayout;
@@ -146,6 +148,31 @@ pub fn measureTextBlock(allocator: Allocator, content: []const u8, max_width: f3
     return .{ .width = width, .height = @as(f32, @floatFromInt(lines.len)) * LINE_HEIGHT * scale, .lines = lines };
 }
 
+/// `measureTextBlock`, but measuring each wrapped line's width through a
+/// `TextStack` instead of the hardcoded `textWidth`/monospace-advance
+/// formula — the platform-metrics path referenced by
+/// `specs/design-decisions.md`'s hybrid canonical/platform decision: when a
+/// viewer opts into `.platform` text metrics, layout geometry itself may
+/// differ from the canonical bitmap font's (that's why ENV declares which
+/// stack is active, so apps/proxies know their own canonical measurement
+/// may not match). Wrapping (line breaks) still runs through the
+/// canonical `wrapText` in both modes — reflow-only's contract is about
+/// exact pixel geometry, not about which characters land on which line,
+/// and greedy word-wrap over the monospace-equivalent column count is a
+/// reasonable approximation either way (a full re-wrap using per-line
+/// platform advances is deferred, see zig/CLAUDE.md's text-stack section).
+pub fn measureTextBlockWithStack(allocator: Allocator, stack: *const TextStack, content: []const u8, max_width: f32, size: ?f32) !TextBlock {
+    const lines = try wrapText(allocator, content, max_width, size);
+    var width: f32 = 0;
+    var line_height: f32 = LINE_HEIGHT * scaleFor(size);
+    for (lines) |l| {
+        const m = stack.measureLine(l, .{ .size = size });
+        width = @max(width, m.width);
+        line_height = m.line_height;
+    }
+    return .{ .width = width, .height = @as(f32, @floatFromInt(lines.len)) * line_height, .lines = lines };
+}
+
 // ── Prop helpers ────────────────────────────────────────────────────
 
 const Insets = struct { top: f32, right: f32, bottom: f32, left: f32 };
@@ -208,9 +235,21 @@ pub const LayoutResult = struct {
 pub const LayoutEngine = struct {
     allocator: Allocator,
     arena: std.heap.ArenaAllocator,
+    /// `null` (the default): every text measurement below goes through the
+    /// exact same `measureTextBlock`/`textWidth`/`scaleFor` calls this
+    /// engine has always used — zero behavior change, byte-identical
+    /// output, existing goldens unaffected. Set via `setTextStack` (see
+    /// `viewer.zig`'s `Viewer.setTextStack`) to route measurement through a
+    /// `PlatformStack` instead, once a viewer has opted into `.platform`
+    /// text metrics.
+    text_stack: ?*const TextStack = null,
 
     pub fn init(allocator: Allocator) LayoutEngine {
         return .{ .allocator = allocator, .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    pub fn setTextStack(self: *LayoutEngine, stack: ?*const TextStack) void {
+        self.text_stack = stack;
     }
 
     pub fn deinit(self: *LayoutEngine) void {
@@ -243,7 +282,10 @@ pub const LayoutEngine = struct {
         switch (node.node_type) {
             .text => {
                 const content = try text_runs.textOf(self.arena.allocator(), node.props);
-                const block = try measureTextBlock(self.arena.allocator(), content, ew orelse avail_w, node.props.size);
+                const block = if (self.text_stack) |stack|
+                    try measureTextBlockWithStack(self.arena.allocator(), stack, content, ew orelse avail_w, node.props.size)
+                else
+                    try measureTextBlock(self.arena.allocator(), content, ew orelse avail_w, node.props.size);
                 w = block.width;
                 h = block.height;
             },
@@ -254,9 +296,15 @@ pub const LayoutEngine = struct {
             .input => {
                 const lines: f32 = if (node.props.multiline orelse false) 3 else 1;
                 const label = node.props.value orelse (node.props.placeholder orelse "");
-                const scale = scaleFor(node.props.size);
-                w = @max(textWidth(label, scale) + 2 * (INPUT_PAD_X + INPUT_BORDER), 80);
-                h = lines * LINE_HEIGHT * scale + 2 * (INPUT_PAD_Y + INPUT_BORDER);
+                if (self.text_stack) |stack| {
+                    const m = stack.measureLine(label, .{ .size = node.props.size });
+                    w = @max(m.width + 2 * (INPUT_PAD_X + INPUT_BORDER), 80);
+                    h = lines * m.line_height + 2 * (INPUT_PAD_Y + INPUT_BORDER);
+                } else {
+                    const scale = scaleFor(node.props.size);
+                    w = @max(textWidth(label, scale) + 2 * (INPUT_PAD_X + INPUT_BORDER), 80);
+                    h = lines * LINE_HEIGHT * scale + 2 * (INPUT_PAD_Y + INPUT_BORDER);
+                }
             },
             .image, .canvas => {
                 w = 80;

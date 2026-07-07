@@ -31,6 +31,8 @@ const font = @import("font.zig");
 const text_runs = @import("../core/text_runs.zig");
 const slots_mod = @import("../core/slots.zig");
 const viewer_core_mod = @import("viewer_core.zig");
+const text_stack_mod = @import("text_stack.zig");
+const TextStack = text_stack_mod.TextStack;
 
 const RenderNode = types.RenderNode;
 const ComputedLayout = types.ComputedLayout;
@@ -56,6 +58,14 @@ pub const FALLBACK_BORDER: RGBA = .{ .r = 160, .g = 160, .b = 160, .a = 1 };
 pub const Ctx = struct {
     arena: Allocator,
     core: *ViewerCore,
+    /// `null` (default): every text paint below goes through
+    /// `raster.Framebuffer.drawText` — the embedded bitmap font, unchanged
+    /// from before this field existed, byte-identical goldens. Set (via
+    /// `paint()`'s `text_stack` parameter — see `viewer.zig`'s
+    /// `Viewer.setTextStack`) to rasterize through a `PlatformStack`
+    /// instead: FreeType-rendered antialiased coverage bitmaps blitted via
+    /// `Framebuffer.drawGlyphBitmap`.
+    text_stack: ?*const TextStack = null,
 
     pub fn statesFor(self: *Ctx, node: *const RenderNode) []const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
@@ -84,9 +94,17 @@ pub const Ctx = struct {
 /// e.g. via `LayoutEngine.layout`) into `fb`. `fb` is cleared to the
 /// resolved SURFACE token (or a white fallback) before painting.
 pub fn paint(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, fb: *Framebuffer) !void {
+    return paintWithStack(allocator, core, root, fb, null);
+}
+
+/// `paint`, but rasterizing text through `text_stack` when non-null (the
+/// platform-mode CPU paint path — see `Ctx.text_stack`'s doc comment).
+/// `paint()` is `paintWithStack(..., null)`, so every existing call site
+/// keeps its exact current behavior.
+pub fn paintWithStack(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, fb: *Framebuffer, text_stack: ?*const TextStack) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    var ctx = Ctx{ .arena = arena_state.allocator(), .core = core };
+    var ctx = Ctx{ .arena = arena_state.allocator(), .core = core, .text_stack = text_stack };
 
     const surface = ctx.resolveToken(.surface, &.{}) orelse FALLBACK_SURFACE;
     fb.clear(surface);
@@ -185,8 +203,8 @@ fn paintText(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayou
         var x = rect.x;
         const align_center = node.props.text_align == .center;
         const align_right = node.props.text_align == .right;
+        const line_w = if (ctx.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).width else font.textWidth(line.text, scale);
         if (align_center or align_right) {
-            const line_w = font.textWidth(line.text, scale);
             const slack = rect.width - line_w;
             x += if (align_center) @max(0, slack / 2) else @max(0, slack);
         }
@@ -196,24 +214,59 @@ fn paintText(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayou
             const segs = try text_runs.sliceRuns(ctx.arena, runs, line.start, line.start + line.text.len);
             for (segs) |seg| {
                 const style = runPaint(ctx, node, seg.run);
-                x += fb.drawText(x, y, seg.text, size, style.color, .{
+                if (ctx.text_stack) |stack| {
+                    x += try drawTextThroughStack(ctx, stack, fb, x, y, seg.text, size, style.color);
+                } else {
+                    x += fb.drawText(x, y, seg.text, size, style.color, .{
+                        .bold = style.bold,
+                        .underline = style.underline,
+                        .strikethrough = style.strikethrough,
+                    });
+                }
+            }
+        } else {
+            const style = runPaint(ctx, node, .{ .text = "" });
+            if (ctx.text_stack) |stack| {
+                _ = try drawTextThroughStack(ctx, stack, fb, x, y, line.text, size, style.color);
+            } else {
+                _ = fb.drawText(x, y, line.text, size, style.color, .{
                     .bold = style.bold,
                     .underline = style.underline,
                     .strikethrough = style.strikethrough,
                 });
             }
-        } else {
-            const style = runPaint(ctx, node, .{ .text = "" });
-            _ = fb.drawText(x, y, line.text, size, style.color, .{
-                .bold = style.bold,
-                .underline = style.underline,
-                .strikethrough = style.strikethrough,
-            });
         }
 
-        y += font.LINE_HEIGHT * scale;
+        y += (if (ctx.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).line_height else font.LINE_HEIGHT * scale);
         if (y > rect.y + rect.height) break;
     }
+}
+
+/// Platform-mode text paint: shape `text` through `stack`, rasterize each
+/// glyph (subpixel variant chosen by the glyph's fractional pen position —
+/// see `text_stack.SubpixelVariant.forX`), and blit via
+/// `Framebuffer.drawGlyphBitmap`. Returns the total advance, like
+/// `drawText` does, so callers can chain runs on one line the same way.
+fn drawTextThroughStack(ctx: *Ctx, stack: *const TextStack, fb: *Framebuffer, x: f32, y: f32, text: []const u8, size: ?f32, color: raster.RGBA) !f32 {
+    const glyphs = try stack.shapeLine(ctx.arena, text, .{ .size = size });
+    var pen_x = x;
+    const top = @round(y) + font.ASCENT_PAD * font.scaleFor(size);
+    for (glyphs) |g| {
+        const gx = pen_x + g.x_offset;
+        const variant = text_stack_mod.SubpixelVariant.forX(gx);
+        const raster_glyph = stack.rasterizeGlyph(ctx.arena, g.glyph_id, .{ .size = size }, variant) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.RasterizeFailed => {
+                pen_x += g.advance;
+                continue;
+            },
+        };
+        if (raster_glyph.width > 0 and raster_glyph.height > 0) {
+            fb.drawGlyphBitmap(gx + raster_glyph.bearing_x, top - raster_glyph.bearing_y + g.y_offset, raster_glyph.width, raster_glyph.height, raster_glyph.bitmap, color);
+        }
+        pen_x += g.advance;
+    }
+    return pen_x - x;
 }
 
 fn paintInput(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayout) !void {

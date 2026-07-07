@@ -299,6 +299,35 @@ pub const Framebuffer = struct {
         _ = self;
         return font.LINE_HEIGHT * font.scaleFor(size);
     }
+
+    /// Blit an alpha-only (one coverage byte per pixel) glyph bitmap at
+    /// (x, y) = top-left, tinting by `color` (its own alpha further scales
+    /// the per-pixel coverage). This is the platform-shaping counterpart to
+    /// `drawText`'s per-glyph inline blit: `drawText` draws the embedded
+    /// bitmap font's fixed 'X'-or-not ink directly; this instead composites
+    /// an externally-rasterized coverage bitmap (FreeType's antialiased
+    /// glyph bitmap via `text_stack.PlatformStack.rasterizeGlyph`), so a
+    /// platform-mode paint pass can reuse the same `Framebuffer` clip stack
+    /// and blending — see `paint.zig`'s stack-aware text path.
+    pub fn drawGlyphBitmap(self: *Framebuffer, x: f32, y: f32, width: u32, height: u32, bitmap: []const u8, color: RGBA) void {
+        if (width == 0 or height == 0) return;
+        const x0f = @round(x);
+        const y0f = @round(y);
+        var row: u32 = 0;
+        while (row < height) : (row += 1) {
+            var col: u32 = 0;
+            while (col < width) : (col += 1) {
+                const coverage = bitmap[row * width + col];
+                if (coverage == 0) continue;
+                const a = color.a * (@as(f32, @floatFromInt(coverage)) / 255.0);
+                self.blend(
+                    @intFromFloat(x0f + @as(f32, @floatFromInt(col))),
+                    @intFromFloat(y0f + @as(f32, @floatFromInt(row))),
+                    .{ .r = color.r, .g = color.g, .b = color.b, .a = a },
+                );
+            }
+        }
+    }
 };
 
 // ── Tests ──────────────────────────────────────────────────────────
@@ -365,4 +394,33 @@ test "bold synthesizes a second offset pass" {
     _ = fb.drawText(0, 0, "I", 12, white, .{ .bold = true });
     const p = pixelAt(&fb, 3, @intFromFloat(font.ASCENT_PAD));
     try testing.expectEqual(@as(u8, 255), p[0]);
+}
+
+test "drawGlyphBitmap composites an alpha-only coverage bitmap, tinted by color" {
+    var fb = try Framebuffer.init(testing.allocator, 10, 10);
+    defer fb.deinit();
+    fb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+
+    // 2x2 bitmap: full coverage top-left, half coverage elsewhere, none bottom-right.
+    const bitmap = [_]u8{ 255, 128, 64, 0 };
+    fb.drawGlyphBitmap(0, 0, 2, 2, &bitmap, .{ .r = 255, .g = 255, .b = 255, .a = 1 });
+
+    try testing.expectEqual(@as(u8, 255), pixelAt(&fb, 0, 0)[0]); // full coverage -> full white
+    try testing.expectEqual(@as(u8, 0), pixelAt(&fb, 1, 1)[0]); // zero coverage -> untouched
+    // Partial coverage blends partway between black and white.
+    const partial = pixelAt(&fb, 1, 0)[0];
+    try testing.expect(partial > 0 and partial < 255);
+}
+
+test "drawGlyphBitmap respects the active clip" {
+    var fb = try Framebuffer.init(testing.allocator, 10, 10);
+    defer fb.deinit();
+    fb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
+    fb.pushClip(0, 0, 1, 1);
+    const bitmap = [_]u8{ 255, 255, 255, 255 };
+    fb.drawGlyphBitmap(0, 0, 2, 2, &bitmap, .{ .r = 255, .g = 255, .b = 255, .a = 1 });
+    fb.popClip();
+
+    try testing.expectEqual(@as(u8, 255), pixelAt(&fb, 0, 0)[0]); // inside clip
+    try testing.expectEqual(@as(u8, 0), pixelAt(&fb, 1, 1)[0]); // outside clip, untouched
 }

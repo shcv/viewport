@@ -593,6 +593,27 @@ pub const Renderer = struct {
         return buf;
     }
 
+    /// Re-uploads `self.atlas.pixels` to the GPU atlas texture — call after
+    /// `self.atlas.insertGlyph` adds platform-shaping glyphs (see
+    /// `scene.buildScene`'s `text_stack` parameter), since those mutate the
+    /// CPU-side atlas after `init()` already wrote the initial texture.
+    /// Cheap (`queueWriteTexture` — no allocation, no pipeline rebuild) as
+    /// long as the atlas hasn't grown taller than the texture's fixed 512px
+    /// height (see `init`'s `Atlas.build(allocator, 512)`); if `insertGlyph`
+    /// ever grows `self.atlas.height` past 512, this asserts rather than
+    /// silently uploading a truncated atlas — see zig/CLAUDE.md's
+    /// text-stack section for the (deferred) resizable-texture follow-up.
+    pub fn reuploadAtlas(self: *Renderer) void {
+        std.debug.assert(self.atlas.height <= 512);
+        var copy_dst: c.WGPUImageCopyTexture = std.mem.zeroes(c.WGPUImageCopyTexture);
+        copy_dst.texture = self.atlas_texture;
+        var layout: c.WGPUTextureDataLayout = std.mem.zeroes(c.WGPUTextureDataLayout);
+        layout.bytesPerRow = self.atlas.width;
+        layout.rowsPerImage = self.atlas.height;
+        var extent: c.WGPUExtent3D = .{ .width = self.atlas.width, .height = self.atlas.height, .depthOrArrayLayers = 1 };
+        self.api.queueWriteTexture(self.queue, &copy_dst, self.atlas.pixels.ptr, self.atlas.pixels.len, &layout, &extent);
+    }
+
     /// Renders `scene` into the offscreen texture and reads it back as
     /// tightly-packed RGBA8 (`width * height * 4` bytes, row-major — same
     /// layout as `raster.Framebuffer.data` / what `png.encodePng` expects).

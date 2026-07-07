@@ -39,6 +39,8 @@ const font = @import("../font.zig");
 const paint = @import("../paint.zig");
 const viewer_core_mod = @import("../viewer_core.zig");
 const atlas_mod = @import("atlas.zig");
+const text_stack_mod = @import("../text_stack.zig");
+const TextStack = text_stack_mod.TextStack;
 
 const RenderNode = types.RenderNode;
 const ComputedLayout = types.ComputedLayout;
@@ -162,8 +164,19 @@ pub const Scene = struct {
 
 const Builder = struct {
     ctx: Ctx,
-    atlas: *const Atlas,
+    /// Mutable so the platform-shaping path (`text_stack != null`) can grow
+    /// it via `Atlas.insertGlyph` as new platform glyphs are encountered —
+    /// canonical-only scenes never call any mutating method, so this is
+    /// still safe for callers that only ever build canonical scenes (they
+    /// just pass `&some_atlas` instead of `&some_const_atlas`).
+    atlas: *Atlas,
     scene: *Scene,
+    /// `null` (default): every glyph quad below comes from `atlas.lookupUv`
+    /// against the codepoint — the pre-existing canonical path, unchanged.
+    /// Set (see `buildScene`'s parameter) to shape+rasterize through a
+    /// `PlatformStack` instead, inserting each newly-seen (glyph_id,
+    /// variant) pair into `atlas` on demand via `Atlas.insertGlyph`.
+    text_stack: ?*const TextStack = null,
 
     fn build(self: *Builder, node: *RenderNode, clip: ClipRect) !void {
         const rect = node.computed_layout orelse return;
@@ -260,8 +273,8 @@ const Builder = struct {
             var x = rect.x;
             const align_center = node.props.text_align == .center;
             const align_right = node.props.text_align == .right;
+            const line_w = if (self.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).width else font.textWidth(line.text, scale);
             if (align_center or align_right) {
-                const line_w = font.textWidth(line.text, scale);
                 const slack = rect.width - line_w;
                 x += if (align_center) @max(0, slack / 2) else @max(0, slack);
             }
@@ -271,7 +284,7 @@ const Builder = struct {
                 const segs = try text_runs.sliceRuns(self.ctx.arena, runs, line.start, line.start + line.text.len);
                 for (segs) |seg| {
                     const style = paint.runPaint(&self.ctx, node, seg.run);
-                    x += try self.buildGlyphRun(seg.text, x, y, size, Color.from(style.color), .{
+                    x += try self.buildGlyphRunDispatch(seg.text, x, y, size, Color.from(style.color), .{
                         .bold = style.bold,
                         .underline = style.underline,
                         .strikethrough = style.strikethrough,
@@ -279,16 +292,25 @@ const Builder = struct {
                 }
             } else {
                 const style = paint.runPaint(&self.ctx, node, .{ .text = "" });
-                _ = try self.buildGlyphRun(line.text, x, y, size, Color.from(style.color), .{
+                _ = try self.buildGlyphRunDispatch(line.text, x, y, size, Color.from(style.color), .{
                     .bold = style.bold,
                     .underline = style.underline,
                     .strikethrough = style.strikethrough,
                 }, text_clip);
             }
 
-            y += font.LINE_HEIGHT * scale;
+            y += (if (self.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).line_height else font.LINE_HEIGHT * scale);
             if (y > rect.y + rect.height) break;
         }
+    }
+
+    /// Dispatches to the canonical (`buildGlyphRun`) or platform
+    /// (`buildGlyphRunPlatform`) glyph-quad emitter depending on whether
+    /// this `Builder` was constructed with a `text_stack` — kept as a thin
+    /// wrapper so `buildText`/`buildInput` don't each need the branch.
+    fn buildGlyphRunDispatch(self: *Builder, text: []const u8, x: f32, y: f32, size: ?f32, color: Color, opts: RunOpts, clip: ClipRect) !f32 {
+        if (self.text_stack) |stack| return self.buildGlyphRunPlatform(stack, text, x, y, size, color, clip);
+        return self.buildGlyphRun(text, x, y, size, color, opts, clip);
     }
 
     const RunOpts = struct { bold: bool = false, underline: bool = false, strikethrough: bool = false };
@@ -341,6 +363,48 @@ const Builder = struct {
         return advance;
     }
 
+    /// Platform-shaping counterpart to `buildGlyphRun`: shape `text`
+    /// through `stack`, then for each positioned glyph, rasterize it (at
+    /// the subpixel variant matching its fractional pen position — see
+    /// `text_stack.SubpixelVariant.forX`) into `self.atlas` on demand
+    /// (`Atlas.insertGlyph`, idempotent per (glyph_id, variant) — see that
+    /// method's doc comment) and emit one `GlyphPrimitive` sampling that
+    /// region. Returns the total advance, like `buildGlyphRun` does.
+    fn buildGlyphRunPlatform(self: *Builder, stack: *const TextStack, text: []const u8, x: f32, y: f32, size: ?f32, color: Color, clip: ClipRect) !f32 {
+        const glyphs = try stack.shapeLine(self.ctx.arena, text, .{ .size = size });
+        var pen_x = x;
+        const top = @round(y) + font.ASCENT_PAD * font.scaleFor(size);
+        for (glyphs) |g| {
+            const gx = pen_x + g.x_offset;
+            const variant = text_stack_mod.SubpixelVariant.forX(gx);
+            const raster_glyph = stack.rasterizeGlyph(self.ctx.arena, g.glyph_id, .{ .size = size }, variant) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.RasterizeFailed => {
+                    pen_x += g.advance;
+                    continue;
+                },
+            };
+            if (raster_glyph.width > 0 and raster_glyph.height > 0) {
+                const key = atlas_mod.Key.forGlyphId(g.glyph_id, @intFromEnum(variant));
+                const uv = uv: {
+                    _ = try self.atlas.insertGlyph(key, raster_glyph.width, raster_glyph.height, raster_glyph.bitmap);
+                    break :uv self.atlas.lookupUvFor(key) orelse continue;
+                };
+                try self.scene.pushGlyph(.{
+                    .x = gx + raster_glyph.bearing_x,
+                    .y = top - raster_glyph.bearing_y + g.y_offset,
+                    .w = @floatFromInt(raster_glyph.width),
+                    .h = @floatFromInt(raster_glyph.height),
+                    .uv = uv,
+                    .color = color,
+                    .clip = clip,
+                });
+            }
+            pen_x += g.advance;
+        }
+        return pen_x - x;
+    }
+
     fn buildInput(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
         if (self.ctx.resolveToken(.surface_raised, &.{})) |raised| {
             try self.scene.pushRect(.{ .x = rect.x, .y = rect.y, .w = rect.width, .h = rect.height, .color = Color.from(raised), .clip = clip });
@@ -363,7 +427,7 @@ const Builder = struct {
         };
 
         const inner_clip = clip.intersect(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
-        _ = try self.buildGlyphRun(display, rect.x + 5, rect.y + 3, node.props.size, Color.from(color), .{}, inner_clip);
+        _ = try self.buildGlyphRunDispatch(display, rect.x + 5, rect.y + 3, node.props.size, Color.from(color), .{}, inner_clip);
     }
 };
 
@@ -372,7 +436,20 @@ const Builder = struct {
 /// resolution's arena lifetime bookkeeping (the surface color itself
 /// doesn't depend on size); pass the same dimensions the layout was
 /// computed for.
-pub fn buildScene(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *const Atlas) !Scene {
+pub fn buildScene(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *Atlas) !Scene {
+    return buildSceneWithStack(allocator, core, root, atlas, null);
+}
+
+/// `buildScene`, but emitting platform-shaped glyph quads through
+/// `text_stack` when non-null (see `Builder.text_stack`'s doc comment).
+/// `buildScene()` is `buildSceneWithStack(..., null)`, so every existing
+/// call site keeps its exact current (canonical-only) behavior; a caller
+/// that passes a `PlatformStack`-backed stack here must also call the
+/// renderer's `reuploadAtlas()` before drawing (the atlas may have grown —
+/// see `Atlas.insertGlyph`), which `wgpu_renderer.zig`'s own
+/// `Viewer`-facing entry point does automatically once wired in
+/// (`viewer.zig`).
+pub fn buildSceneWithStack(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     var ctx = Ctx{ .arena = arena_state.allocator(), .core = core };
@@ -382,7 +459,7 @@ pub fn buildScene(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, a
     errdefer scene.deinit();
 
     if (root) |r| {
-        var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene };
+        var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack };
         try builder.build(r, ClipRect.FULL);
     }
     return scene;

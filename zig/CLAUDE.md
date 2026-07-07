@@ -2,8 +2,8 @@
 
 **Status: Viewer substrate (cells, theming, layout) + render path
 (framebuffer/PNG, ANSI, text runs) + headless GPU render path (wgpu-native) +
-source-side local state (SourceState) + canonical CBOR wire encoding
-implemented**
+opt-in platform text shaping (FreeType/HarfBuzz) + source-side local state
+(SourceState) + canonical CBOR wire encoding implemented**
 
 ## Overview
 
@@ -44,9 +44,14 @@ src/
     ansi_render.zig          Grid-based ANSI terminal renderer (TerminalBuffer, SGR)
     demo.zig                 `zig build demo` — renders a counter-like tree to a PNG
     example.zig              Smoke test / usage example
+    text_stack.zig           TextStack interface: CanonicalStack (bitmap font, unchanged
+                              behavior) + PlatformStack (FreeType+HarfBuzz, opt-in),
+                              shaped-line cache, subpixel variants
+    ft_hb.zig                Runtime-loaded (dlopen) bindings to system FreeType/HarfBuzz
     gpu/                     Headless GPU render path (phase 4, 2026-07-07)
       scene.zig               Typed primitive scene (rects/glyphs, layers, clip rects)
-      atlas.zig               Alpha-only glyph atlas, shelf-packed from font.zig
+      atlas.zig               Alpha-only glyph atlas, shelf-packed from font.zig +
+                               dynamically grown for platform-shaping glyphs
       wgpu_native.zig         Runtime-loaded (dlopen) bindings to vendored wgpu-native
       wgpu_renderer.zig       Instance/adapter/device → 2 pipelines → offscreen texture → readback
       demo.zig                `zig build gpu-demo` — same demo tree, rendered via wgpu
@@ -567,19 +572,257 @@ target (`viewer.zig`, not `gpu/`):
 
 ### Deferred
 
-- **Platform text shaping** (FreeType/HarfBuzz, kerning, ligatures,
-  non-Latin scripts, East-Asian width) — explicitly out of scope for this
-  phase; the bitmap font covers printable ASCII only, same as the CPU path.
-- **Subpixel-positioned glyph variants** (up to 16 per glyph, per the Zed
-  research notes) — `atlas.Key.variant` exists for this but is always `0`;
-  arrives with platform shaping, since the bitmap font has no such notion.
+- **Platform text shaping** — implemented as of 2026-07-07; see the
+  "Text Stack" section below. What's *still* deferred within it: kerning
+  pair fallback for the canonical stack, full BiDi/script itemization
+  before shaping (HarfBuzz's `hb_buffer_guess_segment_properties` handles
+  the common single-script case only), a resizable GPU atlas texture (the
+  512×512 texture from GPU phase 4 is reused as-is — see that section
+  below), and a real re-wrap pass using platform per-line advances (word
+  wrap itself still always uses the canonical monospace column count as
+  an approximation, even in platform mode).
 - **SDF rounded corners** — `RectPrimitive.corner_radius` is a stub field;
   the shader ignores it (plain rectangles only).
 - **A windowed surface** — this is a headless/offscreen-only renderer
   (readback via `copyTextureToBuffer`); no `wgpuSurface*` calls anywhere.
 - **RGB-subpixel (ClearType-style) rendering** — a config knob the Zed
-  notes mention for standard-DPI displays; not applicable without platform
-  shaping either.
+  notes mention for standard-DPI displays; not implemented (only the 4
+  quarter-pixel x-offset variants from the design decision are).
+
+## Text Stack (platform text shaping, opt-in, 2026-07-07)
+
+Implements `specs/design-decisions.md` → "Text metrics & shaping: hybrid
+canonical/platform" and the architecture brief in
+`specs/research/text-rendering-zed.org`: the embedded bitmap font
+(`font.zig`) stays the default and the conformance basis forever; a viewer
+may opt into FreeType + HarfBuzz for native-quality glyphs, and must declare
+which stack is active via `EnvInfo.text_metrics` so apps/proxies know
+whether their own canonical measurement matches viewer geometry.
+
+### `TextStack` interface (`viewer/text_stack.zig`)
+
+One vtable-of-function-pointers type (mirrors `Viewer.MessageHandler`'s
+style, not a comptime generic, so layout/paint/scene code can hold a single
+`*const TextStack` regardless of which concrete stack backs it):
+
+```
+TextStack
+  .measureLine(text, opts)              -> LineMetrics{width, line_height}
+  .shapeLine(allocator, text, opts)     -> []ShapedGlyph  (positioned, cluster-mapped)
+  .rasterizeGlyph(allocator, glyph_id, opts, variant) -> RasterizedGlyph (alpha-only bitmap)
+```
+
+Two implementations:
+
+- **`CanonicalStack`** wraps `font.zig`/`layout.zig`'s pre-existing
+  module-level functions (`textWidth`, `wrapTextWithOffsets`, `scaleFor`,
+  `LINE_HEIGHT`, `font.glyph`) with **zero behavior change** — every
+  existing call site that used those functions directly still does, byte
+  for byte; `CanonicalStack` is an alternate entry point for callers that
+  want to go through the `TextStack` interface (new code, tests), not a
+  reimplementation. `glyph_id` is just the Unicode scalar value, so
+  `shapeLine`/`rasterizeGlyph` agree on identity without a lookup table.
+  Stateless; `text_stack.canonical()` returns a shared singleton instance.
+- **`PlatformStack`** shapes via HarfBuzz and rasterizes via FreeType,
+  bound together through `hb-ft.h`'s `hb_ft_font_create_referenced` (an
+  `hb_font_t` wired straight to an `FT_Face` — no hand-rolled
+  `hb_font_funcs_t` callback table needed). One `FT_Face`/`hb_font_t` pair,
+  resized in place per request via `FT_Set_Pixel_Sizes` (this viewer has no
+  concurrency to speak of — see the general concurrency notes elsewhere in
+  this file — so one face suffices instead of a pool keyed by size).
+
+### dlopen bindings (`viewer/ft_hb.zig`)
+
+Same two-part pattern as `gpu/wgpu_native.zig` (see that file's doc comment
+for the full rationale), applied to two libraries:
+
+1. **Types via `@cImport`** of the real system headers (`ft2build.h` +
+   `freetype/freetype.h`, `hb.h` + `hb-ft.h`) — correct struct layouts for
+   free (`FT_GlyphSlotRec`'s bitmap/bearing fields, `hb_glyph_info_t`/
+   `hb_glyph_position_t`). Unlike wgpu-native's vendored headers, FreeType/
+   HarfBuzz's are *not* vendored — `build.zig`'s `discoverIncludePath`
+   resolves them from `VIEWPORT_FREETYPE_INCLUDE`/`VIEWPORT_HARFBUZZ_INCLUDE`
+   env vars first, then common system locations
+   (`/usr/include/freetype2`, `/usr/include/harfbuzz`, ...). A system with
+   neither dev package installed can't compile this file — same constraint
+   every other `@cImport`-based binding in this codebase has.
+2. **Functions via `std.DynLib`** (runtime dlopen), not linked at build
+   time — `zig build`/`zig build test` never depend on
+   `libfreetype.so.6`/`libharfbuzz.so.0` existing. Only constructing a
+   `PlatformStack` does, and unavailability fails the same documented way
+   GPU init does: `Freetype.load()`/`Harfbuzz.load()` return
+   `error.LibraryNotFound`/`error.MissingSymbol`, never a crash. FT/HB
+   symbol names don't share wgpu's one mechanical case-prefix rule, so
+   `ft_hb.zig` uses an explicit `symbol_names` table (field name -> C
+   symbol) per library instead of `wgpu_native.zig`'s comptime name
+   derivation.
+
+Sonames are the system-conventional ones (`libfreetype.so.6`,
+`libharfbuzz.so.0`), resolved via the normal runtime linker search path
+(`std.DynLib.open` consults `LD_LIBRARY_PATH`/`ld.so.cache`/`DT_RUNPATH`) —
+no absolute path hardcoded, unlike wgpu-native's vendored `.so`.
+
+### Font discovery
+
+`PlatformStack.init(allocator, font_path_override)` resolves a font file in
+this order: `font_path_override` (if given and it exists) → `VIEWPORT_FONT`
+env var (if set and it exists) → a default search list (DejaVu Sans,
+Liberation Sans, Noto Sans, at their common Linux distro paths) → 
+`error.FontNotFound`. `VIEWPORT_FONT` is what lets this sandbox's Guix
+recipe (below) point at a Guix-native font without touching any code.
+
+### Shaped-line cache
+
+Keyed by `(content, font-size, bold, italic)` — an exact-match key over
+owned copies (the map key's `content` is a dupe, not a borrow of the
+caller's string, since callers commonly pass arena-scoped or transient
+slices). **Invalidated never**: every entry is immutable once shaped (the
+same input always shapes to the same output for a fixed font+size+style —
+nothing to invalidate). **Growth: unbounded**, not LRU — chosen because the
+expected working set (every distinct line of text visible across an app's
+lifetime) is small at TUI scale, and an LRU would need every `measureLine`/
+`shapeLine` call site to thread a recency signal through for an
+eviction concern that doesn't matter at this scale. `LineCache.reset()`
+is an escape hatch for a host that wants to reclaim memory periodically
+(e.g. after a very long session with unique streaming text) — nothing in
+this codebase calls it today. `measureLine` on the platform stack reuses
+`shapeLine` under the hood (summing glyph advances), so repeated
+measurement of the same line after the first shape is a cache hit, not a
+re-shape.
+
+### Subpixel variants
+
+`text_stack.SubpixelVariant` quantizes a glyph's fractional pen-position
+x-offset to one of 4 steps (0, ¼, ½, ¾ px — `forX(x)` does the
+quantization). The canonical stack only ever rasterizes `.none`: the
+embedded bitmap font has no antialiasing to vary by fractional position, so
+a subpixel offset would be indistinguishable from `.none` — pinning it
+avoids wasting atlas slots on identical bitmaps. The platform stack applies
+the offset via `FT_Set_Transform` (a pure horizontal translation in 26.6
+fixed point) immediately before `FT_Load_Glyph`/`FT_Render_Glyph`, then
+clears the transform — this shifts *only* the rendered phase, not the
+shaped advance (which already came from HarfBuzz and is unaffected).
+
+`gpu/atlas.zig`'s `Key.variant: u8` byte (present since GPU phase 4,
+previously always `0`) now carries a real `SubpixelVariant` value for
+platform glyphs via the new `Key.forGlyphId(glyph_id, variant)` constructor
+— distinguished from `Key.make`'s codepoint keys by a `len = 5` sentinel
+(one more than any single UTF-8 codepoint's byte length can produce), so
+the two key spaces never collide even if a glyph id happens to numerically
+match a codepoint. `Atlas.insertGlyph` (new) grows the atlas dynamically
+(realloc + shift, height-only growth) as new `(glyph_id, variant)` pairs are
+encountered — unlike `Atlas.build`'s upfront pack of the whole static ASCII
+set — and is idempotent, so re-"inserting" an already-cached glyph every
+frame (the common case) is a hash lookup, not a re-blit.
+
+### Wiring: `Viewer.setTextStack`
+
+```zig
+try viewer.setTextStack(.platform, null); // null = default font discovery
+// ... or: try viewer.setTextStack(.platform, "/path/to/font.ttf");
+try viewer.setTextStack(.canonical, null); // back to the default, always succeeds
+```
+
+- **`LayoutEngine.text_stack: ?*const TextStack`** (new field, default
+  `null`): `measure()`'s `.text`/`.input` branches check it and call
+  `measureTextBlockWithStack`/`stack.measureLine` instead of
+  `measureTextBlock`/`textWidth` when set — `null` means the exact
+  pre-existing canonical call, unchanged. Word-wrap itself (which
+  characters land on which line) still always uses the canonical
+  monospace-column approximation in both modes — only the *measured width*
+  of each already-wrapped line differs; see "Deferred" above for the
+  full-platform-rewrap follow-up this defers.
+- **CPU paint (`paint.zig`)**: `paint.Ctx.text_stack` (new field);
+  `paint()` is unchanged (`paintWithStack(..., null)`), `paintWithStack()`
+  is the stack-aware entry point `Viewer.ensureFramebuffer` now calls.
+  `paintText` branches per-run/per-line to `drawTextThroughStack` (shape +
+  rasterize + `Framebuffer.drawGlyphBitmap`, the new alpha-bitmap blit
+  helper — the platform-mode counterpart to `drawText`'s ink-pixel blit)
+  when a stack is set.
+- **GPU scene (`gpu/scene.zig`)**: `Builder.text_stack` (new field);
+  `buildScene()` is unchanged (`buildSceneWithStack(..., null)`), which
+  `Viewer.ensureGpuFramebuffer` now calls, passing its atlas as `*Atlas`
+  (mutable — needed for `insertGlyph`) instead of the old `*const Atlas`.
+  `buildGlyphRunPlatform` shapes, rasterizes, inserts into the atlas, and
+  emits a `GlyphPrimitive`. After a platform-mode scene build,
+  `Renderer.reuploadAtlas()` (new) re-uploads the CPU-side atlas pixels to
+  the GPU texture via `queueWriteTexture` — cheap (no allocation, no
+  pipeline rebuild) as long as the atlas stays within the fixed 512×512
+  texture `Renderer.init` created; it `std.debug.assert`s rather than
+  silently truncating if `insertGlyph` ever grows past that (see
+  "Deferred": a resizable atlas texture is future work, not needed for the
+  glyph counts this viewer renders today).
+- **`EnvInfo.text_metrics: ?core.types.TextMetrics`** (new, additive field
+  — mirrors the TS reference's `EnvInfo.textMetrics`): `null`/absent means
+  canonical, matching pre-existing wire behavior for any viewer/message
+  that never sets it. `Viewer.textMetrics()` reports which stack is
+  active; `Viewer.envInfoWithTextMetrics()` returns `self.env` (or a
+  default) with `text_metrics` filled in.
+- **Error surface**: `setTextStack(.platform)` returns
+  `error.PlatformUnavailable` (added to `ViewerError`) on dlopen/font
+  failure. Unlike `error.GpuUnavailable`, this is **not latched** — the
+  viewer simply keeps whatever stack it already had, and a later
+  `setTextStack(.platform)` call (e.g. after the caller sets
+  `VIEWPORT_FONT`) may succeed; there's no expensive repeated-probe cost to
+  guard against the way there is for GPU adapter enumeration.
+
+### Tests
+
+- **Canonical goldens are untouched.** `CanonicalStack`/`measureTextBlockWithStack`/
+  the `text_stack == null` branches in layout/paint/scene are additional
+  code paths, not replacements — every pre-existing call site keeps calling
+  the original functions when no stack is set, and the full existing test
+  suite (including `paint.zig`'s "paint golden hash" byte-checksum test and
+  `viewer/golden_pixels.zig`'s cross-implementation RGBA comparison) passes
+  unchanged.
+- **Platform tests skip cleanly when unavailable**: every `PlatformStack`-
+  dependent test calls `PlatformStack.init` (or `Viewer.setTextStack(.platform, ...)`)
+  and returns `error.SkipZigTest` on failure, mirroring the GPU tests'
+  pattern exactly. No golden-hash assertions on platform output (by
+  design — antialiased glyph bitmaps are font/FreeType-version/hinting-
+  dependent, not meant to be byte-reproducible across machines); instead:
+  shaping produces monotonic non-negative advances, the shaped-line cache's
+  `count()` proves a repeat shape is a hit not a re-shape, the atlas gets
+  distinct regions per subpixel variant, a platform-mode paint smoke test
+  asserts nonzero summed coverage in the framebuffer after rendering real
+  text, and an `EnvInfo` test asserts `text_metrics` reports correctly in
+  both modes.
+
+### Running platform-shaping tests locally (this sandbox)
+
+Same underlying issue as the GPU section above: this sandbox's Zig
+toolchain is Guix (glibc 2.41); the system's `/usr/lib/libfreetype.so.6`/
+`libharfbuzz.so.0` are Arch (glibc 2.43). `zig build test` **always
+passes** either way — without a working FT/HB + font combination, every
+`PlatformStack`-dependent test reports `error.SkipZigTest` rather than
+crashing (confirmed: plain `zig build test` here compiles against the
+system headers fine, since `@cImport` only needs the headers, but
+`PlatformStack.init`'s dlopen fails cleanly at runtime). To actually
+*execute* the platform-shaping tests (not skip them), get Guix-native
+FreeType, HarfBuzz, and a font, and point both the compiler's include
+search and the runtime linker at them:
+
+```sh
+FT=$(guix build freetype | tail -1)
+HB=$(guix build harfbuzz | tail -1)
+FONT_DIR=$(guix build font-dejavu | tail -1)
+GCC_LIB=$(guix build gcc-toolchain | grep -v -e -debug -e -static | tail -1)/lib   # libgcc_s.so.1, same reasoning as the GPU recipe
+
+VIEWPORT_FREETYPE_INCLUDE="$FT/include/freetype2" \
+VIEWPORT_HARFBUZZ_INCLUDE="$HB/include/harfbuzz" \
+LD_LIBRARY_PATH="$GCC_LIB:$FT/lib:$HB/lib" \
+VIEWPORT_FONT="$FONT_DIR/share/fonts/truetype/DejaVuSans.ttf" \
+  zig build test        # 214 passed, 7 skipped (only the GPU-hardware skips remain)
+```
+
+Verified on this machine: without the recipe, `zig build test` reports 207
+passed / 14 skipped (7 GPU + 7 platform-text skips, on top of the 188/7
+baseline from before this feature). With the recipe above, 214 passed / 7
+skipped — every platform-text test actually ran against real FreeType 2.13.3
++ HarfBuzz 11.4.4 + DejaVu Sans, zero leaks, zero failures. A normal
+single-glibc Linux system needs none of this — plain `zig build test` there
+should exercise the platform path directly as long as `libfreetype.so.6`/
+`libharfbuzz.so.0` and a font are installed.
 
 ## Canonical CBOR Encoding (2026-07-07)
 

@@ -1,8 +1,46 @@
 const std = @import("std");
 
+/// FreeType/HarfBuzz include-path discovery for `viewer/ft_hb.zig`'s
+/// `@cImport` (types only — the libraries themselves are dlopen'd at
+/// runtime, never linked here; see that file's doc comment). Unlike
+/// wgpu-native, these headers are *not* vendored — they come from whatever
+/// FreeType2/HarfBuzz development package is on the machine. Resolution
+/// order:
+///
+///   1. `VIEWPORT_FREETYPE_INCLUDE`/`VIEWPORT_HARFBUZZ_INCLUDE` env vars —
+///      explicit override, e.g. this repo's Guix sandbox recipe
+///      (`guix build freetype harfbuzz`, see zig/CLAUDE.md's text-stack
+///      section) where the system's headers are a different glibc's.
+///   2. Common system locations, tried in order; the first that exists on
+///      disk wins.
+///   3. If none exist, falls back to the first candidate anyway — a
+///      missing header only breaks the build if something actually
+///      `@cImport`s it (`ft_hb.zig`/`text_stack.zig`, referenced from
+///      `main.zig`), matching the existing "opt-in" contract: a system with
+///      no FreeType/HarfBuzz *development* headers at all cannot compile
+///      the platform text stack, same as it cannot compile any other
+///      @cImport-based binding in this codebase without its headers.
+fn discoverIncludePath(b: *std.Build, env_var: []const u8, candidates: []const []const u8) []const u8 {
+    if (std.process.getEnvVarOwned(b.allocator, env_var) catch null) |p| return p;
+    for (candidates) |c| {
+        std.fs.accessAbsolute(c, .{}) catch continue;
+        return c;
+    }
+    return candidates[0];
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const freetype_include = discoverIncludePath(b, "VIEWPORT_FREETYPE_INCLUDE", &.{
+        "/usr/include/freetype2",
+        "/usr/local/include/freetype2",
+    });
+    const harfbuzz_include = discoverIncludePath(b, "VIEWPORT_HARFBUZZ_INCLUDE", &.{
+        "/usr/include/harfbuzz",
+        "/usr/local/include/harfbuzz",
+    });
 
     // ── Shared module for downstream consumers ──────────────────────
 
@@ -10,7 +48,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true, // needed by gpu/wgpu_native.zig's @cImport + std.DynLib (dlopen)
+        .link_libc = true, // needed by gpu/wgpu_native.zig and viewer/ft_hb.zig's @cImport + std.DynLib (dlopen)
     });
 
     // wgpu-native's C headers (vendored — see vendor/wgpu-native/VERSION.md)
@@ -20,6 +58,11 @@ pub fn build(b: *std.Build) void {
     // doc comment and zig/CLAUDE.md's GPU section).
     viewport_mod.addIncludePath(b.path("vendor/wgpu-native/include"));
     viewport_mod.addIncludePath(b.path("vendor/wgpu-native/include/webgpu"));
+
+    // FreeType/HarfBuzz headers (system, not vendored — see
+    // discoverIncludePath's doc comment); same dlopen-at-runtime pattern.
+    viewport_mod.addIncludePath(.{ .cwd_relative = freetype_include });
+    viewport_mod.addIncludePath(.{ .cwd_relative = harfbuzz_include });
 
     const wgpu_opts = b.addOptions();
     wgpu_opts.addOption([]const u8, "lib_path", b.pathFromRoot("vendor/wgpu-native/lib/libwgpu_native.so"));
@@ -56,6 +99,8 @@ pub fn build(b: *std.Build) void {
     test_mod.addIncludePath(b.path("vendor/wgpu-native/include"));
     test_mod.addIncludePath(b.path("vendor/wgpu-native/include/webgpu"));
     test_mod.addOptions("wgpu_paths", wgpu_opts);
+    test_mod.addIncludePath(.{ .cwd_relative = freetype_include });
+    test_mod.addIncludePath(.{ .cwd_relative = harfbuzz_include });
 
     const t = b.addTest(.{
         .root_module = test_mod,
