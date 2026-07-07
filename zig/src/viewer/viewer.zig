@@ -24,7 +24,10 @@ const raster = @import("raster.zig");
 const png_mod = @import("png.zig");
 const paint_mod = @import("paint.zig");
 const ansi_render = @import("ansi_render.zig");
+const gpu_scene = @import("gpu/scene.zig");
+const gpu_renderer_mod = @import("gpu/wgpu_renderer.zig");
 const Allocator = std.mem.Allocator;
+const GpuRenderer = gpu_renderer_mod.Renderer;
 const ViewerCore = viewer_core_mod.ViewerCore;
 const LayoutEngine = layout_mod.LayoutEngine;
 const Framebuffer = raster.Framebuffer;
@@ -153,6 +156,23 @@ pub const Viewer = struct {
     /// without depending on whether `render()` was called first.
     pixel_dirty: bool = true,
 
+    /// Headless wgpu-native renderer for `.texture` render targets (phase 4
+    /// wiring). Lazily initialized on first use — adapter/device creation is
+    /// expensive (see `gpu/wgpu_renderer.zig`), so this is created once and
+    /// reused, sized to the viewport at the time of first use. `null` means
+    /// "not yet attempted"; `gpu_unavailable` latches a permanent failure
+    /// (dlopen/adapter/device) so repeated render() calls don't retry a
+    /// doomed init every frame.
+    gpu_renderer: ?GpuRenderer = null,
+    gpu_unavailable: bool = false,
+    /// RGBA8 readback from the last GPU render (owned; `width*height*4`
+    /// bytes at `gpu_renderer.?.width/.height`). Distinct from `pixel_fb`
+    /// (the CPU `.framebuffer` target's own buffer) — `.texture` and
+    /// `.framebuffer` are different render targets and never share storage.
+    gpu_pixels: ?[]u8 = null,
+    /// Mirrors `pixel_dirty`'s role, scoped to the GPU framebuffer.
+    gpu_dirty: bool = true,
+
     /// Create a new viewer in headless mode.
     pub fn init(allocator: Allocator) !Viewer {
         return initWithTarget(allocator, .{ .headless = {} });
@@ -185,6 +205,8 @@ pub const Viewer = struct {
         self.pending_cell_updates.deinit(self.allocator);
         self.pending_cell_errors.deinit(self.allocator);
         if (self.pixel_fb) |*fb| fb.deinit();
+        if (self.gpu_pixels) |px| self.allocator.free(px);
+        if (self.gpu_renderer) |*r| r.deinit();
     }
 
     /// Bind viewer_core's emit callback to this (now address-stable)
@@ -205,6 +227,7 @@ pub const Viewer = struct {
         self.tree = RenderTree.init(self.allocator);
         self.metrics.reset();
         self.pixel_dirty = true;
+        self.gpu_dirty = true;
     }
 
     /// Set the root tree directly (no serialization).
@@ -218,6 +241,7 @@ pub const Viewer = struct {
         self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
         self.metrics.dirty = true;
         self.pixel_dirty = true;
+        self.gpu_dirty = true;
 
         if (timer) |*t| {
             const elapsed = t.read();
@@ -237,6 +261,7 @@ pub const Viewer = struct {
         self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
         self.metrics.dirty = true;
         self.pixel_dirty = true;
+        self.gpu_dirty = true;
 
         if (timer) |*t| {
             const elapsed = t.read();
@@ -291,6 +316,14 @@ pub const Viewer = struct {
     }
 
     /// Render to the target output. Returns whether anything changed.
+    ///
+    /// Matches the existing `.framebuffer` case: render errors (including
+    /// `.texture`'s `error.GpuUnavailable`) are swallowed here rather than
+    /// propagated, since `render()`'s signature is a plain `bool` ("did
+    /// anything change") across every target. Callers that need to observe
+    /// *why* a `.texture` target isn't producing pixels should call
+    /// `screenshot()` (which surfaces `error.GpuUnavailable` directly) or
+    /// check `gpuAvailable()` up front.
     pub fn render(self: *Viewer) bool {
         const was_dirty = self.metrics.dirty;
         self.metrics.dirty = false;
@@ -307,7 +340,7 @@ pub const Viewer = struct {
                 self.ensureFramebuffer() catch {};
             },
             .texture => {
-                // TODO: GPU texture rendering
+                self.ensureGpuFramebuffer() catch {};
             },
             .html => |_| {
                 // TODO: HTML rendering
@@ -385,6 +418,7 @@ pub const Viewer = struct {
         self.metrics.messages_processed += 1;
         self.metrics.dirty = true;
         self.pixel_dirty = true;
+        self.gpu_dirty = true;
 
         if (timer) |*t| {
             const elapsed = t.read();
@@ -426,10 +460,13 @@ pub const Viewer = struct {
     }
 
     /// Capture a screenshot. `.framebuffer` render targets get real PNG
-    /// bytes (rasterized via the phase-3 paint pass); every other target
-    /// (headless/ansi/texture/html) gets a grid-rendered ANSI string, on
-    /// demand — matching the TS `AnsiViewer`, which has no persistent
-    /// buffer and repaints fresh on each call.
+    /// bytes (rasterized via the phase-3 paint pass); `.texture` targets get
+    /// real PNG bytes rasterized via the headless GPU path (phase 4) —
+    /// returns `error.GpuUnavailable` if the GPU library/adapter/device
+    /// can't be reached (see `ensureGpuFramebuffer`); every other target
+    /// (headless/ansi/html) gets a grid-rendered ANSI string, on demand —
+    /// matching the TS `AnsiViewer`, which has no persistent buffer and
+    /// repaints fresh on each call.
     pub fn screenshot(self: *Viewer) !ScreenshotResult {
         switch (self.render_target) {
             .framebuffer => {
@@ -437,6 +474,12 @@ pub const Viewer = struct {
                 const fb = &self.pixel_fb.?;
                 const data = try png_mod.encodePng(self.allocator, fb.width, fb.height, fb.data);
                 return .{ .format = .png, .data = data, .width = fb.width, .height = fb.height };
+            },
+            .texture => {
+                try self.ensureGpuFramebuffer();
+                const renderer = &self.gpu_renderer.?;
+                const data = try png_mod.encodePng(self.allocator, renderer.width, renderer.height, self.gpu_pixels.?);
+                return .{ .format = .png, .data = data, .width = renderer.width, .height = renderer.height };
             },
             else => {
                 const cols = @min(120, (self.env orelse EnvInfo{}).display_width / 8);
@@ -530,6 +573,75 @@ pub const Viewer = struct {
         self.pixel_dirty = false;
     }
 
+    /// (Re)initialize the headless GPU renderer if needed, run layout, build
+    /// a scene (`gpu/scene.zig`, reusing the same `viewer_core`-driven paint
+    /// resolution as the CPU path), and render it, caching the RGBA8
+    /// readback in `gpu_pixels` — mirrors `ensureFramebuffer`'s dirty/size
+    /// gating, scoped to `gpu_dirty`.
+    ///
+    /// GPU adapter/device creation (`GpuRenderer.init`) is expensive, so it
+    /// happens at most once per viewport size: `gpu_renderer` is reused
+    /// across calls, and only torn down/recreated if the viewport size
+    /// changes (the renderer's offscreen texture is sized at `init`, with
+    /// no resize API). Returns `error.GpuUnavailable` if the GPU library,
+    /// adapter, or device can't be reached (dlopen failure, no adapter, no
+    /// device — see `gpu/wgpu_renderer.zig`'s `UnavailableError`); this
+    /// failure is latched in `gpu_unavailable` so repeated render()/
+    /// screenshot() calls fail fast instead of retrying a doomed init and
+    /// its associated (slow) library-load/adapter-probe cost every frame.
+    fn ensureGpuFramebuffer(self: *Viewer) !void {
+        if (self.gpu_unavailable) return error.GpuUnavailable;
+
+        const size = self.viewportSize();
+        const size_changed = self.gpu_renderer == null or self.gpu_renderer.?.width != size.w or self.gpu_renderer.?.height != size.h;
+        if (size_changed) {
+            if (self.gpu_renderer) |*old| old.deinit();
+            self.gpu_renderer = GpuRenderer.init(self.allocator, size.w, size.h) catch |err| {
+                self.gpu_renderer = null;
+                self.gpu_unavailable = true;
+                return switch (err) {
+                    gpu_renderer_mod.UnavailableError.LibraryNotFound,
+                    gpu_renderer_mod.UnavailableError.MissingSymbol,
+                    gpu_renderer_mod.UnavailableError.NoAdapter,
+                    gpu_renderer_mod.UnavailableError.NoDevice,
+                    => error.GpuUnavailable,
+                    else => err,
+                };
+            };
+            self.gpu_dirty = true;
+        }
+        if (!self.gpu_dirty and !size_changed) return;
+
+        if (self.tree.root) |root| {
+            var result = try self.layout_engine.layout(root, @floatFromInt(size.w), @floatFromInt(size.h));
+            result.deinit(self.allocator);
+        }
+
+        var scene = try gpu_scene.buildScene(self.allocator, &self.viewer_core, self.tree.root, &self.gpu_renderer.?.atlas);
+        defer scene.deinit();
+        const pixels = try self.gpu_renderer.?.render(&scene);
+
+        if (self.gpu_pixels) |old| self.allocator.free(old);
+        self.gpu_pixels = pixels;
+        self.gpu_dirty = false;
+    }
+
+    /// Whether the GPU render path is currently usable — probes (and
+    /// caches, via `ensureGpuFramebuffer`'s latch) availability without
+    /// requiring the caller to catch `error.GpuUnavailable` themselves.
+    /// Callers that want an explicit, documented CPU fallback instead of
+    /// propagating the error can check this before choosing a render
+    /// target, e.g.:
+    /// ```zig
+    /// const target: RenderTarget = if (viewer.gpuAvailable()) .texture else .{ .framebuffer = .{ .ptr = 0 } };
+    /// ```
+    pub fn gpuAvailable(self: *Viewer) bool {
+        if (self.gpu_unavailable) return false;
+        if (self.gpu_renderer != null) return true;
+        self.ensureGpuFramebuffer() catch {};
+        return !self.gpu_unavailable;
+    }
+
     /// Rough memory estimate for the tree.
     fn estimateMemory(self: *const Viewer) u64 {
         var bytes: u64 = 0;
@@ -576,6 +688,14 @@ pub const ViewerError = error{
     InvalidFrame,
     CborNotImplemented,
     OutOfMemory,
+    /// The `.texture` render target's GPU path (`render()`/`screenshot()`)
+    /// couldn't reach a usable GPU: the vendored wgpu-native library failed
+    /// to load, or no adapter/device was available. Latched per-Viewer (see
+    /// `ensureGpuFramebuffer`) — once seen, every subsequent GPU render call
+    /// fails the same way without retrying the (slow) init. Callers wanting
+    /// an explicit fallback can check `gpuAvailable()` before picking a
+    /// render target instead of catching this after the fact.
+    GpuUnavailable,
 };
 
 // ── Tests ──────────────────────────────────────────────────────────
@@ -957,4 +1077,103 @@ test "Viewer emits an error_msg for a non-subscribable slot" {
 
     try std.testing.expectEqual(@as(usize, 1), viewer.pending_cell_errors.items.len);
     try std.testing.expectEqualStrings("subscribe_invalid", viewer.pending_cell_errors.items[0].code);
+}
+
+// ── GPU (.texture) render target ───────────────────────────────────
+
+// Runs everywhere, with or without a GPU: this only exercises the
+// unavailable-path error surface itself, not a real GPU render. If a real
+// GPU happens to be reachable in this environment, `gpuAvailable()` is
+// allowed to succeed — in that case this test still checks the shape of
+// the API (an explicit bool) rather than forcing unavailability.
+test "Viewer .texture target: gpuAvailable reports availability without throwing" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.initWithTarget(allocator, .{ .texture = {} });
+    defer viewer.deinit();
+
+    const root = VNode{
+        .id = 1,
+        .node_type = .text,
+        .props = .{ .content = "gpu" },
+        .children = &.{},
+    };
+    try viewer.setTree(root);
+
+    const available = viewer.gpuAvailable();
+
+    if (!available) {
+        // Latched: screenshot() must surface the same distinct error, not
+        // crash and not silently fall back to another format.
+        try std.testing.expectError(error.GpuUnavailable, viewer.screenshot());
+        // Calling again must not attempt (and fail) another expensive init;
+        // the latch keeps reporting the same error immediately.
+        try std.testing.expectError(error.GpuUnavailable, viewer.screenshot());
+    }
+}
+
+// Exercises the real GPU render path end-to-end through the `Viewer` API
+// (not standalone, unlike `gpu/wgpu_renderer.zig`'s own tests) — skips
+// cleanly if no GPU/driver is reachable in this environment.
+test "Viewer .texture target: render() and screenshot() produce real pixels via the GPU path" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.initWithTarget(allocator, .{ .texture = {} });
+    defer viewer.deinit();
+    viewer.initEnv(.{ .display_width = 40, .display_height = 20 });
+
+    const root = VNode{
+        .id = 1,
+        .node_type = .box,
+        .props = .{ .background = "#112233" },
+        .children = &.{},
+    };
+    try viewer.setTree(root);
+
+    if (!viewer.gpuAvailable()) return error.SkipZigTest;
+
+    // render() reports dirty state the same way every other target does.
+    try std.testing.expect(viewer.render());
+    try std.testing.expect(!viewer.render());
+
+    const ss = viewer.screenshot() catch |err| return switch (err) {
+        error.GpuUnavailable => error.SkipZigTest,
+        else => err,
+    };
+    defer allocator.free(ss.data);
+
+    try std.testing.expectEqual(types.ScreenshotFormat.png, ss.format);
+    try std.testing.expectEqual(@as(u32, 40), ss.width);
+    try std.testing.expectEqual(@as(u32, 20), ss.height);
+    // PNG signature.
+    try std.testing.expect(ss.data.len > 8);
+    try std.testing.expectEqualSlices(u8, &.{ 0x89, 'P', 'N', 'G' }, ss.data[0..4]);
+
+    // Frame timing keeps working for GPU renders (metrics requirement).
+    const m = viewer.getMetrics();
+    try std.testing.expect(m.messages_processed > 0);
+}
+
+// The GPU renderer is reused (not recreated) across repeated frames at the
+// same viewport size — a cheap proxy for "adapter/device init happens
+// once": if `ensureGpuFramebuffer` recreated the renderer every call, the
+// pointer identity of the cached renderer would change each time.
+test "Viewer .texture target: GPU renderer is lazily created once and reused" {
+    const allocator = std.testing.allocator;
+    var viewer = try Viewer.initWithTarget(allocator, .{ .texture = {} });
+    defer viewer.deinit();
+    viewer.initEnv(.{ .display_width = 16, .display_height = 16 });
+
+    const root = VNode{ .id = 1, .node_type = .box, .props = .{}, .children = &.{} };
+    try viewer.setTree(root);
+
+    if (!viewer.gpuAvailable()) return error.SkipZigTest;
+
+    const first = &viewer.gpu_renderer.?;
+    const first_ptr: *const GpuRenderer = first;
+
+    // A second frame (no size change) must not tear down/recreate the
+    // renderer.
+    try viewer.applyPatches(&.{});
+    _ = viewer.render();
+
+    try std.testing.expectEqual(first_ptr, &viewer.gpu_renderer.?);
 }

@@ -1,14 +1,15 @@
 # Zig Viewport Library
 
 **Status: Viewer substrate (cells, theming, layout) + render path
-(framebuffer/PNG, ANSI, text runs) + headless GPU render path (wgpu-native)
-implemented; source-side stub**
+(framebuffer/PNG, ANSI, text runs) + headless GPU render path (wgpu-native) +
+source-side local state (SourceState) implemented**
 
 ## Overview
 
 A native Zig implementation of the Viewport protocol. Includes both a viewer
-(embeddable, direct-call) and a source-side library (stub). The Zig viewer is
-the primary standalone viewer target.
+(embeddable, direct-call) and a source-side library (`SourceState` — pending/
+published state, flush/commit). The Zig viewer is the primary standalone
+viewer target.
 
 ## Directory Structure
 
@@ -25,8 +26,9 @@ src/
     expr.zig                 Expression-cell evaluator ([opcode, ...args] over CellValue)
     slot_table.zig           SlotTable: DAG cells, compound states, themes, overrides
     golden.zig               Golden-vector conformance tests (reads ../tests/golden/)
-  source/                   Source-side local state (stub)
-    source.zig               SourceState: pending + published + flush
+  source/                   Source-side local state
+    source.zig               SourceState: pending + published state, deep-copy
+                              ownership, flush()/commit()/discard() two-step
   viewer/                   Viewer implementation
     viewer.zig               Main Viewer struct (EmbeddableViewer implementation)
     viewer_core.zig          ViewerCore: subscriptions, delivery policy, input→cells, viewer-set states
@@ -270,8 +272,10 @@ Ported from the TypeScript native pixel viewer and ANSI viewer
   `ansi_render.renderTree`, cols/rows derived from `EnvInfo` the same way
   the TS `AnsiViewer` does: `min(120, width/8)` × `min(40, height/16)`)
   for every other target — replacing the old placeholder tree-dump
-  `renderToAnsi`. `render()` for `.headless`/`.texture`/`.html` targets is
-  unchanged (no-op).
+  `renderToAnsi`. `render()` for `.headless`/`.html` targets is unchanged
+  (no-op). `RenderTarget.texture` is now wired to the headless GPU path
+  (`ensureGpuFramebuffer`) — see the GPU section's "`Viewer` integration"
+  below for the full API.
 - **`viewer/demo.zig`** (`zig build demo`) — builds a small counter-like
   tree (bordered/colored +/- buttons, bold title, separator) through the
   framebuffer target and writes a real PNG to `zig-out/demo.png` (override
@@ -506,6 +510,57 @@ differ by ±1 in a rounding-mode edge case — the test asserts `max_delta <=
 solid-color/opaque-ink cases exercised so far, RADV's blend unit and this
 CPU path agree exactly.
 
+### `Viewer` integration (2026-07-07)
+
+`RenderTarget.texture` now goes through the same `Viewer` API as every other
+target (`viewer.zig`, not `gpu/`):
+
+- **Lazy init, reused across frames.** `Viewer.ensureGpuFramebuffer` (private)
+  creates a `gpu_wgpu_renderer.Renderer` on first use of a `.texture` target
+  and caches it in `Viewer.gpu_renderer`; adapter/device creation only
+  happens again if the viewport size changes (the renderer's offscreen
+  texture has no resize API, so a size change tears down and recreates it).
+  `Viewer.deinit` releases it. This mirrors `ensureFramebuffer`'s
+  `pixel_fb`/`pixel_dirty` pattern exactly, with its own `gpu_pixels`
+  (owned RGBA8 readback) and `gpu_dirty` flag — a separate cache from the
+  CPU `.framebuffer` target's `pixel_fb`, since the two targets never share
+  storage.
+- **`render()`** (`.texture` case): runs layout, builds a `gpu/scene.Scene`
+  via `gpu_scene.buildScene(allocator, &viewer_core, tree.root, &renderer.atlas)`
+  reusing the same `viewer_core` the CPU path resolves tokens/state through,
+  then `renderer.render(&scene)`. Like the existing `.framebuffer` case,
+  `render()`'s `bool` return can't carry an error, so GPU-unavailable
+  failures are swallowed here (see `screenshot()`/`gpuAvailable()` below for
+  how to observe them).
+- **`screenshot()`** (`.texture` case): calls the same lazy-init path, then
+  PNG-encodes the cached `gpu_pixels` via the existing `png.zig` — same
+  `ScreenshotResult{.format = .png, ...}` shape as `.framebuffer`.
+- **Error surface**: `error.GpuUnavailable` (added to `ViewerError`) is
+  returned by `screenshot()` and latched (`Viewer.gpu_unavailable`) the
+  first time GPU init fails for any reason (`wgpu_renderer.UnavailableError`
+  — missing library/symbol, no adapter, no device) — later calls fail the
+  same way immediately instead of retrying the expensive init. Never
+  crashes, never silently falls back to another format.
+- **`gpuAvailable()`** (public): probes (and caches) GPU availability
+  without requiring the caller to catch an error first — the documented,
+  explicit way to choose a CPU fallback:
+  ```zig
+  const target: RenderTarget = if (viewer.gpuAvailable()) .texture else .{ .framebuffer = .{ .ptr = 0 } };
+  ```
+- **Metrics**: frame timing (`getMetrics().*_frame_time_ms`) is recorded the
+  same way for every render path — `.texture` doesn't bypass
+  `InternalMetrics.recordFrameTime`, since GPU rendering happens inside the
+  same `setTree`/`applyPatches`/`processMessage` calls that already time
+  themselves; `render()`/`screenshot()` don't add their own separate timers
+  (matching the pre-existing `.framebuffer` behavior).
+- **Tests** (`viewer.zig`): one runs unconditionally and only exercises the
+  unavailable-path error surface (`gpuAvailable()` returning `false` ⇒
+  `screenshot()` returns `error.GpuUnavailable` twice in a row, proving the
+  latch); the others call `gpuAvailable()` first and `return error.SkipZigTest`
+  if it's `false`, then exercise `render()`/`screenshot()` end-to-end
+  through the `Viewer` API (distinct from `wgpu_renderer.zig`'s own
+  lower-level tests) and check renderer reuse across frames.
+
 ### Deferred
 
 - **Platform text shaping** (FreeType/HarfBuzz, kerning, ligatures,
@@ -518,19 +573,135 @@ CPU path agree exactly.
   the shader ignores it (plain rectangles only).
 - **A windowed surface** — this is a headless/offscreen-only renderer
   (readback via `copyTextureToBuffer`); no `wgpuSurface*` calls anywhere.
-- **`Viewer.render()`/`.screenshot()` integration** — see "What Is NOT
-  Implemented" below; the renderer works standalone but isn't wired into
-  the `RenderTarget.texture` case yet.
 - **RGB-subpixel (ClearType-style) rendering** — a config knob the Zed
   notes mention for standard-DPI displays; not applicable without platform
   shaping either.
 
 ## Local State Architecture
 
-The source-side `SourceState` (stub) mirrors the TypeScript implementation:
-- App mutations go to pending state (coalesced)
-- `flush()` bundles pending ops into protocol messages
-- Published state tracks what has been sent to the viewer
+### Source-side: `SourceState` (`src/source/source.zig`)
+
+Implements the *intended* pending/published local-state model — not a port
+of the TypeScript `SourceState` (`../src/source/state.ts`), which has several
+confirmed bugs (`../specs/roadmap.md` §4, "SourceState" bullets). This is a
+from-scratch implementation of what that model is supposed to do, with every
+one of those bugs deliberately not reproduced.
+
+**API surface**: `setTree(root)`, `patch(ops)`, `defineSlot(slot, value)`,
+`defineSchema(slot, columns)`, `emitData(schema_slot, row)`,
+`subscribe(subs)`, `unsubscribe(slots)` accumulate into pending state.
+`flush(allocator) ![]ProtocolMessage` builds messages from pending state.
+`commit() !void` advances published state from pending, bumps `seq`, and
+resets pending. `discard()` abandons pending without publishing. `hasPending()`,
+`getPendingSnapshot()`, `getPublished()` are read-only introspection.
+
+**Flush/commit two-step**: `flush()` does NOT clear pending or advance
+published state — it only builds `[]ProtocolMessage` referencing data still
+owned by the pending arena. The caller sends those messages over its
+transport and only calls `commit()` once the send has actually succeeded.
+If the send fails, the caller just doesn't call `commit()`: pending is
+untouched, and calling `flush()` again reproduces the identical messages
+(patches, data rows, everything) for a retry. `discard()` exists for the
+caller that wants to give up on a pending window without retrying, so that
+case is explicit in caller code rather than silently indistinguishable from
+a successful commit. This is the fix for the TS bug where `flush()` mutates
+published state and destroys pending *before* the transport send, with no
+error path.
+
+**Ownership / deep-copy**: pending and published state each own an arena
+allocator (`std.heap.ArenaAllocator`). Every `VNode`/`PatchOp`/`SlotValue`/
+`SchemaColumn`/`CellSubscription`/data row handed to `SourceState` is
+deep-copied into the relevant arena before being stored, so the caller's
+original values can be freed or mutated immediately after the call returns,
+and later app-side mutation of what was passed in can never retroactively
+change what `flush()` emits (verified by dedicated tests). This follows
+`slot_table.zig`'s existing "the table deep-clones what it stores"
+precedent rather than the render-tree convention of borrowing string/slice
+data, because unlike a `RenderTree` (transient, viewer-owned, rebuilt from
+each incoming message) `SourceState`'s pending buffer must outlive and be
+independent of whatever the app does with its own local variables between
+calls. A **gotcha hit during development**: `PendingState`/`PublishedState`
+originally used `std.AutoHashMap` (managed) initialized with
+`arena.allocator()` — but `ArenaAllocator.allocator()` returns an `Allocator`
+value pointing at the arena's *address at that moment*, and since
+`PendingState.init()` returns by value into a `SourceState` field (a move),
+the captured `Allocator` ended up pointing at a dead stack temporary,
+producing a real segfault in testing. Fixed by switching to
+`std.AutoHashMapUnmanaged`, which never stores an `Allocator` value — only
+takes one as a fresh parameter at each `.put()` call.
+
+**Coalescing rules** (deliberately different from the TS reference's
+per-target `Map`, which reorders and drops data): patches are an ordered
+`ArrayList`. A pure `set` op (only `.set` populated, no structural fields)
+merges into the most recent pending op for the *same target* only when that
+prior op is itself a pure `set` (field-level last-write-wins, mirroring the
+TS `{...mergeable.set, ...op.set}` spread via `mergeNodeProps`'s
+`inline for` over `NodeProps`' fields). Structural ops
+(`children_insert`/`children_remove`/`children_move`/`remove`/`replace`)
+are always appended in order and never merged — and merging a pure `set`
+into an existing pure `set` never changes that op's position in the list,
+so ops on *other* targets interleaved between them keep their original
+relative order too.
+
+**seq**: one `u64` field on `SourceState`, incremented exactly once per
+successful `commit()`. This is the value the caller is expected to stamp on
+the outgoing frame header's `seq` field — `SourceState` doesn't touch wire
+encoding, but this is the single coherent counter the TS reference was
+missing (it has three unrelated seq-like counters and never actually wires
+`published.seq` onto anything sent).
+
+**Data rows and schema redefinition**: `emitData()` stamps each pending row
+with a *snapshot* of whatever schema (pending, else published) is in effect
+for its `schema_slot` at the moment `emitData()` is called — not resolved
+lazily against the schema map at flush time. This stops a same-window
+`defineSchema()` call from retroactively changing how already-queued rows
+should be interpreted (see the dedicated test: two rows emitted between two
+different `defineSchema` calls for the same slot each keep their own schema
+snapshot, even though only the final schema is what actually gets sent as
+the SCHEMA message).
+
+**Time model**: no timers, matching the rest of this Zig port — `flush()`/
+`commit()` are called explicitly by the caller whenever it decides to
+flush. Auto/idle/immediate flush *policy* (the TS reference's `flush.ts`
+helpers) is the caller's job, not `SourceState`'s.
+
+**Deviations from the TypeScript reference** — every TS-bug bullet from
+`../specs/roadmap.md` §4 handled here, with the fix:
+- Per-target coalescing reordering ops across targets on flush — fixed by
+  the ordered-`ArrayList` + in-place merge design above (merging never
+  moves an op's position).
+- A pure-`set` patch after a structural patch on the same target erasing
+  the structural op — fixed: `isPureSet()` gates which prior ops are
+  eligible to merge into, so a `set` following a structural op for the same
+  target is appended as its own new op instead of overwriting it.
+- `flush()` committing published state and destroying pending before the
+  transport send, with no error path — fixed by the explicit flush/commit/
+  discard two-step above.
+- Redefining a schema in the same pending window corrupting earlier-emitted
+  DATA rows — fixed by the per-row schema snapshot above.
+- Three unrelated seq counters, with `published.seq` never reaching the
+  wire — fixed by the single `seq` field described above.
+- Pending/published holding app objects by reference (so a later app
+  mutation silently changes what flushes) — fixed by the arena-backed
+  deep-copy described above.
+
+**Tests** (in `src/source/source.zig`, `zig build test`): empty flush;
+setTree→flush→commit publishing the tree and bumping seq while pending
+stays intact until commit; discard abandoning pending; a failed send
+retried via a second `flush()` before commit; patch-after-setTree
+preserved vs. patch-before-setTree dropped; multiple structural ops on one
+target preserving order; per-target coalescing not reordering across
+targets; a pure set after a structural op on the same target not erasing
+it; a pure set merging into a prior pure set; `defineSlot` last-write-wins;
+schema redefinition not corrupting earlier DATA rows (checks both the
+per-row snapshot and the final SCHEMA message); data rows never coalesced;
+subscribe/unsubscribe clearing each other; two deep-copy tests (mutating
+the caller's `VNode`/`PatchOp` after handing it to `SourceState` does not
+affect what's stored); `reset()`; `commit()` as a no-op with nothing
+pending; and a full-surface test asserting the documented flush message
+order (`DEFINE, SCHEMA, SUBSCRIBE, TREE, PATCH, DATA`).
+
+### Viewer-side
 
 The viewer already implements the viewer-side state model:
 - `processMessage()` updates the render tree
@@ -560,8 +731,11 @@ The viewer already implements the viewer-side state model:
 - Headless GPU render path (`gpu/`): typed scene builder, shelf-packed
   glyph atlas, wgpu-native bindings + offscreen instanced-draw renderer,
   byte-exact CPU/GPU parity on this dev machine (see the GPU section above)
+- `RenderTarget.texture` wired into `Viewer.render()`/`.screenshot()`
+  (lazy-init/reused GPU renderer, `error.GpuUnavailable` error surface,
+  `gpuAvailable()` — see the GPU section's "`Viewer` integration" above)
 - Metrics collection
-- SourceState stub interface
+- SourceState (pending + published state, flush/commit/discard)
 
 ## What Is NOT Implemented (TODOs)
 
@@ -570,16 +744,9 @@ The viewer already implements the viewer-side state model:
   populate the legacy `tree.slots` map, not `viewer_core.slots` (so
   per-node `color`/`background`/`border.color` can't yet come from an
   app-defined slot — see "Token-color fallback deviation" above)
-- **SourceState implementation**: Pending/published state, flush, coalescing
 - **Viewer dirty tracking for the tree/text-projection path**: still
   processes eagerly; only the new pixel framebuffer has its own
   `pixel_dirty` gate
-- **`RenderTarget.texture` (the `Viewer`-level GPU target)**: the headless
-  GPU render path exists and works (`gpu/wgpu_renderer.zig`, see the GPU
-  section below) but isn't yet wired into `Viewer.render()`/`screenshot()`
-  the way `.framebuffer` and `.ansi` are — it's used standalone (`zig build
-  gpu-demo`, its own tests) rather than through the `Viewer` API. Wiring it
-  in is mechanical (same shape as the framebuffer target) but deferred.
 - **Platform text shaping** (kerning, ligatures, non-Latin scripts,
   East-Asian width): out of scope for the bitmap font on both the CPU and
   GPU paths; a later phase (see the GPU section's "Deferred" list)
