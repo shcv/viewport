@@ -688,6 +688,37 @@ MCP); normative text in protocol.md §3.4 and §6.2.
   wgpu backend belongs in the Zig standalone viewer. Orthogonal to the
   deliberately-deferred WebGPU *capability* (canvas escape hatch).
 
+### Text metrics & shaping: hybrid canonical/platform (adopted 2026-07-07)
+
+**Decision:** the deterministic-measurement tension identified in
+`specs/research/text-rendering-zed.org` is resolved as the hybrid (option C
+there):
+
+- **Canonical metrics are the conformance and measurement basis.** The
+  reference implementations, the golden pixel-parity corpus, headless
+  viewers, and the app-side "text measurement is pure computation" story
+  (see *Text layout model* below) all use the canonical text stack — today
+  the embedded bitmap font, later a bundled shaper + pinned font tables
+  when text layer 2 lands. Golden corpora stay byte-exact forever.
+- **Interactive viewers MAY use platform shaping/rasterization**
+  (FreeType/HarfBuzz, CoreText, DirectWrite) for native-quality glyphs,
+  and MUST declare which stack is active via ENV (`text_metrics:
+  canonical | platform`), so apps and proxies know whether their local
+  measurement matches viewer geometry. Platform mode is opt-in per
+  viewer configuration, never the silent default of a reference viewer.
+- Reflow-only already forbids apps from depending on exact geometry, so
+  platform metrics degrade nothing that is contractual; pagination-grade
+  decisions on a platform-metrics viewer need either same-machine
+  measurement or the (open) reverse-direction measurement query.
+
+**Rejected:** (A) canonical metrics with platform pixels — renders glyphs
+inside advances computed from a different font, ugly for arbitrary user
+fonts; (B) viewer-local metrics only — destroys the byte-exact conformance
+corpus and the pure-computation measurement story. The hybrid keeps both
+where each matters. (Recorded from the standing lean in the research doc;
+implementation begins with the Zig viewer's optional platform-shaping
+path.)
+
 ### Canvas: WebGPU with vector 2D fallback
 
 **Decision:** WebGPU (WGSL shaders) for full GPU control, vector 2D command set for

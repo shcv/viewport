@@ -145,6 +145,11 @@ JS `Map`, not an `EnvInfo`). `EnvKey` (in `prop-keys.ts`) now covers every field
 | 10  | `videoDecode` |
 | 11  | `remote` |
 | 12  | `latencyMs` |
+| 13  | `textMetrics` |
+
+`textMetrics` (`'canonical' | 'platform'`, default `canonical` when absent)
+declares which text stack the viewer's layout/measurement runs on — see
+design-decisions.md → *Text metrics & shaping* (adopted 2026-07-07).
 
 **Map-vs-object round-tripping.** `cborg`'s `useMaps: true` decode mode (required to
 read integer-keyed maps at all) produces a `Map` at *every* nesting level, not just

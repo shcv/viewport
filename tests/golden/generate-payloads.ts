@@ -178,6 +178,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
         videoDecode: ['h264', 'av1'],
         remote: false,
         latencyMs: 0,
+        textMetrics: 'canonical',
       },
     },
   },

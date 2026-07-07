@@ -417,6 +417,16 @@ export interface EnvInfo {
   videoDecode?: string[];
   remote: boolean;
   latencyMs: number;
+  /**
+   * Which text stack the viewer's layout/measurement runs on.
+   * `canonical` (the default when absent) means the bundled
+   * deterministic metrics — app-side measurement matches viewer
+   * geometry exactly. `platform` means OS shaping/rasterization
+   * (FreeType/HarfBuzz, CoreText, DirectWrite): native-quality glyphs,
+   * but app-side canonical measurement no longer matches viewer
+   * geometry. See design-decisions.md → Text metrics & shaping.
+   */
+  textMetrics?: 'canonical' | 'platform';
 }
 
 export interface EnvMessage {

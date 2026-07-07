@@ -148,6 +148,7 @@ export const enum EnvKey {
   VIDEO_DECODE        = 10,
   REMOTE              = 11,
   LATENCY_MS          = 12,
+  TEXT_METRICS        = 13,
 }
 
 /**
@@ -168,6 +169,7 @@ export const ENV_KEY_TO_FIELD: Record<number, string> = {
   [EnvKey.VIDEO_DECODE]: 'videoDecode',
   [EnvKey.REMOTE]: 'remote',
   [EnvKey.LATENCY_MS]: 'latencyMs',
+  [EnvKey.TEXT_METRICS]: 'textMetrics',
 };
 
 /** Reverse mapping: EnvInfo field name → EnvKey integer. */
