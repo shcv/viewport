@@ -1,0 +1,22 @@
+[package]
+name = "viewport-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Window, input and accessibility adapters for embedded Viewport applications."
+
+[features]
+default = []
+desktop = ["dep:winit", "dep:arboard", "dep:accesskit", "dep:accesskit_winit", "dep:serde", "dep:serde_json", "dep:unicode-segmentation"]
+
+[dependencies]
+viewport-gfx = { path = "../gfx" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+winit = { version = "0.30.13", optional = true }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"], optional = true }
+accesskit = { version = "0.25.2", optional = true }
+accesskit_winit = { version = "0.34.3", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+unicode-segmentation = { version = "1", optional = true }

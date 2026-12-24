@@ -1,0 +1,79 @@
+// Run examples/c/build.sh --web first. Exercise the portable callback
+// twice in the same document, with input, high-DPI resize and teardown.
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { launch } from "../../host/tests/browser.mjs";
+
+const root = process.env.CARGO_TARGET_DIR
+  ? pathToFileURL(resolve(process.env.CARGO_TARGET_DIR, "viewport-web") + "/")
+  : new URL("../../target/viewport-web/", import.meta.url);
+const { url, browser, backend, close } = await launch(
+  root, /^(index\.html|app\.js|viewport\.js|viewport_runtime\.js|viewport_runtime_bg\.wasm)$/,
+);
+try {
+  const page = await browser.newPage({ viewport: { width: 900, height: 620 }, deviceScaleFactor: 1.5, hasTouch: true });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", e => { if (e.type() === "error") errors.push(e.text()); });
+  await page.goto(url + "/?backend=" + backend);
+  await page.waitForFunction(() => typeof window.viewport?.snapshot === "function");
+  await page.evaluate(async backend => {
+    const { mount } = await import("./app.js");
+    const first = document.querySelector("main");
+    first.style.cssText = "width:50vw; height:100vh; float:left";
+    const next = document.createElement("main");
+    next.style.cssText = first.style.cssText;
+    document.body.append(next);
+    window.second = await mount(next, { backend });
+  }, backend);
+  const state = () => page.evaluate(() => [window.viewport.snapshot(), window.second.snapshot()]);
+  const stable = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const [first, next] = [page.locator("main").first(), page.locator("main").last()];
+  const slider = view => view.getByRole("slider", { name: "Number of bars" });
+  const title = view => view.getByRole("textbox", { name: "Title" });
+  const addBar = view => view.getByRole("button", { name: "Add bar" });
+  await stable();
+  assert.equal(await first.locator("canvas").evaluate(c => c.width), 675);
+  assert((await state()).every(snapshot => !snapshot.issues.length));
+  const chart = first.getByRole("group", { name: "Chart" });
+  const bar = chart.getByRole("button", { name: "Bar 2" });
+  assert.equal(await bar.getAttribute("aria-description"), "10");
+  await bar.tap();
+  assert.equal(await bar.getAttribute("aria-pressed"), "true");
+  await page.keyboard.press("Enter");
+  assert.equal(await bar.getAttribute("aria-pressed"), "false");
+  const before = await chart.screenshot();
+  await addBar(first).tap();
+  assert.equal(await slider(first).inputValue(), "4");
+  await stable();
+  assert(!(await chart.screenshot()).equals(before));
+  await slider(next).focus();
+  await page.keyboard.press("End");
+  assert.equal(await slider(next).inputValue(), "12");
+  assert(await addBar(next).isDisabled());
+  assert.equal(await slider(first).inputValue(), "4");
+  await title(first).fill("Monday");
+  await title(next).fill("Tuesday");
+  assert.equal(await title(first).inputValue(), "Monday");
+  assert.equal(await title(next).inputValue(), "Tuesday");
+  await page.keyboard.press("Control+z");
+  assert.equal(await title(next).inputValue(), "Weekly totals");
+  assert.equal(await title(first).inputValue(), "Monday");
+  const check = first.getByRole("checkbox", { name: "Show chart" });
+  await check.click();
+  assert.equal(await check.getAttribute("aria-checked"), "false");
+  assert.equal(await next.getByRole("checkbox").getAttribute("aria-checked"), "true");
+  await page.evaluate(() => {
+    window.second.dispose();
+    window.second.dispose();
+    document.querySelector("main").style.width = "100vw";
+  });
+  await stable();
+  assert.equal(await next.locator("canvas").count(), 0);
+  assert.equal(await first.locator("canvas").evaluate(c => c.width), 1350);
+  await first.getByRole("button", { name: "Reset" }).click();
+  assert.equal(await slider(first).inputValue(), "3");
+  assert.deepEqual(errors, []);
+  console.log("PASS  C browser, two independent instances, keyboard, touch, resize and disposal");
+} finally { await close(); }

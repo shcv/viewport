@@ -1,0 +1,402 @@
+//! A native window for the embedded viewer. The application owns its
+//! renderer and content. The adapter owns platform input, IME positioning,
+//! clipboard and the accessibility tree. An idle window does not poll.
+mod access;
+mod contacts;
+use super::Event;
+use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessEventKind};
+use arboard::Clipboard;
+use serde::Deserialize;
+use std::{sync::Arc, time::{Duration, Instant}};
+pub use winit;
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalPosition, LogicalSize},
+    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{CursorIcon, Window, WindowId},
+};
+
+/// The state JSON contains "ui" (a Viewport snapshot), optionally "cursor",
+/// plus any other app-specific data. All event coordinates are logical.
+pub trait Application {
+    fn state(&self) -> &str;
+    fn dispatch(&mut self, window: &Window, event: Event) -> Result<bool, String>;
+    fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), String>;
+    fn draw(&mut self) -> Result<bool, String>;
+    fn close_requested(&mut self, _window: &Window) -> bool { true }
+}
+
+pub struct Options {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub min_size: (u32, u32),
+    /// Optional finite run for display and packaging checks.
+    pub frames: Option<u32>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { title: "Viewport".to_string(), width: 1280, height: 800, min_size: (320, 240), frames: None }
+    }
+}
+
+#[derive(Default, Deserialize, Clone, Copy)]
+struct Bounds { x: f32, y: f32, width: f32, height: f32 }
+#[derive(Default, Deserialize, Clone, Copy)]
+struct Selection { anchor: usize, caret: usize }
+#[derive(Default, Deserialize)]
+struct Snapshot {
+    nodes: Vec<access::Item>,
+    focus: Option<u32>,
+    scope: Option<u32>,
+    selection: Option<Selection>,
+    caret: Option<Bounds>,
+    #[serde(default)]
+    composing: bool,
+}
+
+impl Snapshot {
+    fn item(&self, id: u32) -> Option<&access::Item> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    fn selected(&self) -> Option<&str> {
+        let s = self.selection?;
+        let text = self.item(self.focus?)?.value.as_deref()?;
+        text.get(s.anchor.min(s.caret)..s.anchor.max(s.caret)).filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct State {
+    ui: Snapshot,
+    #[serde(default)]
+    cursor: String,
+}
+
+const BLINK: Duration = Duration::from_millis(530);
+const SHIFT: u32 = 1;
+const CTRL: u32 = 2;
+const ALT: u32 = 4;
+const META: u32 = 8;
+type Point = LogicalPosition<f32>;
+
+struct Surface<A> {
+    app: A,
+    adapter: Adapter,
+    window: Arc<Window>,
+    state: State,
+    clipboard: Option<Clipboard>,
+    mouse: Point,
+    touch: contacts::Contacts,
+    clicks: Option<(Instant, Point, u32)>,
+    modifiers: u32,
+    focused: bool,
+    caret_on: bool,
+    blink: Option<Instant>,
+    ime: bool,
+    scale: f64,
+}
+
+impl<A: Application> Surface<A> {
+    fn publish(&mut self) -> Result<(), String> {
+        self.state = serde_json::from_str(self.app.state()).map_err(|e| format!("invalid semantic snapshot: {e}"))?;
+        let ui = &self.state.ui;
+        let window = &self.window;
+        window.set_cursor(match self.state.cursor.as_str() {
+            "text" => CursorIcon::Text,
+            "pointer" => CursorIcon::Pointer,
+            "ew-resize" => CursorIcon::EwResize,
+            "ns-resize" => CursorIcon::NsResize,
+            "grab" => CursorIcon::Grab,
+            "grabbing" => CursorIcon::Grabbing,
+            "crosshair" => CursorIcon::Crosshair,
+            _ => CursorIcon::Default,
+        });
+        if ui.caret.is_some() != self.ime {
+            self.ime = ui.caret.is_some();
+            window.set_ime_allowed(self.ime);
+        }
+        if let Some(c) = ui.caret {
+            window.set_ime_cursor_area(Point::new(c.x, c.y), LogicalSize::new(c.width.max(1.), c.height));
+        }
+        if !self.ime || ui.composing || !self.focused {
+            self.blink = None;
+        } else if self.blink.is_none() {
+            self.blink = Some(Instant::now() + BLINK);
+        }
+        self.adapter.update_if_active(|| ui.tree(&window.title(), self.scale, window.inner_size().into()));
+        window.request_redraw();
+        Ok(())
+    }
+
+    fn send(&mut self, event: Event) -> Result<bool, String> {
+        if !matches!(event.kind, "move" | "blink" | "release") {
+            self.caret_on = true;
+            self.blink = None;
+        }
+        let handled = self.app.dispatch(&self.window, event)?;
+        self.publish()?;
+        Ok(handled)
+    }
+
+    fn pointer(&mut self, kind: &str, p: Point, touch: bool) -> Result<(), String> {
+        let mut count = 1;
+        if kind == "down" {
+            if let Some((t, q, n)) = self.clicks
+                && t.elapsed().as_millis() < 400 && (p.x - q.x).hypot(p.y - q.y) < 6.
+            { count = n % 3 + 1; }
+            self.clicks = Some((Instant::now(), p, count));
+        }
+        self.send(Event { kind, x: p.x, y: p.y, a: count, b: u32::from(touch), modifiers: self.modifiers, ..Event::default() })?;
+        Ok(())
+    }
+
+    fn edit_clipboard(&mut self, key: &str) -> Result<(), String> {
+        let Some(clipboard) = self.clipboard.as_mut() else { return Ok(()); };
+        match key {
+            "v" => if let Ok(text) = clipboard.get_text() {
+                self.send(Event { text: &text, ..Event::new("paste") })?;
+            },
+            "c" | "x" => if let Some(text) = self.state.ui.selected()
+                && clipboard.set_text(text.to_owned()).is_ok() && key == "x" {
+                self.send(Event::new("cut"))?;
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, e: KeyEvent) -> Result<(), String> {
+        let down = e.state == ElementState::Pressed;
+        let name = match &e.logical_key {
+            Key::Character(s) => s.as_str(),
+            Key::Named(NamedKey::Space) => " ",
+            Key::Named(k) => &format!("{k:?}"),
+            _ => "",
+        };
+        let primary = self.modifiers & (CTRL | META) != 0 && self.modifiers & ALT == 0;
+        let key = name.to_ascii_lowercase();
+        if down && primary && self.state.ui.selection.is_some() && matches!(key.as_str(), "c" | "x" | "v") {
+            return self.edit_clipboard(&key);
+        }
+        let kind = if !down { "release" } else if e.repeat { "repeat" } else { "key" };
+        let handled = self.send(Event { text: name, modifiers: self.modifiers, ..Event::new(kind) })?;
+        if !handled && down && !primary && self.state.ui.selection.is_some() && !self.state.ui.composing
+            && let Some(text) = e.text.as_deref()
+            && !text.is_empty() && !text.chars().any(char::is_control) {
+            self.send(Event { text, ..Event::new("text") })?;
+        }
+        Ok(())
+    }
+
+    fn resized(&mut self) -> Result<(), String> {
+        let size = self.window.inner_size();
+        self.scale = self.window.scale_factor();
+        if size.width != 0 && size.height != 0 {
+            self.app.resize(size.width, size.height, self.scale as f32)?;
+            self.publish()?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: WindowEvent) -> Result<(), String> {
+        use WindowEvent::*;
+        match event {
+            Resized(_) | ScaleFactorChanged { .. } => self.resized()?,
+            Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.modifiers = 0;
+                    self.touch = contacts::Contacts::default();
+                    self.send(Event::new("blur"))?;
+                } else {
+                    self.publish()?;
+                }
+            }
+            CursorMoved { position, .. } if self.touch.empty() => {
+                self.mouse = position.to_logical(self.scale);
+                self.pointer("move", self.mouse, false)?;
+            }
+            CursorLeft { .. } if self.touch.empty() => {
+                self.pointer("move", Point::new(-1., -1.), false)?;
+            }
+            MouseInput { button: MouseButton::Left, state, .. } if self.touch.empty() => {
+                self.pointer(if state.is_pressed() { "down" } else { "up" }, self.mouse, false)?;
+            }
+            MouseWheel { delta, .. } => {
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 30., -y * 30.),
+                    MouseScrollDelta::PixelDelta(delta) => {
+                        let delta: Point = delta.to_logical(self.scale);
+                        (-delta.x, -delta.y)
+                    }
+                };
+                self.send(Event { x, y, modifiers: self.modifiers, ..Event::new("scroll") })?;
+            }
+            Touch(t) => {
+                let p: Point = t.location.to_logical(self.scale);
+                let surface = t.phase == TouchPhase::Started && self.state.ui.scope.is_none() &&
+                    self.state.ui.nodes.iter().any(|n| {
+                        let b = n.bounds;
+                        n.surface && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
+                    });
+                match self.touch.update(t.id, t.phase, p, surface) {
+                    contacts::Step::Pointer(kind) => self.pointer(kind, p, true)?,
+                    contacts::Step::Transform(event) => { self.send(event)?; }
+                    contacts::Step::Ignore => {}
+                }
+            }
+            PinchGesture { delta, .. } => {
+                self.send(Event { x: self.mouse.x, y: self.mouse.y, zoom: (delta as f32).clamp(-3., 3.).exp(),
+                    modifiers: self.modifiers, ..Event::new("gesture") })?;
+            }
+            ModifiersChanged(m) => {
+                let m: ModifiersState = m.state();
+                self.modifiers = u32::from(m.shift_key()) * SHIFT | u32::from(m.control_key()) * CTRL
+                    | u32::from(m.alt_key()) * ALT | u32::from(m.super_key()) * META;
+            }
+            KeyboardInput { event, is_synthetic: false, .. } => self.key(event)?,
+            Ime(winit::event::Ime::Preedit(text, cursor)) => {
+                let a = cursor.map(|c| c.0 as u32).unwrap_or(u32::MAX);
+                self.send(Event { text: &text, a, ..Event::new("preedit") })?;
+            }
+            Ime(winit::event::Ime::Commit(text)) => {
+                self.send(Event { text: &text, ..Event::new("ime") })?;
+            }
+            Ime(winit::event::Ime::Disabled) if self.state.ui.composing => {
+                self.send(Event::new("preedit"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+struct Runner<A, F> {
+    options: Options,
+    open: Option<F>,
+    surface: Option<Surface<A>>,
+    proxy: EventLoopProxy<AccessEvent>,
+    error: Option<String>,
+}
+
+impl<A, F> Runner<A, F> {
+    fn check(&mut self, event_loop: &ActiveEventLoop, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.error = Some(e);
+            event_loop.exit();
+        }
+    }
+}
+
+impl<A, F> ApplicationHandler<AccessEvent> for Runner<A, F>
+where
+    A: Application,
+    F: FnOnce(Arc<Window>) -> Result<A, String>,
+{
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(open) = self.open.take() else { return; };
+        let options = &self.options;
+        let result = (|| {
+            let attrs = Window::default_attributes()
+                .with_title(&options.title)
+                .with_inner_size(LogicalSize::new(options.width, options.height))
+                .with_min_inner_size(LogicalSize::new(options.min_size.0, options.min_size.1))
+                .with_visible(false);
+            let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
+            let adapter = Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
+            let app = open(window.clone())?;
+            let scale = window.scale_factor();
+            let mut s = Surface {
+                app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
+                mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
+                focused: false, caret_on: true, blink: None, ime: false,
+            };
+            s.publish()?;
+            s.window.set_visible(true);
+            s.window.request_redraw();
+            self.surface = Some(s);
+            Ok(())
+        })();
+        self.check(event_loop, result);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(s) = &mut self.surface else { return; };
+        if s.window.id() != id { return; }
+        s.adapter.process_event(&s.window, &event);
+        let result = match event {
+            WindowEvent::CloseRequested => {
+                if s.app.close_requested(&s.window) { event_loop.exit(); }
+                Ok(())
+            }
+            WindowEvent::RedrawRequested => {
+                s.window.pre_present_notify();
+                match s.app.draw() {
+                    Err(e) => Err(e),
+                    Ok(drawn) => {
+                        if let Some(left) = &mut self.options.frames {
+                            if drawn { *left = left.saturating_sub(1); }
+                            if *left == 0 { event_loop.exit(); }
+                            else { s.window.request_redraw(); }
+                        } else if !drawn && !s.window.is_minimized().unwrap_or(false) {
+                            s.window.request_redraw();
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            _ => s.handle(event),
+        };
+        self.check(event_loop, result);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, e: AccessEvent) {
+        let Some(s) = &mut self.surface else { return; };
+        if s.window.id() != e.window_id { return; }
+        let result = (|| {
+            match e.window_event {
+                AccessEventKind::InitialTreeRequested => s.publish()?,
+                AccessEventKind::ActionRequested(req) => {
+                    if let Some(events) = s.state.ui.action(&req) {
+                        for event in events { s.send(event)?; }
+                    }
+                }
+                AccessEventKind::AccessibilityDeactivated => {}
+            }
+            Ok(())
+        })();
+        self.check(event_loop, result);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(s) = &mut self.surface else { return; };
+        if let Some(t) = s.blink && t <= Instant::now() {
+            s.caret_on = !s.caret_on;
+            s.blink = Some(Instant::now() + BLINK);
+            if let Err(e) = s.send(Event { a: s.caret_on as u32, ..Event::new("blink") }) {
+                self.error = Some(e);
+                event_loop.exit();
+                return;
+            }
+        }
+        event_loop.set_control_flow(s.blink.map(ControlFlow::WaitUntil).unwrap_or(ControlFlow::Wait));
+    }
+}
+
+/// Run the platform loop on the main thread. The factory receives a window
+/// suitable for viewport_gfx::Gfx::window.
+pub fn run<A, F>(options: Options, open: F) -> Result<(), String>
+where
+    A: Application,
+    F: FnOnce(Arc<Window>) -> Result<A, String>,
+{
+    let event_loop = EventLoop::<AccessEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+    let mut runner = Runner { options, open: Some(open), surface: None, proxy: event_loop.create_proxy(), error: None };
+    event_loop.run_app(&mut runner).map_err(|e| e.to_string())?;
+    runner.error.map_or(Ok(()), Err)
+}

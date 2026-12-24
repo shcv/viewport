@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<link rel="icon" href="data:,">
+<title>Viewport</title>
+<style>
+  html, body { margin: 0; overflow: hidden; font: 15px/1.5 system-ui, sans-serif; }
+  main { position: relative; width: 100vw; height: 100dvh; touch-action: none; user-select: none; }
+  input, textarea { user-select: text; }
+  #notice { position: fixed; inset: 1rem; display: grid; place-content: center; white-space: pre-wrap; }
+  #notice:empty { display: none; }
+</style>
+<main></main>
+<div id="notice" role="status">Opening…</div>
+<script type="module">
+  import { mount } from "./app.js";
+  const notice = document.getElementById("notice");
+  function fail(e) {
+    notice.textContent = "Could not draw this application. " + (e.message ?? e);
+    console.error(e);
+  }
+  try {
+    const backend = new URLSearchParams(location.search).get("backend") ?? "";
+    window.viewport = await mount(document.querySelector("main"), { backend, fail });
+    notice.textContent = "";
+  } catch (e) { fail(e); }
+</script>
+</html>

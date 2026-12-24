@@ -1,0 +1,13 @@
+[workspace]
+members = ["gfx", "text", "host", "runtime"]
+resolver = "3"
+
+# The desktop runtime favors quick incremental builds. Optimize the
+# download for size only in the browser packaging step.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

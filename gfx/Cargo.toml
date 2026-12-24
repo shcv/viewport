@@ -1,0 +1,16 @@
+[package]
+name = "viewport-gfx"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Viewport's graphics layer: a surface to draw on, and interface rectangles and text. Built on wgpu."
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "wgsl", "webgpu", "webgl"] }

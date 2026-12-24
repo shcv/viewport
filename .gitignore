@@ -7,3 +7,5 @@ snapshots/output/
 zig/.zig-cache/
 zig/zig-out/
 zig/vendor/wgpu-native/lib/
+
+/target/

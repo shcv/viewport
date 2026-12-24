@@ -1,0 +1,27 @@
+[package]
+name = "viewport-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Optional C bindings for Viewport text, graphics and native windows."
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["desktop"]
+desktop = ["viewport-host/desktop"]
+
+[dependencies]
+viewport-host = { path = "../host" }
+viewport-text = { path = "../text" }
+viewport-gfx = { path = "../gfx" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
