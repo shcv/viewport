@@ -34,6 +34,7 @@ const CellValue = expr_mod.CellValue;
 const RawObject = expr_mod.RawObject;
 const RawField = expr_mod.RawField;
 const RawScalar = expr_mod.RawScalar;
+const Editor = @import("editor.zig").Editor;
 const SlotTable = slot_table_mod.SlotTable;
 
 // ── Wire-facing shapes (protocol-agnostic; the transport layer maps
@@ -198,6 +199,9 @@ pub const ViewerCore = struct {
     focus_node: ?u32 = null,
     pressed_node: ?u32 = null,
     modality: Modality = .keyboard,
+    modifiers: u32 = 0,
+    editor: ?Editor = null,
+    keyboard_pressed: ?u32 = null,
 
     emit_fn: EmitFn,
     emit_ctx: ?*anyopaque,
@@ -224,6 +228,7 @@ pub const ViewerCore = struct {
     }
 
     pub fn deinit(self: *ViewerCore) void {
+        self.endEditing();
         var it = self.subscriptions.valueIterator();
         while (it.next()) |active| active.deinit(self.allocator);
         self.subscriptions.deinit();
@@ -322,20 +327,27 @@ pub const ViewerCore = struct {
     /// viewer-set node states. `now_ms` drives the delivery-policy clock.
     pub fn processInputEvent(self: *ViewerCore, event: types.InputEvent, now_ms: i64) !void {
         const IC = slots_mod.InputCell;
+        if (event.modifiers) |flags| {
+            if (self.modifiers != flags) {
+                self.modifiers = flags;
+                try self.writeCell(@intFromEnum(IC.modifier_state), &.{.{ .key = "modifiers", .value = .{ .number = @floatFromInt(flags) } }}, now_ms);
+            }
+        }
         switch (event.kind) {
             .click => {
-                try self.setModality(.pointer, now_ms);
+                try self.setModality(if (event.pointer_type == .touch) .touch else .pointer, now_ms);
                 try self.writeClick(event, now_ms);
             },
             .pointer_down => {
-                try self.setModality(.pointer, now_ms);
+                self.cancelPress();
+                try self.setModality(if (event.pointer_type == .touch) .touch else .pointer, now_ms);
                 if (self.pressed_node) |prev| self.clearState(prev, PRESSED);
                 self.pressed_node = event.target;
                 if (self.pressed_node) |n| try self.addState(n, PRESSED);
                 try self.writePointerPosition(event, now_ms);
             },
             .pointer_up => {
-                try self.setModality(.pointer, now_ms);
+                try self.setModality(if (event.pointer_type == .touch) .touch else .pointer, now_ms);
                 const was_pressed = self.pressed_node;
                 if (was_pressed) |p| self.clearState(p, PRESSED);
                 self.pressed_node = null;
@@ -345,7 +357,7 @@ pub const ViewerCore = struct {
                 }
             },
             .pointer_move => {
-                try self.setModality(.pointer, now_ms);
+                try self.setModality(if (event.pointer_type == .touch) .touch else .pointer, now_ms);
                 try self.writePointerPosition(event, now_ms);
             },
             .hover => {
@@ -356,6 +368,10 @@ pub const ViewerCore = struct {
                 try self.writeCell(@intFromEnum(IC.hover_target), &fields, now_ms);
             },
             .focus => {
+                if (self.focus_node != event.target) {
+                    self.cancelKeyboardPress();
+                    self.endEditing();
+                }
                 if (self.focus_node) |prev| {
                     self.clearState(prev, FOCUS);
                     self.clearState(prev, FOCUS_VISIBLE);
@@ -369,6 +385,8 @@ pub const ViewerCore = struct {
                 try self.writeCell(@intFromEnum(IC.focused_node), &fields, now_ms);
             },
             .blur => {
+                self.cancelKeyboardPress();
+                self.endEditing();
                 if (self.focus_node) |prev| {
                     self.clearState(prev, FOCUS);
                     self.clearState(prev, FOCUS_VISIBLE);
@@ -391,7 +409,7 @@ pub const ViewerCore = struct {
                 var fields: [3]RawField = .{
                     .{ .key = "target", .value = optId(event.target) },
                     .{ .key = "text", .value = .{ .string = event.value orelse "" } },
-                    .{ .key = "source", .value = .{ .string = "keyboard" } },
+                    .{ .key = "source", .value = .{ .string = @tagName(event.source) } },
                 };
                 try self.writeCell(@intFromEnum(IC.text_commit), &fields, now_ms);
             },
@@ -407,13 +425,47 @@ pub const ViewerCore = struct {
         }
     }
 
+    pub fn endEditing(self: *ViewerCore) void {
+        if (self.editor) |*ed| ed.deinit();
+        self.editor = null;
+    }
+
+    pub fn editorFor(self: *ViewerCore, id: u32) ?*Editor {
+        if (self.editor) |*ed| {
+            if (ed.id == id and self.focus_node == id) return ed;
+        }
+        return null;
+    }
+
+    pub fn cancelPress(self: *ViewerCore) void {
+        self.cancelKeyboardPress();
+        if (self.pressed_node) |id| self.clearState(id, PRESSED);
+        self.pressed_node = null;
+    }
+
+    pub fn cancelKeyboardPress(self: *ViewerCore) void {
+        if (self.keyboard_pressed) |id| self.clearState(id, PRESSED);
+        self.keyboard_pressed = null;
+    }
+
+    pub fn pressKey(self: *ViewerCore, id: u32) !void {
+        self.cancelPress();
+        self.keyboard_pressed = id;
+        try self.addState(id, PRESSED);
+    }
+
+    /// A keyboard activation must keep the keyboard modality and outline.
+    pub fn activate(self: *ViewerCore, id: u32, now_ms: i64) !void {
+        try self.writeClick(.{ .kind = .click, .target = id }, now_ms);
+    }
+
     fn writeClick(self: *ViewerCore, event: types.InputEvent, now_ms: i64) !void {
         var fields: [5]RawField = .{
             .{ .key = "target", .value = optId(event.target) },
             .{ .key = "x", .value = .{ .number = event.x orelse 0 } },
             .{ .key = "y", .value = .{ .number = event.y orelse 0 } },
             .{ .key = "button", .value = .{ .number = @floatFromInt(event.button orelse 0) } },
-            .{ .key = "clickCount", .value = .{ .number = 1 } },
+            .{ .key = "clickCount", .value = .{ .number = @floatFromInt(event.click_count) } },
         };
         try self.writeCell(@intFromEnum(slots_mod.InputCell.click), &fields, now_ms);
     }
@@ -428,7 +480,7 @@ pub const ViewerCore = struct {
         try self.writeCell(@intFromEnum(slots_mod.InputCell.pointer_position), &fields, now_ms);
     }
 
-    fn setModality(self: *ViewerCore, modality: Modality, now_ms: i64) !void {
+    pub fn setModality(self: *ViewerCore, modality: Modality, now_ms: i64) !void {
         if (self.modality == modality) return;
         self.modality = modality;
         var fields: [1]RawField = .{.{ .key = "modality", .value = .{ .string = @tagName(modality) } }};

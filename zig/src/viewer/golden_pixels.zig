@@ -108,9 +108,9 @@ fn mapWeight(s: ?[]const u8) ?types.FontWeight {
 
 fn toNodeProps(allocator: Allocator, p: PropsJson) !types.NodeProps {
     var props = types.NodeProps{};
-    props.background = p.background;
+    if (p.background) |c| props.background = .{ .literal = c };
     if (p.padding) |pad| props.padding = .{ .uniform = pad };
-    if (p.border) |b| props.border = .{ .width = b.width, .color = b.color };
+    if (p.border) |b| props.border = .{ .width = b.width, .color = if (b.color) |c| .{ .literal = c } else null };
     props.border_radius = p.borderRadius;
     props.direction = mapDirection(p.direction);
     props.gap = p.gap;
@@ -118,7 +118,7 @@ fn toNodeProps(allocator: Allocator, p: PropsJson) !types.NodeProps {
     if (p.height) |h| props.height = .{ .number = h };
     props.flex = p.flex;
     props.content = p.content;
-    props.color = p.color;
+    if (p.color) |c| props.color = .{ .literal = c };
     props.size = p.size;
     props.value = p.value;
     props.placeholder = p.placeholder;
@@ -156,7 +156,7 @@ fn readCorpus(allocator: Allocator) !std.json.Parsed(PixelCorpusJson) {
     const path = try std.fs.path.join(allocator, &.{ golden_paths.dir, "pixels.json" });
     defer allocator.free(path);
 
-    const data = try std.fs.cwd().readFileAlloc(allocator, path, 8 << 20);
+    const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(8 << 20));
     defer allocator.free(data);
 
     // alloc_always: the parsed strings must outlive `data`, freed above.

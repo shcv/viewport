@@ -31,6 +31,7 @@
 // style already used for `Viewer.MessageHandler`.
 
 const std = @import("std");
+const platform = @import("../core/platform.zig");
 const Allocator = std.mem.Allocator;
 const font = @import("font.zig");
 const layout_mod = @import("layout.zig");
@@ -44,6 +45,22 @@ const ft_hb = @import("ft_hb.zig");
 pub const LineMetrics = struct {
     width: f32,
     line_height: f32,
+    /// From the top of the line down to the baseline. Null for stacks that
+    /// place glyphs from the top of the line instead.
+    baseline: ?f32 = null,
+};
+
+/// Byte range and width of one wrapped line, without the space it broke at.
+pub const LineRange = struct { start: usize, end: usize, width: f32 };
+
+/// One editable grapheme. The two edges follow logical order, even in
+/// right-to-left text. Byte offsets are relative to this line.
+pub const Span = extern struct {
+    start: usize,
+    end: usize,
+    leading: f32,
+    trailing: f32,
+    word: usize,
 };
 
 /// One positioned glyph from a shaped run, in the shaping stack's own
@@ -97,8 +114,14 @@ pub const RasterizedGlyph = struct {
     bearing_y: f32 = 0,
 };
 
+pub const WeightRun = extern struct { end: usize, bold: u32 };
+
 pub const ShapeOptions = struct {
+    /// A face can supply its own leading, as a multiple of the type size.
+    line_height: ?f32 = null,
     size: ?f32 = null,
+    /// The engine's font number, from `faces.zig`. Other stacks ignore it.
+    family: u32 = 0,
     bold: bool = false,
     italic: bool = false,
 };
@@ -126,6 +149,13 @@ pub const SubpixelVariant = enum(u8) {
         return .none; // wraps back to the next integer pixel
     }
 
+    /// Splits a pen position into a whole pixel and a quarter-pixel variant.
+    pub fn split(x: f32) struct { pixel: f32, variant: SubpixelVariant } {
+        const quarters = @round(x * 4);
+        const pixel = @floor(quarters / 4);
+        return .{ .pixel = pixel, .variant = @enumFromInt(@as(u8, @intFromFloat(quarters - pixel * 4))) };
+    }
+
     pub fn offsetPx(self: SubpixelVariant) f32 {
         return switch (self) {
             .none => 0,
@@ -149,17 +179,37 @@ pub const Kind = enum { canonical, platform };
 pub const TextStack = struct {
     kind: Kind,
     ptr: *anyopaque,
+    /// Stable engine identity if ptr is a temporary table.
+    font_context: ?*const anyopaque = null,
+    /// Named faces. Null: only a node's own size and weight count.
+    faces: ?*const @import("faces.zig").Table = null,
 
     measureLineFn: *const fn (ptr: *anyopaque, text: []const u8, opts: ShapeOptions) LineMetrics,
     shapeLineFn: *const fn (ptr: *anyopaque, allocator: Allocator, text: []const u8, opts: ShapeOptions) Allocator.Error![]ShapedGlyph,
     rasterizeGlyphFn: *const fn (ptr: *anyopaque, allocator: Allocator, glyph_id: u32, opts: ShapeOptions, variant: SubpixelVariant) RasterizeError!RasterizedGlyph,
+
+    /// Line breaking with this stack's own widths. Null: use the fixed-width
+    /// wrap in `layout.zig`.
+    wrapFn: ?*const fn (ptr: *anyopaque, allocator: Allocator, text: []const u8, opts: ShapeOptions, max_width: f32) Allocator.Error![]LineRange = null,
+
+    wrapRunsFn: ?*const fn (*anyopaque, Allocator, []const u8, ShapeOptions, []const WeightRun, f32) Allocator.Error![]LineRange = null,
+
+    /// A shaping engine can provide Unicode grapheme and word boundaries
+    /// along with exact caret positions for a whole line.
+    spansFn: ?*const fn (*anyopaque, Allocator, []const u8, ShapeOptions) Allocator.Error![]const Span = null,
 
     pub const RasterizeError = error{ OutOfMemory, RasterizeFailed };
 
     /// Advance/line-height for one line of text — the per-line measurement
     /// `layout.zig`'s wrap loop needs. Pure, no allocation.
     pub fn measureLine(self: *const TextStack, text: []const u8, opts: ShapeOptions) LineMetrics {
-        return self.measureLineFn(self.ptr, text, opts);
+        var m = self.measureLineFn(self.ptr, text, opts);
+        if (opts.line_height) |factor| {
+            const h = @max(1, @round((opts.size orelse 14) * factor));
+            if (m.baseline) |b| m.baseline = b + (h - m.line_height) / 2;
+            m.line_height = h;
+        }
+        return m;
     }
 
     /// Positioned glyphs for one line of text (already wrapped — this does
@@ -544,7 +594,7 @@ pub const PlatformStack = struct {
 const ResolvedFontPath = struct { path: []const u8, owned_buf: []u8 };
 
 /// `VIEWPORT_FONT` env override first, then the default search list — the
-/// first path that exists (checked via `std.fs.cwd().access`, not opened —
+/// first path that exists (checked, not opened —
 /// FreeType itself does the real open/parse) wins. Returns
 /// `error.FontNotFound` if nothing matches, which `PlatformStack.init`
 /// propagates so callers get the same documented unavailable-path error as
@@ -553,10 +603,12 @@ fn resolveFontPath(allocator: Allocator, override: ?[]const u8) PlatformError!Re
     if (override) |p| {
         if (pathExists(p)) return .{ .path = p, .owned_buf = try allocator.alloc(u8, 0) };
     }
-    if (std.process.getEnvVarOwned(allocator, "VIEWPORT_FONT")) |env_path| {
-        if (pathExists(env_path)) return .{ .path = env_path, .owned_buf = env_path };
-        allocator.free(env_path);
-    } else |_| {}
+    if (platform.getenv("VIEWPORT_FONT")) |env_path| {
+        if (pathExists(env_path)) {
+            const owned = try allocator.dupe(u8, env_path);
+            return .{ .path = owned, .owned_buf = owned };
+        }
+    }
 
     for (DEFAULT_FONT_PATHS) |p| {
         if (pathExists(p)) return .{ .path = p, .owned_buf = try allocator.alloc(u8, 0) };
@@ -564,10 +616,7 @@ fn resolveFontPath(allocator: Allocator, override: ?[]const u8) PlatformError!Re
     return error.FontNotFound;
 }
 
-fn pathExists(path: []const u8) bool {
-    std.fs.cwd().access(path, .{}) catch return false;
-    return true;
-}
+const pathExists = platform.pathExists;
 
 // ── Shaped-line cache ─────────────────────────────────────────────────
 //
@@ -704,6 +753,13 @@ test "CanonicalStack.rasterizeGlyph returns the same ink as font.glyph" {
     const rows = font.glyph("A");
     try testing.expectEqual(@as(u8, 255), g.bitmap[3 * g.width + 0]); // row 3 = "XXXXX" for 'A'... check a known lit pixel
     _ = rows;
+}
+
+test "SubpixelVariant.split carries into the next pixel" {
+    try std.testing.expectEqual(@as(f32, 3), SubpixelVariant.split(2.9).pixel);
+    try std.testing.expectEqual(SubpixelVariant.none, SubpixelVariant.split(2.9).variant);
+    try std.testing.expectEqual(SubpixelVariant.half, SubpixelVariant.split(-0.5).variant);
+    try std.testing.expectEqual(@as(f32, -1), SubpixelVariant.split(-0.5).pixel);
 }
 
 test "SubpixelVariant.forX quantizes to quarter-pixel steps" {

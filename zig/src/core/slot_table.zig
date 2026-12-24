@@ -500,7 +500,7 @@ fn cacheKey(arena: Allocator, slot: u32, states: []const []const u8) ![]const u8
         }
     }.lessThan);
     var out: std.ArrayList(u8) = .empty;
-    try out.writer(arena).print("{d}", .{slot});
+    try out.print(arena, "{d}", .{slot});
     for (sorted) |s| {
         try out.append(arena, '|');
         try out.appendSlice(arena, s);

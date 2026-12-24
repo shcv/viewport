@@ -1,0 +1,502 @@
+//! C adapter for an embedded Viewport viewer. The public header is also
+//! the source of the C descriptor layouts and flag values.
+const std = @import("std");
+const vp = @import("viewport");
+const c = @cImport({
+    @cInclude("viewport.h");
+});
+const Allocator = std.mem.Allocator;
+const alloc = if (@import("builtin").cpu.arch.isWasm()) std.heap.wasm_allocator else std.heap.c_allocator;
+const Arena = std.heap.ArenaAllocator;
+const VNode = vp.VNode;
+const Frame = vp.embedded.Frame;
+const Controls = vp.controls.Controls;
+const Rule = vp.types.SizeRule;
+const Token = vp.slots.TokenSlot;
+const SPECIAL: u32 = 0x8000_0000;
+
+const Presentation = extern struct { scene: vp.embedded.DrawList, state: c.VpBytes };
+
+comptime {
+    for (.{ .{ Presentation, c.VpFrame }, .{ vp.embedded.DrawList, c.VpDrawList }, .{ vp.shared_text.Table, c.VpTextTable }, .{ vp.text_stack.Span, c.VpSpan }, .{ vp.text_stack.WeightRun, c.VpWeightRun } }) |pair| {
+        if (@sizeOf(pair[0]) != @sizeOf(pair[1]) or @alignOf(pair[0]) != @alignOf(pair[1])) @compileError("Viewport C ABI mismatch");
+        for (std.meta.fields(pair[0])) |field| {
+            if (@offsetOf(pair[0], field.name) != @offsetOf(pair[1], field.name)) @compileError("Viewport C ABI mismatch at " ++ field.name);
+        }
+    }
+}
+
+const App = struct {
+    viewer: vp.embedded.Viewer,
+    table: ?vp.shared_text.Table = null,
+    stack: ?vp.text_stack.TextStack = null,
+    arena: Arena = .init(alloc),
+    scratch: Arena = .init(alloc),
+    frame: ?Frame = null,
+    scale: f32 = 1,
+    next: u32 = SPECIAL,
+    last: [*:0]const u8 = "",
+
+    fn fail(self: *App, err: anyerror) i32 {
+        self.last = @errorName(err);
+        return -1;
+    }
+
+    fn getFrame(self: *App) !*Frame {
+        return if (self.frame) |*f| f else error.MissingLayout;
+    }
+
+    fn build(self: *App, nodes: []const c.VpNode) !VNode {
+        const a = self.arena.allocator();
+        var ids: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        const entries = try a.alloc(VNode, nodes.len);
+        const counts = try a.alloc(usize, nodes.len);
+        @memset(counts, 0);
+        const depth = try a.alloc(usize, nodes.len);
+        const f = try self.getFrame();
+        for (nodes, 0..) |*n, i| {
+            if (n.id == 0 or n.id >= SPECIAL or f.tree.node_index.contains(n.id) or ids.contains(n.id)) return error.InvalidId;
+            if (i == 0) {
+                if (n.parent != 0) return error.InvalidRoot;
+                depth[i] = 0;
+            } else {
+                const parent = ids.get(n.parent) orelse return error.UnknownParent;
+                switch (nodes[parent].kind) {
+                    c.VP_COLUMN, c.VP_ROW, c.VP_SCROLL, c.VP_DIALOG, c.VP_LISTBOX => {},
+                    else => return error.InvalidParent,
+                }
+                counts[parent] += 1;
+                depth[i] = depth[parent] + 1;
+                if (depth[i] > 256) return error.TreeTooDeep;
+            }
+            try ids.put(a, n.id, i);
+        }
+        for (nodes, entries, counts) |*n, *out, count| {
+            out.* = try self.makeNode(n);
+            if (count != 0) out.children = try a.alloc(VNode, count);
+        }
+        @memset(counts, 0);
+        // A VNode borrows its child slice, so the copies made here share
+        // the storage reserved above, even for non-contiguous siblings.
+        for (nodes[1..], 1..) |*n, i| {
+            const parent = ids.get(n.parent).?;
+            entries[parent].children[counts[parent]] = entries[i];
+            counts[parent] += 1;
+        }
+        return entries[0];
+    }
+
+    fn makeNode(self: *App, n: *const c.VpNode) !VNode {
+        const a = self.arena.allocator();
+        const ctrl = Controls{ .arena = a };
+        for ([_]f32{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.scroll_top, n.line_height, n.min_text_size, n.scroll_left }) |v| {
+            if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
+        }
+        const label = try copy(a, n.label) orelse "";
+        const value = try copy(a, n.value) orelse "";
+        const action = try copy(a, n.action);
+        const disabled = n.flags & c.VP_DISABLED != 0;
+        var states: std.ArrayList([]const u8) = .empty;
+        inline for (.{ c.VP_SELECTED, c.VP_DISABLED, c.VP_INVALID, c.VP_READ_ONLY, c.VP_CHECKED, c.VP_EXPANDED }, .{ "selected", "disabled", "invalid", "read-only", "checked", "expanded" }) |flag, name| {
+            if (n.flags & flag != 0) try states.append(a, name);
+        }
+        const id = n.id;
+        var v: VNode = switch (n.kind) {
+            c.VP_COLUMN, c.VP_ROW, c.VP_SCROLL, c.VP_DIALOG, c.VP_LISTBOX => .{
+                .id = id,
+                .node_type = if (n.kind == c.VP_SCROLL) .scroll else .box,
+                .children = &.{},
+                .props = .{
+                    .direction = if (n.kind == c.VP_ROW) .row else .column,
+                    .@"align" = if (n.flags & c.VP_CENTER != 0) .center else .stretch,
+                    .scroll_top = n.scroll_top,
+                    .role = switch (n.kind) {
+                        c.VP_DIALOG => .dialog,
+                        c.VP_LISTBOX => .listbox,
+                        else => if (label.len > 0) .group else null,
+                    },
+                    .name = label,
+                    .background = if (n.parent == 0) .token(Token.surface) else null,
+                },
+            },
+            c.VP_TEXT, c.VP_HEADING, c.VP_STATUS => .{
+                .id = id,
+                .node_type = .text,
+                .children = &.{},
+                .props = .{
+                    .content = label,
+                    .role = switch (n.kind) {
+                        c.VP_HEADING => .heading,
+                        c.VP_STATUS => .status,
+                        else => null,
+                    },
+                    .color = .token(Token.text_primary),
+                    .weight = if (n.kind == c.VP_HEADING) .bold else null,
+                    .text_align = if (n.flags & c.VP_CENTER != 0) .center else .left,
+                },
+            },
+            c.VP_BUTTON => try ctrl.button(id, .{ .label = label, .action = action, .primary = n.flags & c.VP_PRIMARY != 0, .states = states.items }),
+            c.VP_CHECKBOX => try ctrl.checkbox(id, .{ .label = label, .action = action, .checked = n.flags & c.VP_CHECKED != 0, .disabled = disabled }),
+            c.VP_COMBOBOX => try ctrl.combo(id, .{ .name = label, .value = value, .action = action, .expanded = n.flags & c.VP_EXPANDED != 0, .disabled = disabled }),
+            c.VP_OPTION => try ctrl.listItem(id, .{ .label = label, .states = states.items }),
+            c.VP_FIELD => ctrl.field(id, .{ .name = label, .value = value, .placeholder = try copy(a, n.placeholder) orelse "", .states = states.items }),
+            c.VP_SPLITTER => try ctrl.splitter(id, n.parent, .{
+                .name = label,
+                .percent = n.range_value,
+                .min = n.range_min,
+                .max = if (n.range_max > 0) n.range_max else 100,
+                .stacked = n.flags & c.VP_STACKED != 0,
+            }),
+            c.VP_SLIDER => try ctrl.slider(id, .{
+                .name = label,
+                .label = if (value.len == 0) null else value,
+                .disabled = disabled,
+                .action = action,
+                .range = .{ .min = n.range_min, .max = n.range_max, .step = if (n.range_step == 0) 1 else n.range_step, .value = n.range_value },
+            }),
+            c.VP_SURFACE => .{ .id = id, .node_type = .canvas, .children = &.{}, .props = .{ .surface = true, .name = label, .role = .img, .interactive = .focusable } },
+            c.VP_SEPARATOR => .{ .id = id, .node_type = .separator, .children = &.{}, .props = .{} },
+            else => return error.UnknownNodeKind,
+        };
+        // Reserve private child IDs independently of the app's numbering.
+        try self.numberChildren(v.children);
+        const p = &v.props;
+        p.action = action;
+        p.description = try copy(a, n.description);
+        p.disabled = disabled;
+        p.toggle = n.flags & c.VP_TOGGLE != 0;
+        p.multiline = n.flags & c.VP_MULTILINE != 0;
+        if (n.flags & c.VP_KEEP_FOCUS != 0) {
+            p.preserve_focus = true;
+            p.tab_index = -1;
+        }
+        if (n.flags & c.VP_ACTIVATABLE != 0) p.interactive = .clickable;
+        if (n.flags & c.VP_FOCUSABLE != 0 and p.interactive == null) p.interactive = .focusable;
+        if (n.flags & c.VP_SKIP_TAB != 0) p.tab_index = -1;
+        if (n.collection != null) {
+            const info = n.collection[0];
+            p.role = switch (info.role) {
+                c.VP_ROLE_AUTO => p.role,
+                c.VP_ROLE_GRID => .grid,
+                c.VP_ROLE_ROWGROUP => .rowgroup,
+                c.VP_ROLE_ROW => .row,
+                c.VP_ROLE_COLUMNHEADER => .columnheader,
+                c.VP_ROLE_ROWHEADER => .rowheader,
+                c.VP_ROLE_GRIDCELL => .gridcell,
+                c.VP_ROLE_TREE => .tree,
+                c.VP_ROLE_TREEITEM => .treeitem,
+                c.VP_ROLE_LIST => .list,
+                c.VP_ROLE_LISTITEM => .listitem,
+                else => return error.InvalidRole,
+            };
+            p.collection = .{
+                .rows = info.rows,
+                .columns = info.columns,
+                .row = info.row,
+                .column = info.column,
+                .level = info.level,
+                .position = info.position,
+                .size = info.size,
+                .active = info.active,
+                .controls = info.controls,
+                .branch = n.flags & c.VP_BRANCH != 0,
+                .sort = switch (info.sort) {
+                    c.VP_UNSORTED => null,
+                    c.VP_ASCENDING => .ascending,
+                    c.VP_DESCENDING => .descending,
+                    else => return error.InvalidSort,
+                },
+            };
+        }
+        if (n.input_mode > c.VP_KEYS_URL) return error.InvalidInputMode;
+        if (n.input_mode != 0) p.input_mode = @enumFromInt(n.input_mode);
+        if (n.flags & c.VP_BOLD != 0) p.weight = .bold;
+        if (n.width > 0) p.width = .{ .number = n.width };
+        if (n.height > 0) p.height = .{ .number = n.height };
+        if (n.min_width > 0) p.min_width = n.min_width;
+        if (n.max_width > 0) p.max_width = n.max_width;
+        if (n.min_height > 0) p.min_height = n.min_height;
+        if (n.max_height > 0) p.max_height = n.max_height;
+        if (n.flex > 0) p.flex = n.flex;
+        if (n.gap > 0) p.gap = n.gap;
+        if (n.padding_x > 0 or n.padding_y > 0) p.padding = .{ .axis = .{ n.padding_y, n.padding_x } };
+        if (n.size > 0) p.size = n.size;
+        if (n.min_text_size > 0) p.min_text_size = n.min_text_size;
+        if (n.line_height > 0) p.line_height = n.line_height;
+        if (n.scroll_left > 0) p.scroll_left = n.scroll_left;
+        if (n.text_overflow > c.VP_SCROLL_TEXT) return error.InvalidTextOverflow;
+        if (n.text_overflow != 0) p.text_overflow = @enumFromInt(n.text_overflow);
+        if (n.radius > 0) p.border_radius = n.radius;
+        if (try copy(a, n.foreground)) |color| p.color = .{ .literal = color };
+        if (try copy(a, n.background)) |color| p.background = .{ .literal = color };
+        if (n.rule_count != 0) {
+            if (n.rules == null or n.rule_count > 65535) return error.InvalidRules;
+            var lists: [2]std.ArrayList(Rule) = .{ .empty, .empty };
+            for (n.rules[0..n.rule_count]) |r| {
+                if (r.axis > c.VP_HEIGHT or r.bound > c.VP_EQUAL) return error.InvalidRule;
+                try lists[r.axis].append(a, .{
+                    .source = switch (r.source) {
+                        c.VP_UNITS => .{ .units = r.value },
+                        c.VP_NATURAL => .{ .natural_of = r.other_id },
+                        c.VP_FINAL => if (r.axis == c.VP_WIDTH) .{ .width_of = r.other_id } else .{ .height_of = r.other_id },
+                        else => return error.InvalidRule,
+                    },
+                    .bound = @enumFromInt(r.bound),
+                    .scale = if (r.scale == 0) 1 else r.scale,
+                    .add = r.offset,
+                });
+            }
+            p.size_rules = lists[0].items;
+            p.height_rules = lists[1].items;
+        }
+        return v;
+    }
+
+    fn numberChildren(self: *App, children: []VNode) !void {
+        for (children) |*child| {
+            child.id = self.next;
+            self.next = std.math.add(u32, self.next, 1) catch return error.TooManyElements;
+            try self.numberChildren(child.children);
+        }
+    }
+
+    fn present(self: *App, out: *Presentation) !void {
+        _ = self.scratch.reset(.retain_capacity);
+        var f = (try self.getFrame()).*;
+        f.arena = self.scratch.allocator();
+        try f.router(0).reconcile();
+        const snapshot = try f.snapshot();
+        const hover = f.tree.node_index.get(snapshot.hover orelse 0);
+        const cursor: []const u8 = if (hover) |n| switch (n.node_type) {
+            .input => "text",
+            else => if (n.props.range) |r| r.cursor() else if (n.props.interactive == .clickable) "pointer" else "default",
+        } else "default";
+        const state = try std.json.Stringify.valueAlloc(f.arena, .{ .ui = snapshot, .cursor = cursor, .issues = f.issues.items }, .{});
+        out.* = .{ .scene = try f.drawList(self.scale), .state = bytes(state) };
+    }
+};
+
+fn copy(a: Allocator, ptr: [*c]const u8) !?[]const u8 {
+    if (ptr == null) return null;
+    const s = std.mem.span(ptr);
+    if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+    return try a.dupe(u8, s);
+}
+
+fn bytes(s: []const u8) c.VpBytes {
+    return .{ .ptr = s.ptr, .len = s.len };
+}
+
+fn slice(s: c.VpBytes) ![]const u8 {
+    if (s.len == 0) return "";
+    if (s.ptr == null or !std.unicode.utf8ValidateSlice(s.ptr[0..s.len])) return error.InvalidUtf8;
+    return s.ptr[0..s.len];
+}
+
+fn bounds(r: c.VpRect) !vp.ComputedLayout {
+    for ([_]f32{ r.x, r.y, r.width, r.height }) |v| if (!std.math.isFinite(v) or @abs(v) > 1e7) return error.InvalidSize;
+    if (r.width < 0 or r.height < 0) return error.InvalidSize;
+    return .{ .x = r.x, .y = r.y, .width = r.width, .height = r.height };
+}
+
+export fn vp_ui_new(version: u32, text: ?*const vp.shared_text.Table) ?*App {
+    if (version != c.VP_ABI_VERSION) return null;
+    const app = alloc.create(App) catch return null;
+    const viewer = vp.embedded.Viewer.init(alloc) catch {
+        alloc.destroy(app);
+        return null;
+    };
+    app.* = .{ .viewer = viewer };
+    if (text) |table| {
+        app.table = table.*;
+        app.stack = app.table.?.asTextStack();
+    }
+    return app;
+}
+
+export fn vp_ui_free(maybe: ?*App) void {
+    const app = maybe orelse return;
+    app.viewer.deinit();
+    app.arena.deinit();
+    app.scratch.deinit();
+    alloc.destroy(app);
+}
+
+export fn vp_ui_error(app: *const App) [*:0]const u8 {
+    return app.last;
+}
+
+export fn vp_ui_layout(app: *App, ptr: ?[*]const c.VpNode, count: usize, width: f32, height: f32, scale: f32, dark: u32) i32 {
+    if (ptr == null or count == 0 or count > 1_000_000) return app.fail(error.InvalidTree);
+    _ = bounds(.{ .x = 0, .y = 0, .width = width, .height = height }) catch |err| return app.fail(err);
+    if (!std.math.isFinite(scale) or scale <= 0 or scale > 16) return app.fail(error.InvalidScale);
+    app.frame = null;
+    _ = app.arena.reset(.retain_capacity);
+    app.next = SPECIAL;
+    app.scale = scale;
+    app.viewer.setDark(dark != 0) catch |err| return app.fail(err);
+    app.frame = app.viewer.begin(app.arena.allocator(), if (app.stack) |*s| s else null, width, height);
+    const root = app.build(ptr.?[0..count]) catch |err| return app.fail(err);
+    app.frame.?.layoutRoot(root) catch |err| return app.fail(err);
+    return 0;
+}
+
+export fn vp_ui_overlay(app: *App, ptr: ?[*]const c.VpNode, count: usize, box: c.VpRect, modal: u32) i32 {
+    if (ptr == null or count == 0 or count > 1_000_000) return app.fail(error.InvalidTree);
+    const rect = bounds(box) catch |err| return app.fail(err);
+    const frame = app.getFrame() catch |err| return app.fail(err);
+    const root = app.build(ptr.?[0..count]) catch |err| return app.fail(err);
+    frame.overlay(root, rect, modal != 0) catch |err| return app.fail(err);
+    return 0;
+}
+
+export fn vp_ui_bounds(app: *const App, id: u32, out: *c.VpRect) i32 {
+    const frame = if (app.frame) |*f| f else return -1;
+    const r = frame.bounds(id) orelse return -1;
+    out.* = .{ .x = r.x, .y = r.y, .width = r.width, .height = r.height };
+    return 0;
+}
+
+export fn vp_ui_draw(app: *App, id: u32, box: c.VpRect, tint: [*c]const u8, label: [*c]const u8, size: f32) i32 {
+    const frame = app.getFrame() catch |err| return app.fail(err);
+    const area = vp.Surface.get(&frame.tree, id) orelse return app.fail(error.UnknownSurface);
+    const rect = bounds(box) catch |err| return app.fail(err);
+    if (!std.math.isFinite(size) or size < 0) return app.fail(error.InvalidSize);
+    const color = (copy(frame.arena, tint) catch |err| return app.fail(err)) orelse return app.fail(error.MissingColor);
+    const value = copy(frame.arena, label) catch |err| return app.fail(err);
+    if (value) |content| {
+        area.draw(.text, rect, .{ .content = content, .color = .{ .literal = color }, .size = if (size > 0) size else null }) catch |err| return app.fail(err);
+    } else {
+        area.draw(.box, rect, .{ .background = .{ .literal = color }, .border_radius = size }) catch |err| return app.fail(err);
+    }
+    return 0;
+}
+
+fn addObject(app: *App, id: u32, box: c.VpRect, n: *const c.VpNode) !void {
+    const frame = try app.getFrame();
+    const a = frame.arena;
+    const area = vp.Surface.get(&frame.tree, id) orelse return error.UnknownSurface;
+    if (n.id == 0 or n.id >= SPECIAL) return error.InvalidId;
+    var states: std.ArrayList([]const u8) = .empty;
+    inline for (.{ c.VP_SELECTED, c.VP_DISABLED, c.VP_CHECKED }, .{ "selected", "disabled", "checked" }) |flag, name| {
+        if (n.flags & flag != 0) try states.append(a, name);
+    }
+    try area.object(n.id, try bounds(box), .{
+        .name = (try copy(a, n.label)) orelse return error.MissingName,
+        .description = try copy(a, n.description),
+        .action = try copy(a, n.action),
+        .states = states.items,
+        .role = switch (n.kind) {
+            c.VP_SURFACE => .img,
+            c.VP_BUTTON => .button,
+            c.VP_CHECKBOX => .checkbox,
+            c.VP_OPTION => .option,
+            c.VP_HEADING => .heading,
+            else => return error.InvalidRole,
+        },
+        .toggle = n.flags & c.VP_TOGGLE != 0,
+        .tab_index = if (n.flags & c.VP_SKIP_TAB != 0) -1 else null,
+        .hit_test = n.flags & c.VP_PRECISE_HIT == 0,
+    });
+}
+
+export fn vp_ui_object(app: *App, id: u32, box: c.VpRect, n: ?*const c.VpNode) i32 {
+    addObject(app, id, box, n orelse return app.fail(error.InvalidNode)) catch |err| return app.fail(err);
+    return 0;
+}
+
+export fn vp_ui_line(app: *App, id: u32, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, tint: [*c]const u8) i32 {
+    const frame = app.getFrame() catch |err| return app.fail(err);
+    const area = vp.Surface.get(&frame.tree, id) orelse return app.fail(error.UnknownSurface);
+    const color = (copy(frame.arena, tint) catch |err| return app.fail(err)) orelse return app.fail(error.MissingColor);
+    area.line(.{ x0, y0 }, .{ x1, y1 }, width, .{ .literal = color }) catch |err| return app.fail(err);
+    return 0;
+}
+
+export fn vp_ui_frame(app: *App, out: *Presentation) i32 {
+    app.present(out) catch |err| return app.fail(err);
+    return 0;
+}
+
+const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture };
+
+fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
+    const f = try app.getFrame();
+    const router = f.router(0);
+    const kind = std.meta.stringToEnum(Kind, try slice(e.kind)) orelse return error.UnknownEvent;
+    const text = try slice(e.text);
+    const core = &app.viewer.core;
+    const target: ?u32 = if (e.target != 0) e.target else null;
+    if (!std.math.isFinite(e.x) or !std.math.isFinite(e.y)) return error.InvalidPoint;
+    const selection: vp.editor.Selection = .{ .anchor = e.a, .caret = e.b };
+    const ev: vp.interaction.Event = switch (kind) {
+        .layout, .scroll, .gesture => return .{},
+        .adjust => return router.dispatch(.{ .adjust = .{ .id = e.target, .value = e.x } }),
+        .down, .move, .up, .click => .{ .input = .{
+            .kind = switch (kind) {
+                .down => .pointer_down,
+                .up => .pointer_up,
+                .click => .click,
+                else => .pointer_move,
+            },
+            .target = target,
+            .x = e.x,
+            .y = e.y,
+            .buttons = if (kind == .down or (kind == .move and core.pressed_node != null)) 1 else 0,
+            .modifiers = e.modifiers,
+            .click_count = @max(1, e.a),
+            .pointer_type = switch (e.b) {
+                1 => .touch,
+                2 => .pen,
+                else => .mouse,
+            },
+        } },
+        .focus, .blur => .{ .input = .{ .kind = if (kind == .focus) .focus else .blur, .target = target } },
+        .cancel => .cancel_pointer,
+        .key, .repeat, .release => .{ .input = .{
+            .kind = .key,
+            .key_name = text,
+            .modifiers = e.modifiers,
+            .phase = switch (kind) {
+                .release => .release,
+                .repeat => .repeat,
+                else => .press,
+            },
+        } },
+        .blink => {
+            if (core.editor) |*ed| ed.caret_visible = e.a != 0;
+            return .{ .handled = true };
+        },
+        .preedit => .{ .preedit = .{ .value = text, .caret = if (e.a == std.math.maxInt(u32)) null else e.a } },
+        .text, .paste, .ime => .{ .text = .{ .value = text, .source = switch (kind) {
+            .ime => .ime,
+            .paste => .paste,
+            else => .keyboard,
+        } } },
+        .select => .{ .selection = selection },
+        .replace => .{ .replace = .{ .value = text, .selection = selection } },
+        .cut => .cut,
+    };
+    if (ev != .input and target != null and core.focus_node != target) return .{};
+    return router.dispatch(ev);
+}
+
+export fn vp_ui_event(app: *App, e: *const c.VpEvent, out: *c.VpResult) i32 {
+    const result = event(app, e) catch |err| return app.fail(err);
+    const index = &app.frame.?.tree.node_index;
+    const adjusted = if (result.adjusted) |v| v.id else 0;
+    const action = if (index.get(result.activated orelse adjusted)) |n| n.props.action orelse "" else "";
+    const value = if (index.get(result.edited orelse result.submitted orelse 0)) |n| n.props.value orelse "" else "";
+    out.* = .{
+        .handled = @intFromBool(result.handled),
+        .activated = result.activated orelse 0,
+        .edited = result.edited orelse 0,
+        .submitted = result.submitted orelse 0,
+        .adjusted = adjusted,
+        .number = if (result.adjusted) |v| v.value else 0,
+        .focus = app.viewer.core.focus_node orelse 0,
+        .action = bytes(action),
+        .value = bytes(value),
+    };
+    return 0;
+}

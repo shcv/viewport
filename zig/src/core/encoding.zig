@@ -497,7 +497,7 @@ fn encodeSpacing(a: Allocator, s: types.Spacing) Allocator.Error!Value {
 
 fn encodeBorder(a: Allocator, b: types.BorderStyle) Allocator.Error!Value {
     var entries: std.ArrayList(Entry) = .empty;
-    if (b.color) |c| try entries.append(a, .{ .key = .{ .str = "color" }, .value = .{ .string = c } });
+    if (b.color) |c| try entries.append(a, .{ .key = .{ .str = "color" }, .value = encodeColor(c) });
     if (b.style) |st| try entries.append(a, .{ .key = .{ .str = "style" }, .value = .{ .string = borderStyleToString(st) } });
     if (b.width) |w| try entries.append(a, .{ .key = .{ .str = "width" }, .value = Value.num(w) });
     return .{ .map = try entries.toOwnedSlice(a) };
@@ -512,15 +512,18 @@ fn encodeShadow(a: Allocator, s: types.ShadowStyle) Allocator.Error!Value {
     return .{ .map = entries };
 }
 
+fn encodeColor(c: types.ColorRef) Value {
+    return switch (c) {
+        .literal => |s| .{ .string = s },
+        .slot => |slot| Value.int(slot),
+    };
+}
+
 fn encodeTextRun(a: Allocator, r: types.TextRun) Allocator.Error!Value {
     var entries: std.ArrayList(Entry) = .empty;
     try entries.append(a, .{ .key = .{ .str = "text" }, .value = .{ .string = r.text } });
     if (r.color) |c| {
-        const v: Value = switch (c) {
-            .literal => |s| .{ .string = s },
-            .slot => |slot| Value.int(slot),
-        };
-        try entries.append(a, .{ .key = .{ .str = "color" }, .value = v });
+        try entries.append(a, .{ .key = .{ .str = "color" }, .value = encodeColor(c) });
     }
     if (r.weight) |w| try entries.append(a, .{ .key = .{ .str = "weight" }, .value = .{ .string = fontWeightToString(w) } });
     if (r.italic) |it| try entries.append(a, .{ .key = .{ .str = "italic" }, .value = .{ .boolean = it } });
@@ -540,7 +543,7 @@ fn encodeNodePropsInto(a: Allocator, entries: *std.ArrayList(Entry), p: types.No
 
     if (p.border) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.BORDER }, .value = try encodeBorder(a, v) });
     if (p.border_radius) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.BORDER_RADIUS }, .value = Value.num(v) });
-    if (p.background) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.BACKGROUND }, .value = .{ .string = v } });
+    if (p.background) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.BACKGROUND }, .value = encodeColor(v) });
     if (p.opacity) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.OPACITY }, .value = Value.num(v) });
     if (p.shadow) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.SHADOW }, .value = try encodeShadow(a, v) });
 
@@ -561,7 +564,7 @@ fn encodeNodePropsInto(a: Allocator, entries: *std.ArrayList(Entry), p: types.No
     if (p.font_family) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.FONT_FAMILY }, .value = .{ .string = fontFamilyToString(v) } });
     if (p.size) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.SIZE }, .value = Value.num(v) });
     if (p.weight) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.WEIGHT }, .value = .{ .string = fontWeightToString(v) } });
-    if (p.color) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.COLOR }, .value = .{ .string = v } });
+    if (p.color) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.COLOR }, .value = encodeColor(v) });
     if (p.decoration) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.DECORATION }, .value = .{ .string = textDecorationToString(v) } });
     if (p.text_align) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.TEXT_ALIGN }, .value = .{ .string = textAlignToString(v) } });
     if (p.italic) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.ITALIC }, .value = .{ .boolean = v } });
@@ -1105,10 +1108,16 @@ fn decodeDimension(v: Value) EncodingError!types.Dimension {
     };
 }
 
+/// A color string, or the number of the slot that holds it.
+fn decodeColor(v: Value) EncodingError!types.ColorRef {
+    if (v == .string) return .{ .literal = v.string };
+    return .{ .slot = std.math.cast(u32, try v.asU64()) orelse return error.UnexpectedType };
+}
+
 fn decodeBorder(v: Value) EncodingError!types.BorderStyle {
     var b = types.BorderStyle{};
     if (v.mapGetStr("width")) |wv| b.width = @floatCast(try wv.asF64());
-    if (v.mapGetStr("color")) |cv| b.color = try cv.asString();
+    if (v.mapGetStr("color")) |cv| b.color = try decodeColor(cv);
     if (v.mapGetStr("style")) |sv| b.style = borderStyleFromString(try sv.asString());
     return b;
 }
@@ -1126,11 +1135,7 @@ fn decodeTextRun(v: Value) EncodingError!types.TextRun {
     var r = types.TextRun{ .text = "" };
     if (v.mapGetStr("text")) |tv| r.text = try tv.asString();
     if (v.mapGetStr("color")) |cv| {
-        r.color = switch (cv) {
-            .string => |s| .{ .literal = s },
-            .uint => |n| .{ .slot = @intCast(n) },
-            else => null,
-        };
+        r.color = try decodeColor(cv);
     }
     if (v.mapGetStr("weight")) |wv| r.weight = fontWeightFromString(try wv.asString());
     if (v.mapGetStr("italic")) |iv| r.italic = try iv.asBool();
@@ -1156,7 +1161,7 @@ fn decodeNodePropsFrom(a: Allocator, entries: []const Entry, props: *types.NodeP
             NodeKey.MARGIN => props.margin = try decodeSpacing(v),
             NodeKey.BORDER => props.border = try decodeBorder(v),
             NodeKey.BORDER_RADIUS => props.border_radius = @floatCast(try v.asF64()),
-            NodeKey.BACKGROUND => props.background = try v.asString(),
+            NodeKey.BACKGROUND => props.background = try decodeColor(v),
             NodeKey.OPACITY => props.opacity = @floatCast(try v.asF64()),
             NodeKey.SHADOW => props.shadow = try decodeShadow(v),
             NodeKey.WIDTH => props.width = try decodeDimension(v),
@@ -1170,7 +1175,7 @@ fn decodeNodePropsFrom(a: Allocator, entries: []const Entry, props: *types.NodeP
             NodeKey.FONT_FAMILY => props.font_family = fontFamilyFromString(try v.asString()),
             NodeKey.SIZE => props.size = @floatCast(try v.asF64()),
             NodeKey.WEIGHT => props.weight = fontWeightFromString(try v.asString()),
-            NodeKey.COLOR => props.color = try v.asString(),
+            NodeKey.COLOR => props.color = try decodeColor(v),
             NodeKey.DECORATION => props.decoration = textDecorationFromString(try v.asString()),
             NodeKey.TEXT_ALIGN => props.text_align = textAlignFromString(try v.asString()),
             NodeKey.ITALIC => props.italic = try v.asBool(),
@@ -1409,4 +1414,23 @@ test "WireMessage.asProtocolMessage / fromProtocolMessage" {
     // ownership scope, so ProtocolMessage itself was not widened).
     const err_msg = WireMessage{ .error_msg = .{ .code = "x", .message = "y" } };
     try std.testing.expect(err_msg.asProtocolMessage() == null);
+}
+
+test "theme colors on boxes, borders and text survive the trip" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const props: types.NodeProps = .{
+        .background = .{ .slot = 1 },
+        .border = .{ .width = 1, .color = .{ .slot = 4 } },
+        .color = .{ .slot = 4096 },
+    };
+    var entries: std.ArrayList(Entry) = .empty;
+    try encodeNodePropsInto(a, &entries, props);
+    var back: types.NodeProps = .{};
+    var unknowns: std.ArrayList(types.UnknownProp) = .empty;
+    try decodeNodePropsFrom(a, entries.items, &back, &unknowns);
+    try std.testing.expectEqual(props.background, back.background);
+    try std.testing.expectEqual(props.border, back.border);
+    try std.testing.expectEqual(props.color, back.color);
 }

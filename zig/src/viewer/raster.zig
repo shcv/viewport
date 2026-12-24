@@ -130,6 +130,32 @@ pub const Framebuffer = struct {
         return @intFromFloat(@max(0.0, @min(255.0, @round(v))));
     }
 
+    /// Capsule centered in an unrotated w by h box, then rotated about
+    /// its center. Match the surface shader's distance and coverage.
+    pub fn strokeSegment(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, axis: [2]f32, color: RGBA) void {
+        const cx = x + w / 2;
+        const cy = y + h / 2;
+        const half = @max(0, (w - h) / 2);
+        const radius = h / 2;
+        const dx = @abs(axis[0]) * half + radius + 1;
+        const dy = @abs(axis[1]) * half + radius + 1;
+        const bounds = self.clip();
+        var j = @max(bounds.y0, ifloor(cy - dy));
+        while (j < @min(bounds.y1, iceil(cy + dy))) : (j += 1) {
+            var i = @max(bounds.x0, ifloor(cx - dx));
+            while (i < @min(bounds.x1, iceil(cx + dx))) : (i += 1) {
+                const px = @as(f32, @floatFromInt(i)) + 0.5 - cx;
+                const py = @as(f32, @floatFromInt(j)) + 0.5 - cy;
+                const t = std.math.clamp(px * axis[0] + py * axis[1], -half, half);
+                const u = px - t * axis[0];
+                const v = py - t * axis[1];
+                var tint = color;
+                tint.a *= std.math.clamp(0.5 + radius - @sqrt(u * u + v * v), 0, 1);
+                self.blend(i, j, tint);
+            }
+        }
+    }
+
     pub fn fillRect(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, color: RGBA) void {
         const c = self.clip();
         const x0 = @max(c.x0, ifloor(x));

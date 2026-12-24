@@ -21,11 +21,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
-const text_runs = @import("../core/text_runs.zig");
 const text_stack_mod = @import("text_stack.zig");
 const TextStack = text_stack_mod.TextStack;
+const constraints = @import("constraints.zig");
 
 const RenderNode = types.RenderNode;
+const Axis = constraints.Axis;
+const Ranges = std.AutoHashMapUnmanaged(u32, constraints.Range);
 const ComputedLayout = types.ComputedLayout;
 const NodeType = types.NodeType;
 const Dimension = types.Dimension;
@@ -73,7 +75,7 @@ pub fn wrapTextWithOffsets(allocator: Allocator, content: []const u8, max_width:
     const scale = scaleFor(size);
     const char_w = ADVANCE * scale;
     const cols_f = @floor(max_width / char_w);
-    const cols: usize = if (cols_f < 1) 1 else @intFromFloat(cols_f);
+    const cols: usize = if (cols_f < 1) 1 else if (cols_f >= @as(f32, @floatFromInt(content.len))) content.len else @intFromFloat(cols_f);
 
     var out: std.ArrayList(WrappedLine) = .empty;
     var hard_start: usize = 0;
@@ -108,8 +110,14 @@ pub fn wrapTextWithOffsets(allocator: Allocator, content: []const u8, max_width:
                 // A single word longer than the line hard-breaks.
                 var rest = word;
                 var rest_start = hard_start + word_pos;
-                while (charLen(rest) > cols) {
-                    const cut = @min(cols, rest.len);
+                var remaining = charLen(rest);
+                while (remaining > cols) {
+                    var cut: usize = 0;
+                    for (0..cols) |_| {
+                        if (cut >= rest.len) break;
+                        cut = @min(rest.len, cut + (std.unicode.utf8ByteSequenceLength(rest[cut]) catch 1));
+                    }
+                    remaining -= cols;
                     try out.append(allocator, .{ .text = try allocator.dupe(u8, rest[0..cut]), .start = rest_start });
                     rest = rest[cut..];
                     rest_start += cut;
@@ -148,28 +156,47 @@ pub fn measureTextBlock(allocator: Allocator, content: []const u8, max_width: f3
     return .{ .width = width, .height = @as(f32, @floatFromInt(lines.len)) * LINE_HEIGHT * scale, .lines = lines };
 }
 
-/// `measureTextBlock`, but measuring each wrapped line's width through a
-/// `TextStack` instead of the hardcoded `textWidth`/monospace-advance
-/// formula — the platform-metrics path referenced by
-/// `specs/design-decisions.md`'s hybrid canonical/platform decision: when a
-/// viewer opts into `.platform` text metrics, layout geometry itself may
-/// differ from the canonical bitmap font's (that's why ENV declares which
-/// stack is active, so apps/proxies know their own canonical measurement
-/// may not match). Wrapping (line breaks) still runs through the
-/// canonical `wrapText` in both modes — reflow-only's contract is about
-/// exact pixel geometry, not about which characters land on which line,
-/// and greedy word-wrap over the monospace-equivalent column count is a
-/// reasonable approximation either way (a full re-wrap using per-line
-/// platform advances is deferred, see zig/CLAUDE.md's text-stack section).
-pub fn measureTextBlockWithStack(allocator: Allocator, stack: *const TextStack, content: []const u8, max_width: f32, size: ?f32) !TextBlock {
-    const lines = try wrapText(allocator, content, max_width, size);
+/// Wraps with the stack's own widths when it has them, otherwise with the
+/// embedded font's fixed widths. Layout and both painters call this, so they
+/// always agree on the lines.
+pub fn wrapLines(allocator: Allocator, stack: ?*const TextStack, content: []const u8, max_width: f32, opts: text_stack_mod.ShapeOptions) ![]WrappedLine {
+    if (stack) |s| if (s.wrapFn) |wrap| {
+        const ranges = try wrap(s.ptr, allocator, content, opts, max_width);
+        const lines = try allocator.alloc(WrappedLine, ranges.len);
+        for (lines, ranges) |*line, r| line.* = .{ .text = content[r.start..r.end], .start = r.start };
+        return lines;
+    };
+    return wrapTextWithOffsets(allocator, content, max_width, opts.size);
+}
+
+pub const Paragraph = @import("paragraph.zig").Paragraph;
+/// A node's own text options, before any runs: its face, then its own size and
+/// weight on top.
+pub fn baseOptions(stack: ?*const TextStack, props: types.NodeProps) text_stack_mod.ShapeOptions {
+    const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = props.size, .bold = props.weight == .bold, .line_height = props.line_height };
+    const face = faces.get(props.face);
+    return .{
+        .size = if (props.size) |s| s * faces.scale else face.size,
+        .bold = if (props.weight) |w| w == .bold else face.bold,
+        .family = face.family,
+        .line_height = props.line_height orelse face.line_height,
+    };
+}
+
+/// `measureTextBlock` with a stack's own widths and line height.
+pub fn measureTextBlockWithStack(allocator: Allocator, stack: *const TextStack, content: []const u8, max_width: f32, opts: text_stack_mod.ShapeOptions) !TextBlock {
+    const wrapped = try wrapLines(allocator, stack, content, max_width, opts);
+    const lines = try allocator.alloc([]const u8, wrapped.len);
     var width: f32 = 0;
-    var line_height: f32 = LINE_HEIGHT * scaleFor(size);
-    for (lines) |l| {
-        const m = stack.measureLine(l, .{ .size = size });
+    var line_height: f32 = LINE_HEIGHT * scaleFor(opts.size);
+    for (lines, wrapped) |*text, line| {
+        text.* = line.text;
+        const m = stack.measureLine(line.text, opts);
         width = @max(width, m.width);
         line_height = m.line_height;
     }
+    // Boxes get whole-number sizes. Rounding down would wrap the text again.
+    width = @min(@ceil(width), @max(width, max_width));
     return .{ .width = width, .height = @as(f32, @floatFromInt(lines.len)) * line_height, .lines = lines };
 }
 
@@ -212,6 +239,20 @@ fn clampAxis(v: f32, min: ?f32, max: ?f32) f32 {
     return @max(0, r);
 }
 
+/// Room around an input's text: its own padding and border, or the defaults.
+pub fn inputInsets(node: *const RenderNode) @TypeOf(insetsOf(node)) {
+    if (node.props.padding != null) return insetsOf(node);
+    const x = INPUT_PAD_X + INPUT_BORDER;
+    const y = INPUT_PAD_Y + INPUT_BORDER;
+    return .{ .top = y, .right = x, .bottom = y, .left = x };
+}
+
+/// Where the text starts. The default is one above the middle, to match the
+/// TypeScript reference pixel for pixel.
+pub fn inputTextTop(node: *const RenderNode) f32 {
+    return if (node.props.padding != null) insetsOf(node).top else INPUT_PAD_Y;
+}
+
 fn isRow(node: *const RenderNode) bool {
     return (node.props.direction orelse .column) == .row;
 }
@@ -243,6 +284,11 @@ pub const LayoutEngine = struct {
     /// `PlatformStack` instead, once a viewer has opted into `.platform`
     /// text metrics.
     text_stack: ?*const TextStack = null,
+    /// Width ranges from `size_rules`, for the elements that have any.
+    ranges: Ranges = .empty,
+    height_ranges: Ranges = .empty,
+    /// Problems with `size_rules` in the last layout. Valid until the next.
+    issues: std.ArrayList(constraints.Issue) = .empty,
 
     pub fn init(allocator: Allocator) LayoutEngine {
         return .{ .allocator = allocator, .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -259,14 +305,157 @@ pub const LayoutEngine = struct {
     /// Lay out the tree into a viewport of width × height px. Writes
     /// `node.computed_layout` on every visited node.
     pub fn layout(self: *LayoutEngine, root: *RenderNode, width: f32, height: f32) !LayoutResult {
+        return self.layoutAt(root, .{ .width = width, .height = height });
+    }
+
+    /// Lay out an independent layer at a caller-selected origin.
+    pub fn layoutAt(self: *LayoutEngine, root: *RenderNode, rect: ComputedLayout) !LayoutResult {
         _ = self.arena.reset(.retain_capacity);
+        self.ranges = .empty;
+        self.height_ranges = .empty;
+        self.issues = .empty;
+        // Validate both graphs before consulting the text stack. Width
+        // depends only on width. Heights may read line breaks at that
+        // width, but no edge runs from height back to width.
+        const a = self.arena.allocator();
+        const widths = try constraints.Plan.buildAxis(a, root, .width);
+        const heights = try constraints.Plan.buildAxis(a, root, .height);
+        if (widths) |plan| try self.solve(&plan);
         var result = LayoutResult{
             .rects = std.AutoHashMap(u32, ComputedLayout).init(self.allocator),
             .parents = std.AutoHashMap(u32, *RenderNode).init(self.allocator),
             .paint_order = .empty,
         };
-        try self.arrange(root, 0, 0, width, height, &result);
+        errdefer result.deinit(self.allocator);
+        if (heights) |plan| {
+            // Reuse the normal flex algorithm to get exact assigned widths
+            // (including padding, percentage widths, gaps and rounding).
+            // Keep only the final pass's space diagnostics and paint order.
+            const n = self.issues.items.len;
+            try self.arrange(root, rect.x, rect.y, rect.width, rect.height, &result);
+            self.issues.shrinkRetainingCapacity(n);
+            result.paint_order.clearRetainingCapacity();
+            try self.solve(&plan);
+        }
+        for ([_]Axis{ .width, .height }, [_]f32{ rect.width, rect.height }) |axis, size| {
+            if (self.map(axis).get(root.id)) |range| {
+                if (range.min > size + 0.01) try self.issues.append(a, axis.shortage(root.id, range.min - size));
+            }
+        }
+        try self.arrange(root, rect.x, rect.y, rect.width, rect.height, &result);
         return result;
+    }
+
+    /// The least width, in whole units up to `limit`, at which every size rule
+    /// holds. Null if none does. Meant for tests and design tools.
+    pub fn leastWidth(self: *LayoutEngine, root: *RenderNode, height: f32, limit: u32) !?f32 {
+        return self.least(root, .width, height, limit);
+    }
+
+    pub fn leastHeight(self: *LayoutEngine, root: *RenderNode, width: f32, limit: u32) !?f32 {
+        return self.least(root, .height, width, limit);
+    }
+
+    fn least(self: *LayoutEngine, root: *RenderNode, axis: Axis, other: f32, limit: u32) !?f32 {
+        var low: u64 = 0;
+        var high = @as(u64, limit) + 1;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const size: f32 = @floatFromInt(mid);
+            var result = try self.layout(root, if (axis == .width) size else other, if (axis == .height) size else other);
+            result.deinit(self.allocator);
+            if (self.issues.items.len == 0) high = mid else low = mid + 1;
+        }
+        return if (low > limit) null else @floatFromInt(low);
+    }
+
+    fn map(self: *const LayoutEngine, axis: Axis) *const Ranges {
+        return if (axis == .width) &self.ranges else &self.height_ranges;
+    }
+
+    /// Compute each natural and final size once in dependency order.
+    fn solve(self: *LayoutEngine, plan: *const constraints.Plan) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        const axis = plan.axis;
+        const ranges = if (axis == .width) &self.ranges else &self.height_ranges;
+        try self.issues.appendSlice(arena, plan.issues);
+        const values = try arena.alloc(f32, plan.order.len);
+        for (plan.order) |cell| {
+            const n = cell / 2;
+            const node = plan.nodes[n];
+            if (cell % 2 == 0) {
+                values[cell] = try self.naturalSize(node, plan, values);
+                continue;
+            }
+            const natural = values[cell - 1];
+            const rules = axis.rules(node.props);
+            if (rules.len == 0) {
+                values[cell] = natural;
+                continue;
+            }
+            var range: constraints.Range = .{ .min = axis.min(node.props) orelse 0 };
+            if (axis.max(node.props)) |m| range.max = @max(range.min, m);
+            for (rules, 0..) |rule, r| {
+                if (plan.isDropped(n, r)) continue;
+                const source = switch (rule.source) {
+                    .units => |u| u,
+                    else => values[constraints.sourceCell(&plan.index, rule.source).?],
+                };
+                const target = source * rule.scale + rule.add;
+                if (!std.math.isFinite(target)) {
+                    try self.issues.append(arena, .{ .axis = axis, .kind = .invalid_rule, .node = node.id, .rule = r });
+                    continue;
+                }
+                const apart = constraints.narrow(&range, rule.bound, target);
+                if (apart > 0) try self.issues.append(arena, .{ .axis = axis, .kind = .contradiction, .node = node.id, .rule = r, .amount = apart });
+            }
+            try ranges.put(arena, node.id, range);
+            values[cell] = @min(@max(natural, range.min), range.max);
+        }
+    }
+
+    fn naturalSize(self: *LayoutEngine, node: *const RenderNode, plan: *const constraints.Plan, values: []const f32) Allocator.Error!f32 {
+        const axis = plan.axis;
+        const p = node.props;
+        if (axis.fixed(p)) |v| return clampAxis(v, axis.min(p), axis.max(p));
+        const value = switch (node.node_type) {
+            .separator => if (axis == .width) @as(f32, 0) else SEPARATOR_HEIGHT,
+            .box, .scroll => size: {
+                const ins = insetsOf(node);
+                const kids = node.children.items;
+                const row = node.node_type != .scroll and isRow(node);
+                const sum = row == (axis == .width);
+                var total: f32 = if (sum and kids.len > 1) (p.gap orelse 0) * @as(f32, @floatFromInt(kids.len - 1)) else 0;
+                for (kids) |child| {
+                    const v = values[plan.index.get(child.id).? * 2 + 1];
+                    total = if (sum) total + v else @max(total, v);
+                }
+                break :size total + if (axis == .width) ins.left + ins.right else ins.top + ins.bottom;
+            },
+            else => size: {
+                // Percentages are resolved during allocation. Applying a
+                // percentage to an already assigned width would do it twice.
+                var leaf = node.*;
+                leaf.props.width = null;
+                leaf.props.height = null;
+                const width = if (axis == .width) 1e9 else if (node.computed_layout) |r| r.width else 0;
+                const m = try self.measure(&leaf, width, 1e9);
+                break :size if (axis == .width) m.w else m.h;
+            },
+        };
+        return clampAxis(value, axis.min(p), axis.max(p));
+    }
+
+    fn minimum(self: *const LayoutEngine, node: *const RenderNode, axis: Axis) ?f32 {
+        return if (self.map(axis).get(node.id)) |r| r.min else axis.min(node.props);
+    }
+
+    fn maximum(self: *const LayoutEngine, node: *const RenderNode, axis: Axis) ?f32 {
+        return if (self.map(axis).get(node.id)) |r| r.max else axis.max(node.props);
+    }
+
+    fn clamp(self: *const LayoutEngine, value: f32, node: *const RenderNode, axis: Axis) f32 {
+        return clampAxis(value, self.minimum(node, axis), self.maximum(node, axis));
     }
 
     // ── Measure: intrinsic size within an available width ─────────────
@@ -274,18 +463,15 @@ pub const LayoutEngine = struct {
     pub fn measure(self: *LayoutEngine, node: *const RenderNode, avail_w: f32, avail_h: f32) Allocator.Error!struct { w: f32, h: f32 } {
         const ew = explicitSize(node.props.width, avail_w);
         const eh = explicitSize(node.props.height, avail_h);
-        if (ew != null and eh != null) return .{ .w = ew.?, .h = eh.? };
+        if (ew != null and eh != null) return .{ .w = self.clamp(ew.?, node, .width), .h = self.clamp(eh.?, node, .height) };
 
         var w: f32 = 0;
         var h: f32 = 0;
 
         switch (node.node_type) {
             .text => {
-                const content = try text_runs.textOf(self.arena.allocator(), node.props);
-                const block = if (self.text_stack) |stack|
-                    try measureTextBlockWithStack(self.arena.allocator(), stack, content, ew orelse avail_w, node.props.size)
-                else
-                    try measureTextBlock(self.arena.allocator(), content, ew orelse avail_w, node.props.size);
+                const allowed = @min(avail_w, self.clamp(ew orelse avail_w, node, .width));
+                const block = try Paragraph.build(self.arena.allocator(), self.text_stack, node.props, allowed);
                 w = block.width;
                 h = block.height;
             },
@@ -294,16 +480,17 @@ pub const LayoutEngine = struct {
                 h = SEPARATOR_HEIGHT;
             },
             .input => {
+                const ins = inputInsets(node);
                 const lines: f32 = if (node.props.multiline orelse false) 3 else 1;
                 const label = node.props.value orelse (node.props.placeholder orelse "");
                 if (self.text_stack) |stack| {
-                    const m = stack.measureLine(label, .{ .size = node.props.size });
-                    w = @max(m.width + 2 * (INPUT_PAD_X + INPUT_BORDER), 80);
-                    h = lines * m.line_height + 2 * (INPUT_PAD_Y + INPUT_BORDER);
+                    const m = stack.measureLine(label, baseOptions(stack, node.props));
+                    w = @max(@ceil(m.width) + ins.left + ins.right, 80);
+                    h = lines * m.line_height + ins.top + ins.bottom;
                 } else {
                     const scale = scaleFor(node.props.size);
-                    w = @max(textWidth(label, scale) + 2 * (INPUT_PAD_X + INPUT_BORDER), 80);
-                    h = lines * LINE_HEIGHT * scale + 2 * (INPUT_PAD_Y + INPUT_BORDER);
+                    w = @max(textWidth(label, scale) + ins.left + ins.right, 80);
+                    h = lines * LINE_HEIGHT * scale + ins.top + ins.bottom;
                 }
             },
             .image, .canvas => {
@@ -325,7 +512,7 @@ pub const LayoutEngine = struct {
                         const m = try self.measure(child, inner_w, inner_h);
                         main_sum += m.w;
                     }
-                    const sizes = try self.mainSizes(node.children.items, inner_w - gaps, true, inner_h);
+                    const sizes = try self.mainSizes(node.children.items, inner_w - gaps, true, inner_h, null);
                     for (node.children.items, 0..) |child, i| {
                         const m = try self.measure(child, sizes[i], inner_h);
                         cross_max = @max(cross_max, m.h);
@@ -346,8 +533,8 @@ pub const LayoutEngine = struct {
         if (ew) |v| w = v;
         if (eh) |v| h = v;
         return .{
-            .w = clampAxis(w, node.props.min_width, node.props.max_width),
-            .h = clampAxis(h, node.props.min_height, node.props.max_height),
+            .w = self.clamp(w, node, .width),
+            .h = self.clamp(h, node, .height),
         };
     }
 
@@ -381,7 +568,7 @@ pub const LayoutEngine = struct {
         const kids = node.children.items;
 
         const gaps = gap * @as(f32, @floatFromInt(if (kids.len > 0) kids.len - 1 else 0));
-        const sizes = try self.mainSizes(kids, main - gaps, row, if (row) ch else cw);
+        const sizes = try self.mainSizes(kids, main - gaps, row, if (row) ch else cw, node.id);
 
         var cursor: f32 = if (row) cx else cy;
         var between = gap;
@@ -422,11 +609,11 @@ pub const LayoutEngine = struct {
                 const m = try self.measure(child, if (row) main_size else cross_avail, if (row) cross_avail else main_size);
                 cross_size = if (row) m.h else m.w;
             }
-            cross_size = clampAxis(
-                cross_size,
-                if (row) child.props.min_height else child.props.min_width,
-                if (row) child.props.max_height else child.props.max_width,
-            );
+            const cross: Axis = if (row) .height else .width;
+            cross_size = self.clamp(cross_size, child, cross);
+            if (self.map(cross).contains(child.id) and cross_size > cross_avail + 0.01) {
+                try self.issues.append(self.arena.allocator(), cross.shortage(child.id, cross_size - cross_avail));
+            }
             cross_size = @min(cross_size, cross_avail);
 
             var cross_offset: f32 = 0;
@@ -442,19 +629,67 @@ pub const LayoutEngine = struct {
         }
     }
 
+    /// Keep rule floors when flex allocation or compression would violate
+    /// them. Redistribute space left by a flex item reaching its ceiling.
+    /// At least one more size freezes per pass, so this always terminates.
+    fn holdRanges(self: *LayoutEngine, kids: []*RenderNode, sizes: []f32, main: f32, axis: Axis, report: ?u32) Allocator.Error!void {
+        const ranges = self.map(axis);
+        if (ranges.count() == 0) return;
+        var required: f32 = 0;
+        var any = false;
+        for (kids, sizes) |k, *v| {
+            if (ranges.get(k.id)) |r| {
+                any = true;
+                required += r.min;
+                v.* = std.math.clamp(v.*, r.min, r.max);
+            }
+        }
+        if (!any) return;
+        if (required > main) {
+            for (kids, sizes) |k, *v| v.* = if (ranges.get(k.id)) |r| r.min else 0;
+            if (report) |id| {
+                if (required > main + 0.01) try self.issues.append(self.arena.allocator(), axis.shortage(id, required - main));
+            }
+            return;
+        }
+        for (0..kids.len + 1) |_| {
+            var used: f32 = 0;
+            var shrink: f32 = 0;
+            var grow: f32 = 0;
+            for (kids, sizes) |k, v| {
+                const r = ranges.get(k.id) orelse constraints.Range{};
+                used += v;
+                if (v > r.min) shrink += v;
+                if (v < (self.maximum(k, axis) orelse std.math.inf(f32))) grow += @max(0, k.props.flex orelse 0);
+            }
+            const delta = main - used;
+            if (@abs(delta) < 0.001 or (delta < 0 and shrink <= 0) or (delta > 0 and grow <= 0)) return;
+            for (kids, sizes) |k, *v| {
+                if (delta < 0) {
+                    const r = ranges.get(k.id) orelse constraints.Range{};
+                    if (v.* > r.min) v.* = @max(r.min, v.* + delta * v.* / shrink);
+                } else {
+                    const upper = self.maximum(k, axis) orelse std.math.inf(f32);
+                    if (v.* < upper) v.* = @min(upper, v.* + delta * @max(0, k.props.flex orelse 0) / grow);
+                }
+            }
+        }
+    }
+
     /// Main-axis sizes for a box's children within `main` px: explicit
     /// size, else flex-basis-0 for flex children, else intrinsic.
     /// Positive free space distributes to flex children by weight;
     /// negative free space shrinks compressible children proportionally
     /// (the min-content floor: text never compresses in the column axis,
     /// only box/scroll do). Returns a slice owned by the engine's arena.
-    fn mainSizes(self: *LayoutEngine, kids: []*RenderNode, main: f32, row: bool, cross_avail: f32) Allocator.Error![]f32 {
+    fn mainSizes(self: *LayoutEngine, kids: []*RenderNode, main: f32, row: bool, cross_avail: f32, report: ?u32) Allocator.Error![]f32 {
+        const axis: Axis = if (row) .width else .height;
         const arena = self.arena.allocator();
         const basis = try arena.alloc(f32, kids.len);
         for (kids, 0..) |child, i| {
             const explicit = explicitSize(if (row) child.props.width else child.props.height, main);
             if (explicit) |v| {
-                basis[i] = clampAxis(v, if (row) child.props.min_width else child.props.min_height, if (row) child.props.max_width else child.props.max_height);
+                basis[i] = self.clamp(v, child, axis);
                 continue;
             }
             if ((child.props.flex orelse 0) > 0) {
@@ -477,7 +712,7 @@ pub const LayoutEngine = struct {
                 const f = k.props.flex orelse 0;
                 if (f > 0) {
                     sizes[i] += free * f / flex_total;
-                    sizes[i] = clampAxis(sizes[i], if (row) k.props.min_width else k.props.min_height, if (row) k.props.max_width else k.props.max_height);
+                    sizes[i] = self.clamp(sizes[i], k, axis);
                 }
             }
         } else if (free < 0) {
@@ -494,6 +729,7 @@ pub const LayoutEngine = struct {
                 }
             }
         }
+        try self.holdRanges(kids, sizes, main, axis, report);
         return sizes;
     }
 
@@ -503,8 +739,13 @@ pub const LayoutEngine = struct {
         const gap = node.props.gap orelse 0;
         var y_cursor = cy - (node.props.scroll_top orelse 0);
         for (node.children.items) |child| {
-            const m = try self.measure(child, cw, ch);
-            try self.arrange(child, cx, @round(y_cursor), cw, @round(m.h), result);
+            var child_width = cw;
+            if (self.ranges.get(child.id)) |r| {
+                if (r.min > cw + 0.01) try self.issues.append(self.arena.allocator(), Axis.width.shortage(child.id, r.min - cw));
+                child_width = @min(cw, r.max);
+            }
+            const m = try self.measure(child, child_width, ch);
+            try self.arrange(child, cx, @round(y_cursor), child_width, @round(m.h), result);
             y_cursor += m.h + gap;
         }
     }

@@ -54,7 +54,7 @@ const PayloadCorpus = struct {
 fn readCorpus(allocator: Allocator) !std.json.Parsed(PayloadCorpus) {
     const path = try std.fs.path.join(allocator, &.{ golden_paths.dir, "payloads.json" });
     defer allocator.free(path);
-    const data = try std.fs.cwd().readFileAlloc(allocator, path, 1 << 20);
+    const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(1 << 20));
     defer allocator.free(data);
     return std.json.parseFromSlice(PayloadCorpus, allocator, data, .{
         .ignore_unknown_fields = true,
@@ -79,6 +79,14 @@ fn hexAlloc(allocator: Allocator, hex: []const u8) ![]u8 {
 
 fn obj(v: JsonValue) std.json.ObjectMap {
     return v.object;
+}
+
+fn getColor(o: std.json.ObjectMap, key: []const u8) ?types.ColorRef {
+    return switch (o.get(key) orelse return null) {
+        .string => |c| .{ .literal = c },
+        .integer => |slot| .{ .slot = @intCast(slot) },
+        else => null,
+    };
 }
 
 fn getStr(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -278,7 +286,7 @@ fn jsonToSpacing(v: JsonValue) types.Spacing {
 fn jsonToTextRun(v: JsonValue) types.TextRun {
     const o = obj(v);
     var r = types.TextRun{ .text = o.get("text").?.string };
-    if (getStr(o, "color")) |c| r.color = .{ .literal = c };
+    r.color = getColor(o, "color");
     if (getStr(o, "weight")) |w| r.weight = jsonToFontWeight(w);
     if (o.get("italic")) |it| r.italic = it.bool;
     if (getStr(o, "decoration")) |d| r.decoration = jsonToTextDecoration(d);
@@ -297,12 +305,12 @@ fn jsonToNodeProps(a: Allocator, v: JsonValue) !types.NodeProps {
         const bo = obj(bv);
         var b = types.BorderStyle{};
         if (bo.get("width")) |w| b.width = @floatCast(getF64(w));
-        if (getStr(bo, "color")) |c| b.color = c;
+        b.color = getColor(bo, "color");
         if (getStr(bo, "style")) |s| b.style = jsonToBorderStyle(s);
         props.border = b;
     }
     if (o.get("borderRadius")) |br| props.border_radius = @floatCast(getF64(br));
-    if (getStr(o, "background")) |bg| props.background = bg;
+    props.background = getColor(o, "background");
     if (o.get("opacity")) |op| props.opacity = @floatCast(getF64(op));
     if (o.get("shadow")) |sv| {
         const so = obj(sv);
@@ -320,7 +328,7 @@ fn jsonToNodeProps(a: Allocator, v: JsonValue) !types.NodeProps {
         for (arr.items, 0..) |rv, i| runs[i] = jsonToTextRun(rv);
         props.runs = runs;
     }
-    if (getStr(o, "color")) |c| props.color = c;
+    props.color = getColor(o, "color");
     if (o.get("states")) |states_json| {
         const arr = states_json.array;
         const states = try a.alloc([]const u8, arr.items.len);
@@ -333,7 +341,7 @@ fn jsonToNodeProps(a: Allocator, v: JsonValue) !types.NodeProps {
 fn jsonToVNode(a: Allocator, v: JsonValue) !types.VNode {
     const o = obj(v);
     const node_type = types.NodeType.fromString(o.get("type").?.string).?;
-    const props = try jsonToNodeProps(a, o.get("props") orelse JsonValue{ .object = std.json.ObjectMap.init(a) });
+    const props = try jsonToNodeProps(a, o.get("props") orelse JsonValue{ .object = .empty });
 
     var children: []types.VNode = &.{};
     if (o.get("children")) |children_json| {

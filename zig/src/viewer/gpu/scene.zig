@@ -32,10 +32,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../../core/types.zig");
-const text_runs = @import("../../core/text_runs.zig");
 const layout_mod = @import("../layout.zig");
 const raster = @import("../raster.zig");
 const font = @import("../font.zig");
+const icons = @import("../icons.zig");
 const paint = @import("../paint.zig");
 const viewer_core_mod = @import("../viewer_core.zig");
 const atlas_mod = @import("atlas.zig");
@@ -99,6 +99,7 @@ pub const RectPrimitive = struct {
     /// rects). Ring mode works for `corner_radius = 0` too (a square ring),
     /// so non-rounded borders route through the same field.
     border_width: f32 = 0,
+    stroke_axis: ?[2]f32 = null,
     clip: ClipRect,
 };
 
@@ -108,6 +109,9 @@ pub const GlyphPrimitive = struct {
     w: f32,
     h: f32,
     uv: atlas_mod.UvRect,
+    /// Set for glyphs added to the atlas while the scene is built. The atlas
+    /// may still grow, so `uv` is filled in at the end.
+    atlas_key: ?atlas_mod.Key = null,
     color: Color,
     clip: ClipRect,
 };
@@ -162,6 +166,9 @@ pub const Scene = struct {
     }
 };
 
+/// For stacks when the node gives no size. The text engine uses the same.
+const DEFAULT_SIZE: f32 = 14;
+
 const Builder = struct {
     ctx: Ctx,
     /// Mutable so the platform-shaping path (`text_stack != null`) can grow
@@ -177,25 +184,30 @@ const Builder = struct {
     /// `PlatformStack` instead, inserting each newly-seen (glyph_id,
     /// variant) pair into `atlas` on demand via `Atlas.insertGlyph`.
     text_stack: ?*const TextStack = null,
+    /// Target pixels per layout unit. Glyphs are drawn at this resolution.
+    scale: f32 = 1,
+    embedded: bool = false,
 
     fn build(self: *Builder, node: *RenderNode, clip: ClipRect) !void {
         const rect = node.computed_layout orelse return;
         if (rect.width <= 0 or rect.height <= 0) return;
 
         const radius = node.props.border_radius orelse 0;
-        if (node.props.background) |bg_lit| {
-            if (raster.toRGBA(bg_lit)) |bg| try self.scene.pushRect(.{
+        const states = self.ctx.statesFor(node);
+        if (node.props.background) |ref| {
+            if (self.ctx.resolveColorRef(ref, states)) |bg| try self.scene.pushRect(.{
                 .x = rect.x,
                 .y = rect.y,
                 .w = rect.width,
                 .h = rect.height,
                 .color = Color.from(bg),
                 .corner_radius = radius,
+                .stroke_axis = node.stroke_axis,
                 .clip = clip,
             });
         }
         if (node.props.border) |b| {
-            const bc = if (b.color) |c| (raster.toRGBA(c) orelse paint.FALLBACK_BORDER) else paint.FALLBACK_BORDER;
+            const bc = if (b.color) |c| (self.ctx.resolveColorRef(c, states) orelse paint.FALLBACK_BORDER) else paint.FALLBACK_BORDER;
             try self.pushStrokeRect(rect, b.width orelse 1, Color.from(bc), clip, radius);
         }
 
@@ -213,7 +225,28 @@ const Builder = struct {
                 });
             },
             .input => try self.buildInput(node, rect, clip),
-            .image, .canvas => {
+            .image, .canvas => image: {
+                if (node.props.icon) |icon| {
+                    const size = @min(rect.width, rect.height);
+                    const side = icons.pixels(size * self.scale);
+                    const key = atlas_mod.Key{ .len = 6, .style = side, .variant = @intFromEnum(icon) };
+                    if (!self.atlas.regions.contains(key)) {
+                        _ = try self.atlas.insertGlyph(key, side, side, try icons.draw(self.ctx.arena, icon, side));
+                    }
+                    const tint = if (node.props.color) |ref| self.ctx.resolveColorRef(ref, states) else null;
+                    try self.scene.pushGlyph(.{
+                        .x = rect.x + (rect.width - size) / 2,
+                        .y = rect.y + (rect.height - size) / 2,
+                        .w = size,
+                        .h = size,
+                        .uv = .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 },
+                        .atlas_key = key,
+                        .color = Color.from(tint orelse paint.FALLBACK_TEXT),
+                        .clip = clip,
+                    });
+                    break :image;
+                }
+                if (self.embedded and (node.props.surface orelse false)) break :image;
                 const alt = node.props.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
                 try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip, 0);
                 const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
@@ -222,11 +255,17 @@ const Builder = struct {
             .box, .scroll => {},
         }
 
-        if (node.node_type == .scroll) {
+        if (node.node_type == .scroll or (node.props.surface orelse false)) {
             const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
             for (node.children.items) |child| try self.build(child, inner_clip);
         } else {
             for (node.children.items) |child| try self.build(child, clip);
+        }
+
+        if (self.ctx.focusRing(node, states)) |c| {
+            const d = paint.FOCUS_GAP + paint.FOCUS_WIDTH;
+            const outer: ComputedLayout = .{ .x = rect.x - d, .y = rect.y - d, .width = rect.width + 2 * d, .height = rect.height + 2 * d };
+            try self.pushStrokeRect(outer, paint.FOCUS_WIDTH, Color.from(c), clip, radius + d);
         }
     }
 
@@ -261,46 +300,24 @@ const Builder = struct {
     }
 
     fn buildText(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
-        const content = try text_runs.textOf(self.ctx.arena, node.props);
-        if (content.len == 0) return;
-        const size = node.props.size;
-        const scale = font.scaleFor(size);
-        const lines = try layout_mod.wrapTextWithOffsets(self.ctx.arena, content, rect.width, size);
         const text_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
-
+        if (text_clip.x1 <= text_clip.x0 or text_clip.y1 <= text_clip.y0) return;
+        const block = try layout_mod.Paragraph.build(self.ctx.arena, self.text_stack, node.props, rect.width);
         var y = rect.y;
-        for (lines) |line| {
-            var x = rect.x;
-            const align_center = node.props.text_align == .center;
-            const align_right = node.props.text_align == .right;
-            const line_w = if (self.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).width else font.textWidth(line.text, scale);
-            if (align_center or align_right) {
-                const slack = rect.width - line_w;
-                x += if (align_center) @max(0, slack / 2) else @max(0, slack);
-            }
-            x = @round(x);
-
-            if (node.props.runs) |runs| {
-                const segs = try text_runs.sliceRuns(self.ctx.arena, runs, line.start, line.start + line.text.len);
-                for (segs) |seg| {
-                    const style = paint.runPaint(&self.ctx, node, seg.run);
-                    x += try self.buildGlyphRunDispatch(seg.text, x, y, size, Color.from(style.color), .{
-                        .bold = style.bold,
-                        .underline = style.underline,
-                        .strikethrough = style.strikethrough,
-                    }, text_clip);
-                }
-            } else {
-                const style = paint.runPaint(&self.ctx, node, .{ .text = "" });
-                _ = try self.buildGlyphRunDispatch(line.text, x, y, size, Color.from(style.color), .{
-                    .bold = style.bold,
+        for (block.lines) |line| {
+            defer y += block.line_height;
+            if (y >= text_clip.y1) break;
+            if (y + block.line_height <= text_clip.y0) continue;
+            var x = @round(rect.x + line.x);
+            for (line.segments) |seg| {
+                const style = paint.runPaint(&self.ctx, node, seg.run);
+                const opts = @import("../paragraph.zig").withRun(block.options, seg.run);
+                x += try self.buildGlyphRunDispatch(seg.text, x, y, opts, Color.from(style.color), .{
+                    .bold = opts.bold,
                     .underline = style.underline,
                     .strikethrough = style.strikethrough,
                 }, text_clip);
             }
-
-            y += (if (self.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).line_height else font.LINE_HEIGHT * scale);
-            if (y > rect.y + rect.height) break;
         }
     }
 
@@ -308,9 +325,9 @@ const Builder = struct {
     /// (`buildGlyphRunPlatform`) glyph-quad emitter depending on whether
     /// this `Builder` was constructed with a `text_stack` — kept as a thin
     /// wrapper so `buildText`/`buildInput` don't each need the branch.
-    fn buildGlyphRunDispatch(self: *Builder, text: []const u8, x: f32, y: f32, size: ?f32, color: Color, opts: RunOpts, clip: ClipRect) !f32 {
-        if (self.text_stack) |stack| return self.buildGlyphRunPlatform(stack, text, x, y, size, color, clip);
-        return self.buildGlyphRun(text, x, y, size, color, opts, clip);
+    fn buildGlyphRunDispatch(self: *Builder, text: []const u8, x: f32, y: f32, base: text_stack_mod.ShapeOptions, color: Color, opts: RunOpts, clip: ClipRect) !f32 {
+        if (self.text_stack) |stack| return self.buildGlyphRunPlatform(stack, text, x, y, base, color, opts, clip);
+        return self.buildGlyphRun(text, x, y, base.size, color, opts, clip);
     }
 
     const RunOpts = struct { bold: bool = false, underline: bool = false, strikethrough: bool = false };
@@ -333,9 +350,10 @@ const Builder = struct {
         while (it.nextCodepointSlice()) |ch| {
             const drop: f32 = if (font.isDescender(ch)) 2 * s else 0;
             const uv = self.atlas.lookupUv(ch);
-            try self.scene.pushGlyph(.{ .x = cx, .y = top + drop, .w = cell_w, .h = cell_h, .uv = uv, .color = color, .clip = clip });
+            const key = atlas_mod.Key.make(ch, 0);
+            try self.scene.pushGlyph(.{ .x = cx, .y = top + drop, .w = cell_w, .h = cell_h, .uv = uv, .atlas_key = key, .color = color, .clip = clip });
             if (opts.bold) {
-                try self.scene.pushGlyph(.{ .x = cx + 1, .y = top + drop, .w = cell_w, .h = cell_h, .uv = uv, .color = color, .clip = clip });
+                try self.scene.pushGlyph(.{ .x = cx + 1, .y = top + drop, .w = cell_w, .h = cell_h, .uv = uv, .atlas_key = key, .color = color, .clip = clip });
             }
             cx += font.ADVANCE * s;
         }
@@ -370,64 +388,74 @@ const Builder = struct {
     /// (`Atlas.insertGlyph`, idempotent per (glyph_id, variant) — see that
     /// method's doc comment) and emit one `GlyphPrimitive` sampling that
     /// region. Returns the total advance, like `buildGlyphRun` does.
-    fn buildGlyphRunPlatform(self: *Builder, stack: *const TextStack, text: []const u8, x: f32, y: f32, size: ?f32, color: Color, clip: ClipRect) !f32 {
-        const glyphs = try stack.shapeLine(self.ctx.arena, text, .{ .size = size });
+    fn buildGlyphRunPlatform(self: *Builder, stack: *const TextStack, text: []const u8, x: f32, y: f32, shape_opts: text_stack_mod.ShapeOptions, color: Color, opts: RunOpts, clip: ClipRect) !f32 {
+        const size = shape_opts.size;
+        const glyphs = try stack.shapeLine(self.ctx.arena, text, shape_opts);
+        const metrics = stack.measureLine("", shape_opts);
+        const k = self.scale;
+        // Glyphs are placed on whole target pixels, then expressed in layout
+        // units, so the scaled instance lands exactly on those pixels.
+        const baseline = if (metrics.baseline) |b| @round((y + b) * k) else @round(y * k) + font.ASCENT_PAD * font.scaleFor(size) * k;
+        const drawn_size = (size orelse DEFAULT_SIZE) * k;
         var pen_x = x;
-        const top = @round(y) + font.ASCENT_PAD * font.scaleFor(size);
         for (glyphs) |g| {
-            const gx = pen_x + g.x_offset;
-            const variant = text_stack_mod.SubpixelVariant.forX(gx);
-            const raster_glyph = stack.rasterizeGlyph(self.ctx.arena, g.glyph_id, .{ .size = size }, variant) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.RasterizeFailed => {
-                    pen_x += g.advance;
-                    continue;
-                },
-            };
-            if (raster_glyph.width > 0 and raster_glyph.height > 0) {
-                const key = atlas_mod.Key.forGlyphId(g.glyph_id, @intFromEnum(variant));
-                const uv = uv: {
-                    _ = try self.atlas.insertGlyph(key, raster_glyph.width, raster_glyph.height, raster_glyph.bitmap);
-                    break :uv self.atlas.lookupUvFor(key) orelse continue;
+            defer pen_x += g.advance;
+            const at = text_stack_mod.SubpixelVariant.split((pen_x + g.x_offset) * k);
+            const key = atlas_mod.Key.forGlyphId(g.glyph_id, @intFromEnum(at.variant), drawn_size, opts.bold);
+            const r = self.atlas.regions.get(key) orelse miss: {
+                const bitmap = stack.rasterizeGlyph(self.ctx.arena, g.glyph_id, .{ .size = drawn_size, .bold = opts.bold, .family = shape_opts.family }, at.variant) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.RasterizeFailed => continue,
                 };
-                try self.scene.pushGlyph(.{
-                    .x = gx + raster_glyph.bearing_x,
-                    .y = top - raster_glyph.bearing_y + g.y_offset,
-                    .w = @floatFromInt(raster_glyph.width),
-                    .h = @floatFromInt(raster_glyph.height),
-                    .uv = uv,
-                    .color = color,
-                    .clip = clip,
-                });
-            }
-            pen_x += g.advance;
+                break :miss self.atlas.insert(key, bitmap.width, bitmap.height, bitmap.bitmap, bitmap.bearing_x, bitmap.bearing_y) catch |err| switch (err) {
+                    error.InvalidGlyphSize => continue,
+                    else => return err,
+                };
+            };
+            if (r.w == 0 or r.h == 0) continue;
+            try self.scene.pushGlyph(.{
+                .x = (at.pixel + r.bearing_x) / k,
+                .y = (baseline - r.bearing_y + @round(g.y_offset * k)) / k,
+                .w = @as(f32, @floatFromInt(r.w)) / k,
+                .h = @as(f32, @floatFromInt(r.h)) / k,
+                .uv = .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 },
+                .atlas_key = key,
+                .color = color,
+                .clip = clip,
+            });
+        }
+        const thickness = @max(1, @round(drawn_size / 14)) / k;
+        if (opts.underline) {
+            try self.scene.pushRect(.{ .x = x, .y = (baseline + @round(drawn_size * 0.12)) / k, .w = pen_x - x, .h = thickness, .color = color, .clip = clip });
+        }
+        if (opts.strikethrough) {
+            try self.scene.pushRect(.{ .x = x, .y = (baseline - @round(drawn_size * 0.27)) / k, .w = pen_x - x, .h = thickness, .color = color, .clip = clip });
         }
         return pen_x - x;
     }
 
     fn buildInput(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
-        if (self.ctx.resolveToken(.surface_raised, &.{})) |raised| {
+        // Its own background and border, if any, are already in the scene.
+        if (node.props.background == null) if (self.ctx.resolveToken(.surface_raised, &.{})) |raised| {
             try self.scene.pushRect(.{ .x = rect.x, .y = rect.y, .w = rect.width, .h = rect.height, .color = Color.from(raised), .clip = clip });
-        }
-        const border = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
-        try self.pushStrokeRect(rect, 1, Color.from(border), clip, 0);
-
-        const value = node.props.value orelse "";
-        const display = if (value.len > 0) value else (node.props.placeholder orelse "");
-        const color: RGBA = blk: {
-            if (value.len > 0) {
-                if (node.props.color) |lit| {
-                    if (raster.toRGBA(lit)) |c| break :blk c;
-                }
-                if (self.ctx.resolveToken(.text_primary, &.{})) |c| break :blk c;
-                break :blk paint.FALLBACK_TEXT;
-            }
-            if (self.ctx.resolveToken(.text_secondary, &.{})) |c| break :blk c;
-            break :blk paint.FALLBACK_MUTED;
         };
-
-        const inner_clip = clip.intersect(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
-        _ = try self.buildGlyphRunDispatch(display, rect.x + 5, rect.y + 3, node.props.size, Color.from(color), .{}, inner_clip);
+        if (node.props.border == null) {
+            const border = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
+            try self.pushStrokeRect(rect, 1, Color.from(border), clip, 0);
+        }
+        _, const color = self.ctx.inputText(node);
+        const view = try @import("../field.zig").View.build(self.ctx.arena, node, self.text_stack, self.ctx.core.editorFor(node.id));
+        const c = view.clip;
+        const inner_clip = clip.intersect(c.x, c.y, c.width, c.height);
+        for (view.marks) |mark| {
+            const r = mark.rect;
+            try self.scene.pushRect(.{ .x = @round(r.x), .y = r.y, .w = r.width, .h = r.height, .color = Color.from(self.ctx.markColor(mark)), .clip = inner_clip });
+        }
+        const opts = layout_mod.baseOptions(self.text_stack, node.props);
+        for (view.lines) |line| {
+            if (line.y + view.line_height <= c.y or line.y >= c.y + c.height) continue;
+            _ = try self.buildGlyphRunDispatch(line.value, view.x, line.y, opts, Color.from(color), .{ .bold = opts.bold }, inner_clip);
+        }
     }
 };
 
@@ -440,27 +468,53 @@ pub fn buildScene(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, a
     return buildSceneWithStack(allocator, core, root, atlas, null);
 }
 
-/// `buildScene`, but emitting platform-shaped glyph quads through
-/// `text_stack` when non-null (see `Builder.text_stack`'s doc comment).
-/// `buildScene()` is `buildSceneWithStack(..., null)`, so every existing
-/// call site keeps its exact current (canonical-only) behavior; a caller
-/// that passes a `PlatformStack`-backed stack here must also call the
-/// renderer's `reuploadAtlas()` before drawing (the atlas may have grown —
-/// see `Atlas.insertGlyph`), which `wgpu_renderer.zig`'s own
-/// `Viewer`-facing entry point does automatically once wired in
-/// (`viewer.zig`).
+/// Build a scene with an optional shaping engine. The renderer checks
+/// the atlas revision at submission and updates its texture if necessary.
 pub fn buildSceneWithStack(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack) !Scene {
+    return buildSceneScaled(allocator, core, root, atlas, text_stack, 1);
+}
+
+/// `scale` is target pixels per layout unit. The scene stays in layout units,
+/// but a stack's glyphs are drawn at the target's resolution.
+pub fn buildSceneScaled(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32) !Scene {
+    return buildLayers(allocator, core, &.{root}, atlas, text_stack, scale, false);
+}
+
+/// Emit each overlay after all preceding glyphs. Resolve UVs only once,
+/// after every layer has had a chance to grow the same atlas.
+pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, embedded: bool) !Scene {
+    try atlas.begin(if (text_stack) |stack| stack.font_context orelse stack.ptr else null);
+    return assemble(allocator, core, roots, atlas, text_stack, scale, embedded) catch |err| switch (err) {
+        error.AtlasFull => {
+            // Repack just the live scene. In particular, continuous zoom and
+            // user font changes cannot grow the texture without bound.
+            try atlas.reset();
+            return assemble(allocator, core, roots, atlas, text_stack, scale, embedded);
+        },
+        else => return err,
+    };
+}
+
+fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, embedded: bool) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    var ctx = Ctx{ .arena = arena_state.allocator(), .core = core };
+    var ctx = Ctx{ .arena = arena_state.allocator(), .core = core, .text_stack = text_stack };
 
     const surface = ctx.resolveToken(.surface, &.{}) orelse paint.FALLBACK_SURFACE;
     var scene = Scene{ .allocator = allocator, .clear_color = Color.from(surface) };
     errdefer scene.deinit();
 
-    if (root) |r| {
-        var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack };
-        try builder.build(r, ClipRect.FULL);
+    var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack, .scale = scale, .embedded = embedded };
+    for (roots) |root| {
+        if (root) |r| {
+            try scene.layers.append(allocator, .{});
+            try builder.build(r, ClipRect.FULL);
+        }
+    }
+    for (scene.layers.items) |*layer| {
+        for (layer.glyphs.items) |*g| {
+            if (g.atlas_key) |key| g.uv = atlas.lookupUvFor(key).?;
+        }
     }
     return scene;
 }
@@ -506,8 +560,8 @@ test "buildScene emits one rect for a background box and glyph quads for its tex
     var engine = layout_engine_mod.LayoutEngine.init(a);
     defer engine.deinit();
 
-    const child = try makeNode(a, 2, .text, .{ .content = "Hi", .color = "#112233" });
-    var root = try makeNode(a, 1, .box, .{ .direction = .column, .background = "#ffffff" });
+    const child = try makeNode(a, 2, .text, .{ .content = "Hi", .color = .{ .literal = "#112233" } });
+    var root = try makeNode(a, 1, .box, .{ .direction = .column, .background = .{ .literal = "#ffffff" } });
     defer {
         root.deinit();
         a.destroy(root);
@@ -535,7 +589,7 @@ test "scroll node clips its children's primitives" {
     var engine = layout_engine_mod.LayoutEngine.init(a);
     defer engine.deinit();
 
-    const child = try makeNode(a, 2, .box, .{ .background = "#ff0000", .width = .{ .number = 500 }, .height = .{ .number = 10 } });
+    const child = try makeNode(a, 2, .box, .{ .background = .{ .literal = "#ff0000" }, .width = .{ .number = 500 }, .height = .{ .number = 10 } });
     var root = try makeNode(a, 1, .scroll, .{ .width = .{ .number = 20 }, .height = .{ .number = 20 } });
     defer {
         root.deinit();

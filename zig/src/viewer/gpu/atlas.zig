@@ -1,26 +1,20 @@
-// atlas.zig — alpha-only (R8) glyph texture atlas built from the embedded
-// bitmap font (../font.zig), shelf/row bin-packed. GPU analogue of what
-// ../raster.zig's `drawText` does per-call on the CPU: instead of blitting
-// ink pixels straight into a framebuffer, each glyph shape is rasterized
-// once into a shared texture, and the GPU renderer (../gpu/wgpu_renderer.zig)
-// samples it per glyph-quad instance, multiplying by the instance's color
-// (see specs/research/text-rendering-zed.org, "alpha-only glyph atlas ...
-// color is applied by multiplication in the shader").
-//
-// Because the bitmap font has exactly one rasterized form per character
-// (no hinting/antialiasing variation, no subpixel positioning), the atlas
-// holds exactly one region per covered character today. The lookup `Key`
-// carries a `variant` byte anyway — reserved for the platform-shaping
-// follow-up's subpixel-offset variants (up to 16 per glyph, per the Zed
-// research notes) — so adding those later is a key-space change, not an
-// atlas-format change.
+//! R8 coverage for bitmap characters, shaped glyphs and icons. Each shelf
+//! grows to its tallest image. Coordinates stay in pixels while packing and
+//! normalize only when all layers have finished adding to the same texture.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const font = @import("../font.zig");
 
 /// A packed region in atlas pixel space.
-pub const PixelRect = struct { x: u32, y: u32, w: u32, h: u32 };
+pub const PixelRect = struct {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bearing_x: f32 = 0,
+    bearing_y: f32 = 0,
+};
 
 /// Normalized ([0,1]) UV rect, ready for a vertex/instance buffer.
 pub const UvRect = struct { u0: f32, v0: f32, u1: f32, v1: f32 };
@@ -36,7 +30,10 @@ pub const Key = struct {
     /// `Key.forGlyphId`'s platform-shaping entries.
     variant: u8 = 0,
 
-    fn make(ch: []const u8, variant: u8) Key {
+    /// Size and weight of a platform glyph, 0 for the bitmap font.
+    style: u32 = 0,
+
+    pub fn make(ch: []const u8, variant: u8) Key {
         std.debug.assert(ch.len <= 4);
         var k: Key = .{ .len = @intCast(ch.len), .variant = variant };
         @memcpy(k.bytes[0..ch.len], ch);
@@ -52,8 +49,10 @@ pub const Key = struct {
     /// itself needs the full 4 bytes, so this stores it in `bytes` and
     /// marks `len` as a sentinel rather than trying to also fit it in
     /// `bytes[0..len]`.
-    pub fn forGlyphId(glyph_id: u32, variant: u8) Key {
-        var k: Key = .{ .len = 5, .variant = variant };
+    pub fn forGlyphId(glyph_id: u32, variant: u8, size: f32, bold: bool) Key {
+        // The lowest bit of a size never matters, so it holds the weight.
+        const style = (@as(u32, @bitCast(size)) & ~@as(u32, 1)) | @intFromBool(bold);
+        var k: Key = .{ .len = 5, .variant = variant, .style = style };
         std.mem.writeInt(u32, &k.bytes, glyph_id, .little);
         return k;
     }
@@ -70,10 +69,10 @@ const KeyContext = struct {
         // sentinel-marked — see that constructor's doc comment) with
         // coincidentally identical `bytes`/`variant` still hash/compare
         // distinctly.
-        return std.hash.Wyhash.hash((@as(u64, k.variant) << 8) | @as(u64, k.len), k.slice());
+        return std.hash.Wyhash.hash((@as(u64, k.style) << 16) | (@as(u64, k.variant) << 8) | @as(u64, k.len), k.slice());
     }
     pub fn eql(_: KeyContext, a: Key, b: Key) bool {
-        return a.variant == b.variant and a.len == b.len and std.mem.eql(u8, a.slice(), b.slice());
+        return a.style == b.style and a.variant == b.variant and a.len == b.len and std.mem.eql(u8, a.slice(), b.slice());
     }
 };
 
@@ -132,6 +131,10 @@ pub const Atlas = struct {
     pixels: []u8,
     regions: RegionMap,
     fallback: PixelRect,
+    /// Changes only when pixels or texture dimensions change.
+    revision: u32 = 1,
+    source: ?*const anyopaque = null,
+    invalidate: bool = false,
     /// Shelf cursor for `insertGlyph`'s dynamic growth (platform-shaping
     /// glyphs, discovered at paint time rather than known upfront like the
     /// static bitmap-font set `build()` packs). Starts at the bottom of
@@ -140,6 +143,8 @@ pub const Atlas = struct {
     next_shelf_x: u32 = 0,
     next_shelf_y: u32 = 0,
     next_shelf_h: u32 = 0,
+    const max_height = 4096;
+    const max_regions = 65536;
 
     /// Builds the atlas from every printable-ASCII character the bitmap
     /// font has real coverage for (`font.hasGlyph`), plus one shared region
@@ -150,6 +155,7 @@ pub const Atlas = struct {
     pub fn build(allocator: Allocator, max_width: u32) !Atlas {
         const GW = font.GLYPH_W;
         const GH = font.GLYPH_H;
+        if (max_width < GW or max_width > 8192) return error.InvalidAtlasWidth;
 
         const Payload = struct { key: Key, rows: font.Rows };
         const Packer = ShelfPacker(Payload);
@@ -177,6 +183,7 @@ pub const Atlas = struct {
         height = @max(height, 1);
 
         const pixels = try allocator.alloc(u8, @as(usize, max_width) * @as(usize, height));
+        errdefer allocator.free(pixels);
         @memset(pixels, 0);
 
         var regions = RegionMap.init(allocator);
@@ -210,38 +217,54 @@ pub const Atlas = struct {
         self.regions.deinit();
     }
 
-    /// Insert an arbitrary alpha-only glyph bitmap (platform-shaping path —
-    /// see `text_stack.PlatformStack.rasterizeGlyph`) under `key`
-    /// (`Key.forGlyphId`, which — unlike `build()`'s codepoint-keyed
-    /// entries — stores a platform glyph id and a real subpixel `variant`,
-    /// per `text_stack.SubpixelVariant`). Grows the backing pixel buffer
-    /// (a realloc + shift, not a resize-in-place — atlas height only ever
-    /// grows) if `bitmap` doesn't fit on the current shelf. Idempotent: a
-    /// key already present is left untouched and its existing region
-    /// returned, so repeatedly "inserting" the same (glyph_id, variant)
-    /// pair every frame — the common case, since `scene.zig` calls this
-    /// once per glyph instance — is a cheap hash lookup, not a re-blit.
+    /// Glyph IDs are local to a text engine. A reset must happen between
+    /// scenes, when there are no outstanding UVs from the previous atlas.
+    pub fn begin(self: *Atlas, source: ?*const anyopaque) !void {
+        if (self.invalidate or self.source != source and self.revision > 1) try self.reset();
+        self.source = source;
+    }
+
+    pub fn reset(self: *Atlas) !void {
+        var fresh = try build(self.allocator, self.width);
+        fresh.revision = self.revision +% 1;
+        fresh.source = self.source;
+        self.deinit();
+        self.* = fresh;
+    }
+
     pub fn insertGlyph(self: *Atlas, key: Key, width: u32, height: u32, bitmap: []const u8) !PixelRect {
+        return self.insert(key, width, height, bitmap, 0, 0);
+    }
+
+    /// Remember bearings and even empty glyphs (spaces) to avoid fetching
+    /// coverage from the rasterizer for every occurrence on every frame.
+    pub fn insert(self: *Atlas, key: Key, width: u32, height: u32, bitmap: []const u8, bearing_x: f32, bearing_y: f32) !PixelRect {
         if (self.regions.get(key)) |existing| return existing;
-        if (width == 0 or height == 0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        if (self.regions.count() >= max_regions) return error.AtlasFull;
+        if (width == 0 or height == 0) {
+            const empty: PixelRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+            try self.regions.put(key, empty);
+            return empty;
+        }
+        if (width > self.width or height > max_height or height > bitmap.len / width) return error.InvalidGlyphSize;
 
         const PAD: u32 = 1;
-        if (self.next_shelf_x + width + PAD > self.width) {
+        if (self.next_shelf_x + width > self.width) {
             self.next_shelf_x = 0;
             self.next_shelf_y += self.next_shelf_h + PAD;
             self.next_shelf_h = 0;
         }
         const needed_height = self.next_shelf_y + height;
+        if (needed_height > max_height) return error.AtlasFull;
         if (needed_height > self.height) {
-            const new_pixels = try self.allocator.alloc(u8, @as(usize, self.width) * @as(usize, needed_height));
-            @memset(new_pixels, 0);
-            @memcpy(new_pixels[0 .. @as(usize, self.width) * @as(usize, self.height)], self.pixels);
-            self.allocator.free(self.pixels);
-            self.pixels = new_pixels;
-            self.height = needed_height;
+            const new_height = @min(max_height, @max(self.height * 2, needed_height));
+            const old_len = self.pixels.len;
+            self.pixels = try self.allocator.realloc(self.pixels, @as(usize, self.width) * new_height);
+            @memset(self.pixels[old_len..], 0);
+            self.height = new_height;
         }
 
-        const rect = PixelRect{ .x = self.next_shelf_x, .y = self.next_shelf_y, .w = width, .h = height };
+        const rect = PixelRect{ .x = self.next_shelf_x, .y = self.next_shelf_y, .w = width, .h = height, .bearing_x = bearing_x, .bearing_y = bearing_y };
         var row: u32 = 0;
         while (row < height) : (row += 1) {
             const src = bitmap[row * width .. row * width + width];
@@ -252,13 +275,14 @@ pub const Atlas = struct {
         self.next_shelf_x += width + PAD;
         self.next_shelf_h = @max(self.next_shelf_h, height);
 
+        self.revision +%= 1;
         try self.regions.put(key, rect);
         return rect;
     }
 
     /// `insertGlyph`'s region, normalized to [0,1] UV space.
     pub fn lookupUvFor(self: *const Atlas, key: Key) ?UvRect {
-        const r = self.regions.get(key) orelse return null;
+        const r = self.regions.get(key) orelse if (key.len <= 4) self.fallback else return null;
         const w: f32 = @floatFromInt(self.width);
         const h: f32 = @floatFromInt(self.height);
         return .{
@@ -378,7 +402,7 @@ test "insertGlyph adds a platform glyph without colliding with codepoint entries
     const before_height = atlas.height;
 
     const bitmap = [_]u8{ 255, 255, 128, 0 }; // 2x2
-    const key = Key.forGlyphId(42, 0);
+    const key = Key.forGlyphId(42, 0, 14, false);
     const rect = try atlas.insertGlyph(key, 2, 2, &bitmap);
 
     try testing.expectEqual(@as(u32, 2), rect.w);
@@ -401,8 +425,8 @@ test "insertGlyph with distinct variants for the same glyph_id are distinct regi
     defer atlas.deinit();
 
     const bitmap = [_]u8{255};
-    const r0 = try atlas.insertGlyph(Key.forGlyphId(7, 0), 1, 1, &bitmap);
-    const r1 = try atlas.insertGlyph(Key.forGlyphId(7, 1), 1, 1, &bitmap);
+    const r0 = try atlas.insertGlyph(Key.forGlyphId(7, 0, 14, false), 1, 1, &bitmap);
+    const r1 = try atlas.insertGlyph(Key.forGlyphId(7, 1, 14, false), 1, 1, &bitmap);
 
     try testing.expect(r0.x != r1.x or r0.y != r1.y);
 }
@@ -415,10 +439,22 @@ test "insertGlyph grows the atlas height when the shelf runs out of room" {
     var last_rect: PixelRect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
     while (i < 20) : (i += 1) {
         const bitmap = [_]u8{255} ** 16; // 4x4
-        last_rect = try atlas.insertGlyph(Key.forGlyphId(100 + i, 0), 4, 4, &bitmap);
+        last_rect = try atlas.insertGlyph(Key.forGlyphId(100 + i, 0, 14, false), 4, 4, &bitmap);
     }
     // Must have grown tall enough to fit the last glyph without overlap.
     try testing.expect(atlas.height >= last_rect.y + last_rect.h);
+}
+
+test "one glyph at two sizes or weights gets separate regions" {
+    var atlas = try Atlas.build(std.testing.allocator, 128);
+    defer atlas.deinit();
+    const bitmap = [_]u8{255} ** 4;
+    const small = try atlas.insertGlyph(Key.forGlyphId(7, 0, 14, false), 1, 1, &bitmap);
+    const large = try atlas.insertGlyph(Key.forGlyphId(7, 0, 28, false), 2, 2, &bitmap);
+    const bold = try atlas.insertGlyph(Key.forGlyphId(7, 0, 14, true), 1, 2, &bitmap);
+    try std.testing.expectEqual(@as(u32, 1), small.w);
+    try std.testing.expectEqual(@as(u32, 2), large.w);
+    try std.testing.expectEqual(@as(u32, 2), bold.h);
 }
 
 test "forGlyphId keys never collide with Key.make codepoint keys" {
@@ -428,8 +464,27 @@ test "forGlyphId keys never collide with Key.make codepoint keys" {
     // 'A' is 0x41 = 65; construct a glyph-id key with the same numeric
     // value to make sure the len-sentinel keeps them distinct.
     const bitmap = [_]u8{255};
-    const glyph_rect = try atlas.insertGlyph(Key.forGlyphId(65, 0), 1, 1, &bitmap);
+    const glyph_rect = try atlas.insertGlyph(Key.forGlyphId(65, 0, 14, false), 1, 1, &bitmap);
     const codepoint_rect = atlas.lookup("A");
 
     try testing.expect(glyph_rect.x != codepoint_rect.x or glyph_rect.y != codepoint_rect.y);
+}
+
+test "empty glyphs cost no pixels and a new text source invalidates old bearings" {
+    var atlas = try Atlas.build(testing.allocator, 128);
+    defer atlas.deinit();
+    var engines = [_]u8{ 1, 2 };
+    try atlas.begin(&engines[0]);
+    const before = atlas.revision;
+    const space = Key.forGlyphId(4, 0, 16, false);
+    _ = try atlas.insertGlyph(space, 0, 0, &.{});
+    try testing.expect(atlas.regions.contains(space));
+    try testing.expectEqual(before, atlas.revision);
+    const key = Key.forGlyphId(5, 1, 16, true);
+    _ = try atlas.insert(key, 1, 1, &.{255}, -1, 12);
+    const rev = atlas.revision;
+    try atlas.begin(&engines[0]);
+    try testing.expectEqual(@as(f32, -1), atlas.regions.get(key).?.bearing_x);
+    try atlas.begin(&engines[1]);
+    try testing.expect(atlas.revision != rev and !atlas.regions.contains(key));
 }

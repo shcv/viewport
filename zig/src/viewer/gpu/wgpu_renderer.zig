@@ -23,23 +23,11 @@ const Atlas = atlas_mod.Atlas;
 
 // ── Instance data layouts (must match the WGSL structs below field-for-field) ──
 
-pub const RectInstance = extern struct {
-    rect: [4]f32, // x, y, w, h
-    color: [4]f32, // r, g, b, a (0..1)
-    clip: [4]f32, // x0, y0, x1, y1
-    // corner_radius, border_width, unused, unused — packed into one
-    // vec4f slot rather than two separate f32 attributes, since WGSL
-    // vertex attributes are most naturally declared in vec4 chunks and
-    // this avoids a 5th/6th attribute slot for two scalars.
-    style: [4]f32,
-};
-
-pub const GlyphInstance = extern struct {
-    rect: [4]f32,
-    uv: [4]f32, // u0, v0, u1, v1
-    color: [4]f32,
-    clip: [4]f32,
-};
+const instances = @import("instances.zig");
+pub const RectInstance = instances.RectInstance;
+pub const GlyphInstance = instances.GlyphInstance;
+pub const rectInstance = instances.rectInstance;
+pub const glyphInstance = instances.glyphInstance;
 
 const UniformData = extern struct {
     viewport_size: [2]f32,
@@ -84,153 +72,11 @@ pub fn libPathForWindow() []const u8 {
     return wgpu_paths.lib_path;
 }
 
-pub const RECT_SHADER_SRC =
-    \\struct Uniforms { viewport_size: vec2f, _pad: vec2f };
-    \\@group(0) @binding(0) var<uniform> uniforms: Uniforms;
-    \\
-    \\struct VOut {
-    \\  @builtin(position) pos: vec4f,
-    \\  @location(0) color: vec4f,
-    \\  @location(1) @interpolate(flat) clip: vec4f,
-    \\  @location(2) @interpolate(flat) rect: vec4f,
-    \\  @location(3) @interpolate(flat) style: vec4f,
-    \\};
-    \\
-    \\@vertex
-    \\fn vs_main(
-    \\  @builtin(vertex_index) vidx: u32,
-    \\  @location(0) rect: vec4f,
-    \\  @location(1) color: vec4f,
-    \\  @location(2) clip: vec4f,
-    \\  @location(3) style: vec4f,
-    \\) -> VOut {
-    \\  // Naga only allows module-scope `const` arrays to be indexed by a
-    \\  // constant, not a runtime value (@builtin(vertex_index) is runtime)
-    \\  // — so this has to be a function-local `var`, not a module `const`.
-    \\  var corners = array<vec2f, 6>(
-    \\    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-    \\    vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0),
-    \\  );
-    \\  let corner = corners[vidx];
-    \\  let px = rect.xy + corner * rect.zw;
-    \\  let ndc = vec2f(
-    \\    (px.x / uniforms.viewport_size.x) * 2.0 - 1.0,
-    \\    1.0 - (px.y / uniforms.viewport_size.y) * 2.0,
-    \\  );
-    \\  var out: VOut;
-    \\  out.pos = vec4f(ndc, 0.0, 1.0);
-    \\  out.color = color;
-    \\  out.clip = clip;
-    \\  out.rect = rect;
-    \\  out.style = style;
-    \\  return out;
-    \\}
-    \\
-    \\// Inigo Quilez rounded-box SDF: signed distance from point p (rect-
-    \\// relative to its center) to a box of half-extents b with corner
-    \\// radius r. Matches raster.zig's `fillRoundedRect`/`strokeRoundedRect`
-    \\// formula exactly (there in f64, here in f32 per the parity strategy —
-    \\// GPU-vs-CPU may differ by <= 1 on AA edge pixels).
-    \\fn roundedBoxSdf(p: vec2f, b: vec2f, r: f32) -> f32 {
-    \\  let q = abs(p) - (b - vec2f(r, r));
-    \\  return length(max(q, vec2f(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
-    \\}
-    \\
-    \\@fragment
-    \\fn fs_main(in: VOut) -> @location(0) vec4f {
-    \\  if (in.pos.x < in.clip.x || in.pos.x > in.clip.z || in.pos.y < in.clip.y || in.pos.y > in.clip.w) {
-    \\    discard;
-    \\  }
-    \\  let corner_radius = in.style.x;
-    \\  let border_width = in.style.y;
-    \\  if (corner_radius <= 0.0 && border_width <= 0.0) {
-    \\    return vec4f(in.color.rgb, in.color.a);
-    \\  }
-    \\  let half = in.rect.zw * 0.5;
-    \\  let center = in.rect.xy + half;
-    \\  let p = in.pos.xy - center;
-    \\  let r = min(corner_radius, min(half.x, half.y));
-    \\  var coverage = 1.0;
-    \\  if (corner_radius > 0.0) {
-    \\    let d = roundedBoxSdf(p, half, r);
-    \\    coverage = clamp(0.5 - d, 0.0, 1.0);
-    \\  }
-    \\  if (border_width > 0.0) {
-    \\    let inner_half = max(half - vec2f(border_width, border_width), vec2f(0.0, 0.0));
-    \\    let inner_r = max(r - border_width, 0.0);
-    \\    let d_inner = roundedBoxSdf(p, inner_half, inner_r);
-    \\    let inner_exclusion = clamp(0.5 + d_inner, 0.0, 1.0);
-    \\    coverage = coverage * inner_exclusion;
-    \\  }
-    \\  if (coverage <= 0.0) {
-    \\    discard;
-    \\  }
-    \\  return vec4f(in.color.rgb, in.color.a * coverage);
-    \\}
-;
+/// Shared with the Rust graphics layer (`gfx/src/lib.rs`).
+pub const RECT_SHADER_SRC = @embedFile("rect.wgsl");
 
-pub const GLYPH_SHADER_SRC =
-    \\struct Uniforms { viewport_size: vec2f, _pad: vec2f };
-    \\@group(0) @binding(0) var<uniform> uniforms: Uniforms;
-    \\@group(1) @binding(0) var atlas_tex: texture_2d<f32>;
-    \\@group(1) @binding(1) var atlas_samp: sampler;
-    \\
-    \\struct VOut {
-    \\  @builtin(position) pos: vec4f,
-    \\  @location(0) uv: vec2f,
-    \\  @location(1) color: vec4f,
-    \\  @location(2) @interpolate(flat) clip: vec4f,
-    \\};
-    \\
-    \\@vertex
-    \\fn vs_main(
-    \\  @builtin(vertex_index) vidx: u32,
-    \\  @location(0) rect: vec4f,
-    \\  @location(1) uv: vec4f,
-    \\  @location(2) color: vec4f,
-    \\  @location(3) clip: vec4f,
-    \\) -> VOut {
-    \\  // See rect shader's identical comment: must be function-local.
-    \\  var corners = array<vec2f, 6>(
-    \\    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-    \\    vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0),
-    \\  );
-    \\  let corner = corners[vidx];
-    \\  let px = rect.xy + corner * rect.zw;
-    \\  let ndc = vec2f(
-    \\    (px.x / uniforms.viewport_size.x) * 2.0 - 1.0,
-    \\    1.0 - (px.y / uniforms.viewport_size.y) * 2.0,
-    \\  );
-    \\  var out: VOut;
-    \\  out.pos = vec4f(ndc, 0.0, 1.0);
-    \\  out.uv = mix(uv.xy, uv.zw, corner);
-    \\  out.color = color;
-    \\  out.clip = clip;
-    \\  return out;
-    \\}
-    \\
-    \\@fragment
-    \\fn fs_main(in: VOut) -> @location(0) vec4f {
-    \\  if (in.pos.x < in.clip.x || in.pos.x > in.clip.z || in.pos.y < in.clip.y || in.pos.y > in.clip.w) {
-    \\    discard;
-    \\  }
-    \\  let a = textureSample(atlas_tex, atlas_samp, in.uv).r;
-    \\  return vec4f(in.color.rgb, in.color.a * a);
-    \\}
-;
-
-fn colorToArray(c4: scene_mod.Color) [4]f32 {
-    return .{
-        @as(f32, @floatFromInt(c4.r)) / 255.0,
-        @as(f32, @floatFromInt(c4.g)) / 255.0,
-        @as(f32, @floatFromInt(c4.b)) / 255.0,
-        c4.a,
-    };
-}
-
-fn clipToArray(clip: scene_mod.ClipRect) [4]f32 {
-    return .{ clip.x0, clip.y0, clip.x1, clip.y1 };
-}
+/// Shared with the Rust graphics layer (`gfx/src/lib.rs`).
+pub const GLYPH_SHADER_SRC = @embedFile("glyph.wgsl");
 
 /// Uploads `items` as a vertex (instance-stepped) buffer. Free function
 /// (not a `Renderer` method) so both the headless `Renderer.render` and the
@@ -314,12 +160,7 @@ pub fn recordSceneDraws(target: RecordTarget, scene: *const Scene) !void {
             var rect_instances = try arena_alloc.alloc(RectInstance, layer.rects.items.len);
             defer arena_alloc.free(rect_instances);
             for (layer.rects.items, 0..) |r, i| {
-                rect_instances[i] = .{
-                    .rect = .{ r.x, r.y, r.w, r.h },
-                    .color = colorToArray(r.color),
-                    .clip = clipToArray(r.clip),
-                    .style = .{ r.corner_radius, r.border_width, 0, 0 },
-                };
+                rect_instances[i] = rectInstance(r, 1);
             }
             const buf = try uploadInstancesWith(api, target.device, target.queue, RectInstance, rect_instances);
             try rect_buffers.append(arena_alloc, buf);
@@ -333,12 +174,7 @@ pub fn recordSceneDraws(target: RecordTarget, scene: *const Scene) !void {
             var glyph_instances = try arena_alloc.alloc(GlyphInstance, layer.glyphs.items.len);
             defer arena_alloc.free(glyph_instances);
             for (layer.glyphs.items, 0..) |g, i| {
-                glyph_instances[i] = .{
-                    .rect = .{ g.x, g.y, g.w, g.h },
-                    .uv = .{ g.uv.u0, g.uv.v0, g.uv.u1, g.uv.v1 },
-                    .color = colorToArray(g.color),
-                    .clip = clipToArray(g.clip),
-                };
+                glyph_instances[i] = glyphInstance(g, 1);
             }
             const buf = try uploadInstancesWith(api, target.device, target.queue, GlyphInstance, glyph_instances);
             try glyph_buffers.append(arena_alloc, buf);
@@ -452,6 +288,131 @@ pub const AdapterInfo = struct {
 /// exact failure this hit in the dev sandbox and how it was resolved).
 pub const UnavailableError = error{ LibraryNotFound, MissingSymbol, NoAdapter, NoDevice };
 
+/// Shared by the offscreen and window renderers. Reuse the sampler and
+/// pipeline layout for the lifetime of the device. A taller atlas only
+/// replaces its image and bind group, leaving the pipelines untouched.
+pub const AtlasBinding = struct {
+    layout: c.WGPUBindGroupLayout,
+    sampler: c.WGPUSampler,
+    texture: c.WGPUTexture,
+    view: c.WGPUTextureView,
+    group: c.WGPUBindGroup,
+    height: u32,
+    revision: u32,
+
+    pub fn init(api: *const wgpu.Api, device: c.WGPUDevice, queue: c.WGPUQueue, atlas: *const Atlas) !AtlasBinding {
+        var sampler_desc: c.WGPUSamplerDescriptor = std.mem.zeroes(c.WGPUSamplerDescriptor);
+        sampler_desc.addressModeU = c.WGPUAddressMode_ClampToEdge;
+        sampler_desc.addressModeV = c.WGPUAddressMode_ClampToEdge;
+        sampler_desc.addressModeW = c.WGPUAddressMode_ClampToEdge;
+        // Nearest filtering: reproduces the bitmap font's blocky upscaling
+        // exactly (see scene.zig's doc comment) — required for CPU/GPU
+        // pixel parity, not just an aesthetic choice.
+        sampler_desc.magFilter = c.WGPUFilterMode_Nearest;
+        sampler_desc.minFilter = c.WGPUFilterMode_Nearest;
+        sampler_desc.mipmapFilter = c.WGPUMipmapFilterMode_Nearest;
+        sampler_desc.lodMaxClamp = 1.0;
+        sampler_desc.maxAnisotropy = 1;
+        const atlas_sampler = api.deviceCreateSampler(device, &sampler_desc) orelse return UnavailableError.NoDevice;
+        errdefer api.samplerRelease(atlas_sampler);
+
+        var atlas_bgl_entries = [_]c.WGPUBindGroupLayoutEntry{
+            blk: {
+                var e: c.WGPUBindGroupLayoutEntry = std.mem.zeroes(c.WGPUBindGroupLayoutEntry);
+                e.binding = 0;
+                e.visibility = c.WGPUShaderStage_Fragment;
+                e.texture.sampleType = c.WGPUTextureSampleType_Float;
+                e.texture.viewDimension = c.WGPUTextureViewDimension_2D;
+                break :blk e;
+            },
+            blk: {
+                var e: c.WGPUBindGroupLayoutEntry = std.mem.zeroes(c.WGPUBindGroupLayoutEntry);
+                e.binding = 1;
+                e.visibility = c.WGPUShaderStage_Fragment;
+                e.sampler.type = c.WGPUSamplerBindingType_NonFiltering;
+                break :blk e;
+            },
+        };
+        var atlas_bgl_desc: c.WGPUBindGroupLayoutDescriptor = std.mem.zeroes(c.WGPUBindGroupLayoutDescriptor);
+        atlas_bgl_desc.entryCount = atlas_bgl_entries.len;
+        atlas_bgl_desc.entries = &atlas_bgl_entries;
+        const atlas_bind_group_layout = api.deviceCreateBindGroupLayout(device, &atlas_bgl_desc);
+        errdefer api.bindGroupLayoutRelease(atlas_bind_group_layout);
+
+        return image(api, device, queue, atlas, atlas_sampler, atlas_bind_group_layout);
+    }
+
+    fn image(api: *const wgpu.Api, device: c.WGPUDevice, queue: c.WGPUQueue, atlas: *const Atlas, atlas_sampler: c.WGPUSampler, atlas_bind_group_layout: c.WGPUBindGroupLayout) !AtlasBinding {
+        var atlas_tex_desc: c.WGPUTextureDescriptor = std.mem.zeroes(c.WGPUTextureDescriptor);
+        atlas_tex_desc.usage = c.WGPUTextureUsage_TextureBinding | c.WGPUTextureUsage_CopyDst;
+        atlas_tex_desc.dimension = c.WGPUTextureDimension_2D;
+        atlas_tex_desc.size = .{ .width = atlas.width, .height = atlas.height, .depthOrArrayLayers = 1 };
+        atlas_tex_desc.format = c.WGPUTextureFormat_R8Unorm;
+        atlas_tex_desc.mipLevelCount = 1;
+        atlas_tex_desc.sampleCount = 1;
+        const atlas_texture = api.deviceCreateTexture(device, &atlas_tex_desc);
+        errdefer api.textureRelease(atlas_texture);
+        const atlas_view = api.textureCreateView(atlas_texture, null) orelse return UnavailableError.NoDevice;
+        errdefer api.textureViewRelease(atlas_view);
+
+        var atlas_bg_entries = [_]c.WGPUBindGroupEntry{
+            blk: {
+                var e: c.WGPUBindGroupEntry = std.mem.zeroes(c.WGPUBindGroupEntry);
+                e.binding = 0;
+                e.textureView = atlas_view;
+                break :blk e;
+            },
+            blk: {
+                var e: c.WGPUBindGroupEntry = std.mem.zeroes(c.WGPUBindGroupEntry);
+                e.binding = 1;
+                e.sampler = atlas_sampler;
+                break :blk e;
+            },
+        };
+        var atlas_bg_desc: c.WGPUBindGroupDescriptor = std.mem.zeroes(c.WGPUBindGroupDescriptor);
+        atlas_bg_desc.layout = atlas_bind_group_layout;
+        atlas_bg_desc.entryCount = atlas_bg_entries.len;
+        atlas_bg_desc.entries = &atlas_bg_entries;
+        const atlas_bind_group = api.deviceCreateBindGroup(device, &atlas_bg_desc) orelse return error.NoDevice;
+        write(api, queue, atlas, atlas_texture);
+        return .{ .layout = atlas_bind_group_layout, .sampler = atlas_sampler, .texture = atlas_texture, .view = atlas_view, .group = atlas_bind_group, .height = atlas.height, .revision = atlas.revision };
+    }
+
+    fn write(api: *const wgpu.Api, queue: c.WGPUQueue, atlas: *const Atlas, atlas_texture: c.WGPUTexture) void {
+        var atlas_copy_dst: c.WGPUImageCopyTexture = std.mem.zeroes(c.WGPUImageCopyTexture);
+        atlas_copy_dst.texture = atlas_texture;
+        var atlas_layout: c.WGPUTextureDataLayout = std.mem.zeroes(c.WGPUTextureDataLayout);
+        atlas_layout.bytesPerRow = atlas.width;
+        atlas_layout.rowsPerImage = atlas.height;
+        var atlas_extent: c.WGPUExtent3D = .{ .width = atlas.width, .height = atlas.height, .depthOrArrayLayers = 1 };
+        api.queueWriteTexture(queue, &atlas_copy_dst, atlas.pixels.ptr, atlas.pixels.len, &atlas_layout, &atlas_extent);
+    }
+
+    pub fn sync(self: *AtlasBinding, api: *const wgpu.Api, device: c.WGPUDevice, queue: c.WGPUQueue, atlas: *const Atlas) !void {
+        if (self.revision == atlas.revision) return;
+        if (self.height != atlas.height) {
+            const next = try image(api, device, queue, atlas, self.sampler, self.layout);
+            self.dropImage(api);
+            self.* = next;
+        } else {
+            write(api, queue, atlas, self.texture);
+            self.revision = atlas.revision;
+        }
+    }
+
+    fn dropImage(self: *AtlasBinding, api: *const wgpu.Api) void {
+        api.bindGroupRelease(self.group);
+        api.textureViewRelease(self.view);
+        api.textureRelease(self.texture);
+    }
+
+    pub fn deinit(self: *AtlasBinding, api: *const wgpu.Api) void {
+        self.dropImage(api);
+        api.bindGroupLayoutRelease(self.layout);
+        api.samplerRelease(self.sampler);
+    }
+};
+
 pub const Renderer = struct {
     allocator: Allocator,
     api: wgpu.Api,
@@ -470,11 +431,7 @@ pub const Renderer = struct {
     uniform_bind_group: c.WGPUBindGroup,
 
     atlas: Atlas,
-    atlas_texture: c.WGPUTexture,
-    atlas_view: c.WGPUTextureView,
-    atlas_sampler: c.WGPUSampler,
-    atlas_bind_group_layout: c.WGPUBindGroupLayout,
-    atlas_bind_group: c.WGPUBindGroup,
+    atlas_binding: AtlasBinding,
 
     rect_shader: c.WGPUShaderModule,
     rect_pipeline_layout: c.WGPUPipelineLayout,
@@ -497,7 +454,9 @@ pub const Renderer = struct {
 
         var instance_extras: c.WGPUInstanceExtras = std.mem.zeroes(c.WGPUInstanceExtras);
         instance_extras.chain.sType = @intCast(c.WGPUSType_InstanceExtras);
-        instance_extras.backends = c.WGPUInstanceBackend_Primary | c.WGPUInstanceBackend_Secondary;
+        // Primary only. This wgpu-native version panics while starting its
+        // OpenGL backend with current Mesa, before Vulkan is even tried.
+        instance_extras.backends = c.WGPUInstanceBackend_Primary;
         var instance_desc: c.WGPUInstanceDescriptor = std.mem.zeroes(c.WGPUInstanceDescriptor);
         instance_desc.nextInChain = @ptrCast(&instance_extras.chain);
 
@@ -571,86 +530,9 @@ pub const Renderer = struct {
         var atlas = try Atlas.build(allocator, 512);
         errdefer atlas.deinit();
 
-        var atlas_tex_desc: c.WGPUTextureDescriptor = std.mem.zeroes(c.WGPUTextureDescriptor);
-        atlas_tex_desc.usage = c.WGPUTextureUsage_TextureBinding | c.WGPUTextureUsage_CopyDst;
-        atlas_tex_desc.dimension = c.WGPUTextureDimension_2D;
-        atlas_tex_desc.size = .{ .width = atlas.width, .height = atlas.height, .depthOrArrayLayers = 1 };
-        atlas_tex_desc.format = c.WGPUTextureFormat_R8Unorm;
-        atlas_tex_desc.mipLevelCount = 1;
-        atlas_tex_desc.sampleCount = 1;
-        const atlas_texture = api.deviceCreateTexture(device, &atlas_tex_desc);
-        errdefer api.textureRelease(atlas_texture);
-        const atlas_view = api.textureCreateView(atlas_texture, null) orelse return UnavailableError.NoDevice;
-        errdefer api.textureViewRelease(atlas_view);
+        var atlas_binding = try AtlasBinding.init(&api, device, queue, &atlas);
+        errdefer atlas_binding.deinit(&api);
 
-        var atlas_copy_dst: c.WGPUImageCopyTexture = std.mem.zeroes(c.WGPUImageCopyTexture);
-        atlas_copy_dst.texture = atlas_texture;
-        var atlas_layout: c.WGPUTextureDataLayout = std.mem.zeroes(c.WGPUTextureDataLayout);
-        atlas_layout.bytesPerRow = atlas.width;
-        atlas_layout.rowsPerImage = atlas.height;
-        var atlas_extent: c.WGPUExtent3D = .{ .width = atlas.width, .height = atlas.height, .depthOrArrayLayers = 1 };
-        api.queueWriteTexture(queue, &atlas_copy_dst, atlas.pixels.ptr, atlas.pixels.len, &atlas_layout, &atlas_extent);
-
-        var sampler_desc: c.WGPUSamplerDescriptor = std.mem.zeroes(c.WGPUSamplerDescriptor);
-        sampler_desc.addressModeU = c.WGPUAddressMode_ClampToEdge;
-        sampler_desc.addressModeV = c.WGPUAddressMode_ClampToEdge;
-        sampler_desc.addressModeW = c.WGPUAddressMode_ClampToEdge;
-        // Nearest filtering: reproduces the bitmap font's blocky upscaling
-        // exactly (see scene.zig's doc comment) — required for CPU/GPU
-        // pixel parity, not just an aesthetic choice.
-        sampler_desc.magFilter = c.WGPUFilterMode_Nearest;
-        sampler_desc.minFilter = c.WGPUFilterMode_Nearest;
-        sampler_desc.mipmapFilter = c.WGPUMipmapFilterMode_Nearest;
-        sampler_desc.lodMaxClamp = 1.0;
-        sampler_desc.maxAnisotropy = 1;
-        const atlas_sampler = api.deviceCreateSampler(device, &sampler_desc) orelse return UnavailableError.NoDevice;
-        errdefer api.samplerRelease(atlas_sampler);
-
-        var atlas_bgl_entries = [_]c.WGPUBindGroupLayoutEntry{
-            blk: {
-                var e: c.WGPUBindGroupLayoutEntry = std.mem.zeroes(c.WGPUBindGroupLayoutEntry);
-                e.binding = 0;
-                e.visibility = c.WGPUShaderStage_Fragment;
-                e.texture.sampleType = c.WGPUTextureSampleType_Float;
-                e.texture.viewDimension = c.WGPUTextureViewDimension_2D;
-                break :blk e;
-            },
-            blk: {
-                var e: c.WGPUBindGroupLayoutEntry = std.mem.zeroes(c.WGPUBindGroupLayoutEntry);
-                e.binding = 1;
-                e.visibility = c.WGPUShaderStage_Fragment;
-                e.sampler.type = c.WGPUSamplerBindingType_NonFiltering;
-                break :blk e;
-            },
-        };
-        var atlas_bgl_desc: c.WGPUBindGroupLayoutDescriptor = std.mem.zeroes(c.WGPUBindGroupLayoutDescriptor);
-        atlas_bgl_desc.entryCount = atlas_bgl_entries.len;
-        atlas_bgl_desc.entries = &atlas_bgl_entries;
-        const atlas_bind_group_layout = api.deviceCreateBindGroupLayout(device, &atlas_bgl_desc);
-        errdefer api.bindGroupLayoutRelease(atlas_bind_group_layout);
-
-        var atlas_bg_entries = [_]c.WGPUBindGroupEntry{
-            blk: {
-                var e: c.WGPUBindGroupEntry = std.mem.zeroes(c.WGPUBindGroupEntry);
-                e.binding = 0;
-                e.textureView = atlas_view;
-                break :blk e;
-            },
-            blk: {
-                var e: c.WGPUBindGroupEntry = std.mem.zeroes(c.WGPUBindGroupEntry);
-                e.binding = 1;
-                e.sampler = atlas_sampler;
-                break :blk e;
-            },
-        };
-        var atlas_bg_desc: c.WGPUBindGroupDescriptor = std.mem.zeroes(c.WGPUBindGroupDescriptor);
-        atlas_bg_desc.layout = atlas_bind_group_layout;
-        atlas_bg_desc.entryCount = atlas_bg_entries.len;
-        atlas_bg_desc.entries = &atlas_bg_entries;
-        const atlas_bind_group = api.deviceCreateBindGroup(device, &atlas_bg_desc);
-        errdefer api.bindGroupRelease(atlas_bind_group);
-
-        // ── Rect pipeline ────────────────────────────────────────────
         const rect_shader = try makeShaderModule(&api, device, RECT_SHADER_SRC);
         errdefer api.shaderModuleRelease(rect_shader);
 
@@ -668,7 +550,7 @@ pub const Renderer = struct {
         const glyph_shader = try makeShaderModule(&api, device, GLYPH_SHADER_SRC);
         errdefer api.shaderModuleRelease(glyph_shader);
 
-        var glyph_pl_bgls = [_]c.WGPUBindGroupLayout{ uniform_bind_group_layout, atlas_bind_group_layout };
+        var glyph_pl_bgls = [_]c.WGPUBindGroupLayout{ uniform_bind_group_layout, atlas_binding.layout };
         var glyph_pl_desc: c.WGPUPipelineLayoutDescriptor = std.mem.zeroes(c.WGPUPipelineLayoutDescriptor);
         glyph_pl_desc.bindGroupLayoutCount = glyph_pl_bgls.len;
         glyph_pl_desc.bindGroupLayouts = &glyph_pl_bgls;
@@ -693,11 +575,7 @@ pub const Renderer = struct {
             .uniform_bind_group_layout = uniform_bind_group_layout,
             .uniform_bind_group = uniform_bind_group,
             .atlas = atlas,
-            .atlas_texture = atlas_texture,
-            .atlas_view = atlas_view,
-            .atlas_sampler = atlas_sampler,
-            .atlas_bind_group_layout = atlas_bind_group_layout,
-            .atlas_bind_group = atlas_bind_group,
+            .atlas_binding = atlas_binding,
             .rect_shader = rect_shader,
             .rect_pipeline_layout = rect_pipeline_layout,
             .rect_pipeline = rect_pipeline,
@@ -735,11 +613,7 @@ pub const Renderer = struct {
         self.api.renderPipelineRelease(self.rect_pipeline);
         self.api.pipelineLayoutRelease(self.rect_pipeline_layout);
         self.api.shaderModuleRelease(self.rect_shader);
-        self.api.bindGroupRelease(self.atlas_bind_group);
-        self.api.bindGroupLayoutRelease(self.atlas_bind_group_layout);
-        self.api.samplerRelease(self.atlas_sampler);
-        self.api.textureViewRelease(self.atlas_view);
-        self.api.textureRelease(self.atlas_texture);
+        self.atlas_binding.deinit(&self.api);
         self.api.bindGroupRelease(self.uniform_bind_group);
         self.api.bindGroupLayoutRelease(self.uniform_bind_group_layout);
         self.api.bufferRelease(self.uniform_buffer);
@@ -755,32 +629,12 @@ pub const Renderer = struct {
         return uploadInstancesWith(&self.api, self.device, self.queue, T, items);
     }
 
-    /// Re-uploads `self.atlas.pixels` to the GPU atlas texture — call after
-    /// `self.atlas.insertGlyph` adds platform-shaping glyphs (see
-    /// `scene.buildScene`'s `text_stack` parameter), since those mutate the
-    /// CPU-side atlas after `init()` already wrote the initial texture.
-    /// Cheap (`queueWriteTexture` — no allocation, no pipeline rebuild) as
-    /// long as the atlas hasn't grown taller than the texture's fixed 512px
-    /// height (see `init`'s `Atlas.build(allocator, 512)`); if `insertGlyph`
-    /// ever grows `self.atlas.height` past 512, this asserts rather than
-    /// silently uploading a truncated atlas — see zig/CLAUDE.md's
-    /// text-stack section for the (deferred) resizable-texture follow-up.
-    pub fn reuploadAtlas(self: *Renderer) void {
-        std.debug.assert(self.atlas.height <= 512);
-        var copy_dst: c.WGPUImageCopyTexture = std.mem.zeroes(c.WGPUImageCopyTexture);
-        copy_dst.texture = self.atlas_texture;
-        var layout: c.WGPUTextureDataLayout = std.mem.zeroes(c.WGPUTextureDataLayout);
-        layout.bytesPerRow = self.atlas.width;
-        layout.rowsPerImage = self.atlas.height;
-        var extent: c.WGPUExtent3D = .{ .width = self.atlas.width, .height = self.atlas.height, .depthOrArrayLayers = 1 };
-        self.api.queueWriteTexture(self.queue, &copy_dst, self.atlas.pixels.ptr, self.atlas.pixels.len, &layout, &extent);
-    }
-
     /// Renders `scene` into the offscreen texture and reads it back as
     /// tightly-packed RGBA8 (`width * height * 4` bytes, row-major — same
     /// layout as `raster.Framebuffer.data` / what `png.encodePng` expects).
     /// Caller owns the returned slice.
     pub fn render(self: *Renderer, scene: *const Scene) ![]u8 {
+        try self.atlas_binding.sync(&self.api, self.device, self.queue, &self.atlas);
         var encoder_desc: c.WGPUCommandEncoderDescriptor = std.mem.zeroes(c.WGPUCommandEncoderDescriptor);
         const encoder = self.api.deviceCreateCommandEncoder(self.device, &encoder_desc);
         defer self.api.commandEncoderRelease(encoder);
@@ -793,7 +647,7 @@ pub const Renderer = struct {
             .encoder = encoder,
             .color_view = self.color_view,
             .uniform_bind_group = self.uniform_bind_group,
-            .atlas_bind_group = self.atlas_bind_group,
+            .atlas_bind_group = self.atlas_binding.group,
             .rect_pipeline = self.rect_pipeline,
             .glyph_pipeline = self.glyph_pipeline,
         }, scene);
@@ -930,9 +784,9 @@ test "CPU/GPU parity: a small tree paints to matching (or near-matching) pixels"
     // A tree exercising both paths' shared cases: a background box, a
     // bordered separator, and bold text — same shape as paint.zig's own
     // "golden hash" tree, but sized to stay away from atlas-fallback glyphs.
-    const child = try makeNode(a, 2, .text, .{ .content = "Hi", .weight = .bold, .color = "#112233" });
+    const child = try makeNode(a, 2, .text, .{ .content = "Hi", .weight = .bold, .color = .{ .literal = "#112233" } });
     const sep = try makeNode(a, 3, .separator, .{});
-    var root = try makeNode(a, 1, .box, .{ .direction = .column, .padding = .{ .uniform = 2 }, .background = "#eeeeee" });
+    var root = try makeNode(a, 1, .box, .{ .direction = .column, .padding = .{ .uniform = 2 }, .background = .{ .literal = "#eeeeee" } });
     defer {
         root.deinit();
         a.destroy(root);
@@ -1000,20 +854,20 @@ test "CPU/GPU parity: rounded corners (fill + border, incl. radius-clamped pill)
     // a modest fill+border radius and a radius exceeding half the box's
     // height (must clamp to a stadium/pill, not a self-intersecting SDF).
     const rounded = try makeNode(a, 2, .box, .{
-        .background = "#3355cc",
-        .border = .{ .width = 2, .color = "#112244" },
+        .background = .{ .literal = "#3355cc" },
+        .border = .{ .width = 2, .color = .{ .literal = "#112244" } },
         .border_radius = 6,
         .width = .{ .number = 30 },
         .height = .{ .number = 30 },
     });
     const pill = try makeNode(a, 3, .box, .{
-        .background = "#cc3355",
-        .border = .{ .width = 3, .color = "#440011" },
+        .background = .{ .literal = "#cc3355" },
+        .border = .{ .width = 3, .color = .{ .literal = "#440011" } },
         .border_radius = 100,
         .width = .{ .number = 50 },
         .height = .{ .number = 20 },
     });
-    var root = try makeNode(a, 1, .box, .{ .direction = .row, .gap = 6, .padding = .{ .uniform = 4 }, .background = "#ffffff" });
+    var root = try makeNode(a, 1, .box, .{ .direction = .row, .gap = 6, .padding = .{ .uniform = 4 }, .background = .{ .literal = "#ffffff" } });
     defer {
         root.deinit();
         a.destroy(root);

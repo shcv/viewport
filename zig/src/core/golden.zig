@@ -46,7 +46,7 @@ fn readCorpus(comptime T: type, allocator: std.mem.Allocator, file_name: []const
     const path = try std.fs.path.join(allocator, &.{ golden_paths.dir, file_name });
     defer allocator.free(path);
 
-    const data = try std.fs.cwd().readFileAlloc(allocator, path, 1 << 20);
+    const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(1 << 20));
     defer allocator.free(data);
 
     // alloc_always: the parsed strings must outlive `data`, freed above
@@ -71,7 +71,7 @@ test "golden frame headers" {
     try std.testing.expect(parsed.value.vectors.len > 0);
 
     for (parsed.value.vectors) |v| {
-        const msg_type = try std.meta.intToEnum(types.MessageType, v.@"type");
+        const msg_type = std.enums.fromInt(types.MessageType, v.@"type") orelse return error.InvalidEnumTag;
         const session = try std.fmt.parseInt(u64, v.session, 0);
         const seq = try std.fmt.parseInt(u64, v.seq, 0);
 
@@ -98,7 +98,7 @@ test "golden frames" {
     try std.testing.expect(parsed.value.vectors.len > 0);
 
     for (parsed.value.vectors) |v| {
-        const msg_type = try std.meta.intToEnum(types.MessageType, v.@"type");
+        const msg_type = std.enums.fromInt(types.MessageType, v.@"type") orelse return error.InvalidEnumTag;
         const session = try std.fmt.parseInt(u64, v.session, 0);
         const seq = try std.fmt.parseInt(u64, v.seq, 0);
 

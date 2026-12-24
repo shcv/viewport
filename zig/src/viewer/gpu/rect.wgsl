@@ -1,0 +1,92 @@
+struct Uniforms { viewport_size: vec2f, _pad: vec2f };
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct VOut {
+  @builtin(position) pos: vec4f,
+  @location(0) color: vec4f,
+  @location(1) @interpolate(flat) clip: vec4f,
+  @location(2) @interpolate(flat) rect: vec4f,
+  @location(3) @interpolate(flat) style: vec4f,
+};
+
+@vertex
+fn vs_main(
+  @builtin(vertex_index) vidx: u32,
+  @location(0) rect: vec4f,
+  @location(1) color: vec4f,
+  @location(2) clip: vec4f,
+  @location(3) style: vec4f,
+) -> VOut {
+  // Naga only allows module-scope `const` arrays to be indexed by a
+  // constant, not a runtime value (@builtin(vertex_index) is runtime)
+  // — so this has to be a function-local `var`, not a module `const`.
+  var corners = array<vec2f, 6>(
+    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
+    vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0),
+  );
+  let corner = corners[vidx];
+  var px = rect.xy + corner * rect.zw;
+  let axis = style.zw;
+  if (any(axis != vec2f(0.0))) {
+    // Pad for the antialiasing fringe. The clip stays in pixel coordinates.
+    let offset = (corner - vec2f(0.5)) * (rect.zw + vec2f(2.0));
+    px = rect.xy + rect.zw * 0.5 + axis * offset.x + vec2f(-axis.y, axis.x) * offset.y;
+  }
+  let ndc = vec2f(
+    (px.x / uniforms.viewport_size.x) * 2.0 - 1.0,
+    1.0 - (px.y / uniforms.viewport_size.y) * 2.0,
+  );
+  var out: VOut;
+  out.pos = vec4f(ndc, 0.0, 1.0);
+  out.color = color;
+  out.clip = clip;
+  out.rect = rect;
+  out.style = style;
+  return out;
+}
+
+// Inigo Quilez rounded-box SDF: signed distance from point p (rect-
+// relative to its center) to a box of half-extents b with corner
+// radius r. Matches raster.zig's `fillRoundedRect`/`strokeRoundedRect`
+// formula exactly (there in f64, here in f32 per the parity strategy —
+// GPU-vs-CPU may differ by <= 1 on AA edge pixels).
+fn roundedBoxSdf(p: vec2f, b: vec2f, r: f32) -> f32 {
+  let q = abs(p) - (b - vec2f(r, r));
+  return length(max(q, vec2f(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4f {
+  if (in.pos.x < in.clip.x || in.pos.x > in.clip.z || in.pos.y < in.clip.y || in.pos.y > in.clip.w) {
+    discard;
+  }
+  let corner_radius = in.style.x;
+  let border_width = in.style.y;
+  if (corner_radius <= 0.0 && border_width <= 0.0) {
+    return vec4f(in.color.rgb, in.color.a);
+  }
+  let half = in.rect.zw * 0.5;
+  let center = in.rect.xy + half;
+  var p = in.pos.xy - center;
+  let axis = in.style.zw;
+  if (any(axis != vec2f(0.0))) {
+    p = vec2f(dot(p, axis), dot(p, vec2f(-axis.y, axis.x)));
+  }
+  let r = min(corner_radius, min(half.x, half.y));
+  var coverage = 1.0;
+  if (corner_radius > 0.0) {
+    let d = roundedBoxSdf(p, half, r);
+    coverage = clamp(0.5 - d, 0.0, 1.0);
+  }
+  if (border_width > 0.0) {
+    let inner_half = max(half - vec2f(border_width, border_width), vec2f(0.0, 0.0));
+    let inner_r = max(r - border_width, 0.0);
+    let d_inner = roundedBoxSdf(p, inner_half, inner_r);
+    let inner_exclusion = clamp(0.5 + d_inner, 0.0, 1.0);
+    coverage = coverage * inner_exclusion;
+  }
+  if (coverage <= 0.0) {
+    discard;
+  }
+  return vec4f(in.color.rgb, in.color.a * coverage);
+}

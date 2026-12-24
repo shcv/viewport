@@ -7,12 +7,12 @@
 const std = @import("std");
 const viewport = @import("viewport");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try init.minimal.args.iterateAllocator(allocator);
     defer args.deinit();
     _ = args.next(); // argv[0]
     const out_path = args.next() orelse "zig-out/demo.png";
@@ -42,8 +42,8 @@ pub fn main() !void {
             .node_type = .box,
             .props = .{
                 .padding = .{ .axis = .{ 4, 10 } },
-                .border = .{ .width = 1, .color = "#3355cc" },
-                .background = "#eef2ff",
+                .border = .{ .width = 1, .color = .{ .literal = "#3355cc" } },
+                .background = .{ .literal = "#eef2ff" },
                 .interactive = .clickable,
             },
             .children = &plus_children,
@@ -53,8 +53,8 @@ pub fn main() !void {
             .node_type = .box,
             .props = .{
                 .padding = .{ .axis = .{ 4, 10 } },
-                .border = .{ .width = 1, .color = "#cc3355" },
-                .background = "#fff0f2",
+                .border = .{ .width = 1, .color = .{ .literal = "#cc3355" } },
+                .background = .{ .literal = "#fff0f2" },
                 .interactive = .clickable,
             },
             .children = &minus_children,
@@ -69,7 +69,7 @@ pub fn main() !void {
     const root = viewport.VNode{
         .id = 1,
         .node_type = .box,
-        .props = .{ .direction = .column, .padding = .{ .uniform = 12 }, .gap = 8, .background = "#ffffff" },
+        .props = .{ .direction = .column, .padding = .{ .uniform = 12 }, .gap = 8, .background = .{ .literal = "#ffffff" } },
         .children = &children,
     };
 
@@ -78,15 +78,10 @@ pub fn main() !void {
     const ss = try viewer.screenshot();
     defer allocator.free(ss.data);
 
-    if (std.fs.path.dirname(out_path)) |dir| {
-        std.fs.cwd().makePath(dir) catch {};
-    }
-    var file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-    try file.writeAll(ss.data);
+    try viewport.platform.writeFile(out_path, ss.data);
 
     var stdout_buffer: [256]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(viewport.platform.io(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
     try stdout.print("Wrote {d}x{d} PNG ({d} bytes) to {s}\n", .{ ss.width, ss.height, ss.data.len, out_path });
     try stdout.flush();

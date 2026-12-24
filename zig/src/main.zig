@@ -11,6 +11,8 @@
 //   source/  — source-side local state (pending/published/flush)
 //   viewer/  — viewer-side implementation
 
+/// Files, environment and clock, for the demos and hosts.
+pub const platform = @import("core/platform.zig");
 pub const types = @import("core/types.zig");
 pub const wire = @import("core/wire.zig");
 pub const cbor = @import("core/cbor.zig");
@@ -24,19 +26,35 @@ pub const expr = @import("core/expr.zig");
 pub const slot_table = @import("core/slot_table.zig");
 pub const viewer_mod = @import("viewer/viewer.zig");
 pub const viewer_core = @import("viewer/viewer_core.zig");
+pub const interaction = @import("viewer/interaction.zig");
+pub const embedded = @import("viewer/embedded.zig");
+pub const Surface = @import("viewer/surface.zig").Surface;
+pub const semantics = @import("viewer/semantics.zig");
+pub const icons = @import("viewer/icons.zig");
+pub const editor = @import("viewer/editor.zig");
+pub const field = @import("viewer/field.zig");
 pub const layout = @import("viewer/layout.zig");
+pub const constraints = @import("viewer/constraints.zig");
 pub const font = @import("viewer/font.zig");
 pub const raster = @import("viewer/raster.zig");
 pub const png = @import("viewer/png.zig");
 pub const paint = @import("viewer/paint.zig");
 pub const ansi_render = @import("viewer/ansi_render.zig");
 pub const source = @import("source/source.zig");
+pub const Navigation = @import("source/navigation.zig").Navigation;
+pub const collection = @import("source/collection.zig");
+pub const controls = @import("source/controls.zig");
+pub const actions = @import("source/actions.zig");
+pub const Dropdown = @import("source/dropdown.zig").Dropdown;
+pub const Dialog = @import("source/dialog.zig").Dialog;
 pub const gpu_scene = @import("viewer/gpu/scene.zig");
 pub const gpu_atlas = @import("viewer/gpu/atlas.zig");
 pub const gpu_wgpu_native = @import("viewer/gpu/wgpu_native.zig");
 pub const gpu_wgpu_renderer = @import("viewer/gpu/wgpu_renderer.zig");
 pub const ft_hb = @import("viewer/ft_hb.zig");
 pub const text_stack = @import("viewer/text_stack.zig");
+pub const faces = @import("viewer/faces.zig");
+pub const shared_text = @import("viewer/shared_text.zig");
 pub const window_glfw = @import("viewer/window/glfw.zig");
 pub const window_viewer = @import("viewer/window/window_viewer.zig");
 
@@ -118,6 +136,12 @@ test {
     _ = slot_table;
     _ = viewer_mod;
     _ = viewer_core;
+    _ = interaction;
+    _ = editor;
+    _ = field;
+    _ = embedded;
+    _ = semantics;
+    _ = icons;
     _ = layout;
     _ = font;
     _ = raster;
@@ -125,6 +149,12 @@ test {
     _ = paint;
     _ = ansi_render;
     _ = source;
+    _ = Navigation;
+    _ = collection;
+    _ = controls;
+    _ = actions;
+    _ = Dropdown;
+    _ = Dialog;
     _ = gpu_scene;
     _ = gpu_atlas;
     _ = gpu_wgpu_native;

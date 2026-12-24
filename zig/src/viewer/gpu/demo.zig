@@ -14,12 +14,12 @@
 const std = @import("std");
 const viewport = @import("viewport");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try init.minimal.args.iterateAllocator(allocator);
     defer args.deinit();
     _ = args.next(); // argv[0]
     const out_path = args.next() orelse "zig-out/gpu-demo.png";
@@ -42,8 +42,8 @@ pub fn main() !void {
             .node_type = .box,
             .props = .{
                 .padding = .{ .axis = .{ 4, 10 } },
-                .border = .{ .width = 1, .color = "#3355cc" },
-                .background = "#eef2ff",
+                .border = .{ .width = 1, .color = .{ .literal = "#3355cc" } },
+                .background = .{ .literal = "#eef2ff" },
                 .interactive = .clickable,
             },
             .children = &plus_children,
@@ -53,8 +53,8 @@ pub fn main() !void {
             .node_type = .box,
             .props = .{
                 .padding = .{ .axis = .{ 4, 10 } },
-                .border = .{ .width = 1, .color = "#cc3355" },
-                .background = "#fff0f2",
+                .border = .{ .width = 1, .color = .{ .literal = "#cc3355" } },
+                .background = .{ .literal = "#fff0f2" },
                 .interactive = .clickable,
             },
             .children = &minus_children,
@@ -69,7 +69,7 @@ pub fn main() !void {
     const root = viewport.VNode{
         .id = 1,
         .node_type = .box,
-        .props = .{ .direction = .column, .padding = .{ .uniform = 12 }, .gap = 8, .background = "#ffffff" },
+        .props = .{ .direction = .column, .padding = .{ .uniform = 12 }, .gap = 8, .background = .{ .literal = "#ffffff" } },
         .children = &children,
     };
 
@@ -78,7 +78,7 @@ pub fn main() !void {
 
     var renderer = viewport.gpu_wgpu_renderer.Renderer.init(allocator, 320, 200) catch |err| {
         var stderr_buffer: [512]u8 = undefined;
-        var stderr_writer = std.fs.File.stderr().writer(&stderr_buffer);
+        var stderr_writer = std.Io.File.stderr().writer(viewport.platform.io(), &stderr_buffer);
         const stderr = &stderr_writer.interface;
         try stderr.print("gpu-demo: GPU render path unavailable ({s}). See vendor/wgpu-native/VERSION.md and zig/CLAUDE.md's GPU section.\n", .{@errorName(err)});
         try stderr.flush();
@@ -95,15 +95,10 @@ pub fn main() !void {
     const png_bytes = try viewport.png.encodePng(allocator, 320, 200, pixels);
     defer allocator.free(png_bytes);
 
-    if (std.fs.path.dirname(out_path)) |dir| {
-        std.fs.cwd().makePath(dir) catch {};
-    }
-    var file = try std.fs.cwd().createFile(out_path, .{});
-    defer file.close();
-    try file.writeAll(png_bytes);
+    try viewport.platform.writeFile(out_path, png_bytes);
 
     var stdout_buffer: [512]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(viewport.platform.io(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
     try stdout.print("adapter: {s} {s} ({s})\n", .{ renderer.adapter_info.vendor, renderer.adapter_info.device, renderer.adapter_info.description });
     try stdout.print("Wrote 320x200 PNG ({d} bytes) to {s}\n", .{ png_bytes.len, out_path });

@@ -30,21 +30,20 @@ pub fn vnodeToRenderNode(
     vnode: VNode,
     index: *std.AutoHashMap(u32, *RenderNode),
 ) !*RenderNode {
+    // Register before descending to catch ancestor/descendant collisions.
+    // On failure remove only this subtree, leaving earlier layers intact.
+    if (index.contains(vnode.id)) return error.DuplicateNodeId;
     const node = try allocator.create(RenderNode);
+    errdefer allocator.destroy(node);
     node.* = RenderNode.init(allocator, vnode.id, vnode.node_type, vnode.props);
-
-    // Copy textAlt into props if set on the VNode
-    if (vnode.text_alt) |alt| {
-        node.props.text_alt = alt;
-    }
-
-    // Convert children recursively
-    for (vnode.children) |child_vnode| {
-        const child = try vnodeToRenderNode(allocator, child_vnode, index);
-        try node.addChild(child);
-    }
-
+    errdefer node.deinit();
+    if (vnode.text_alt) |alt| node.props.text_alt = alt;
     try index.put(vnode.id, node);
+    errdefer removeSubtreeFromIndex(index, node);
+    try node.children.ensureTotalCapacity(allocator, vnode.children.len);
+    for (vnode.children) |child| {
+        node.children.appendAssumeCapacity(try vnodeToRenderNode(allocator, child, index));
+    }
     return node;
 }
 
@@ -52,15 +51,18 @@ pub fn vnodeToRenderNode(
 
 /// Set the root of a render tree from a VNode. Replaces any existing tree.
 pub fn setTreeRoot(tree: *RenderTree, root: VNode) !void {
-    // Tear down existing tree
-    if (tree.root) |old_root| {
-        old_root.deinit();
-        tree.allocator.destroy(old_root);
+    // Commit the root and its index as one unit. A malformed update must
+    // not destroy the current tree or leave the previous root dangling.
+    var index = std.AutoHashMap(u32, *RenderNode).init(tree.allocator);
+    errdefer index.deinit();
+    const next = try vnodeToRenderNode(tree.allocator, root, &index);
+    if (tree.root) |old| {
+        old.deinit();
+        tree.allocator.destroy(old);
     }
-    tree.node_index.clearRetainingCapacity();
-
-    // Build new tree
-    tree.root = try vnodeToRenderNode(tree.allocator, root, &tree.node_index);
+    tree.node_index.deinit();
+    tree.node_index = index;
+    tree.root = next;
 }
 
 // ── Patch application ──────────────────────────────────────────────
@@ -81,15 +83,21 @@ pub fn applyPatch(tree: *RenderTree, op: PatchOp) !bool {
     // Find target node
     const node = tree.node_index.get(op.target) orelse return false;
 
-    // Apply property changes
-    if (op.set) |set_props| {
-        mergeProps(&node.props, set_props);
-    }
-
     // Apply children insert
     if (op.children_insert) |insert| {
+        try node.children.ensureUnusedCapacity(tree.allocator, 1);
         const child = try vnodeToRenderNode(tree.allocator, insert.node, &tree.node_index);
-        try node.insertChildAt(@intCast(insert.index), child);
+        node.children.insertAssumeCapacity(@min(insert.index, node.children.items.len), child);
+    }
+
+    // Apply property changes
+    if (op.set) |set_props| {
+        if (set_props.value != null) {
+            // A value supplied by the app supersedes the viewer's edit.
+            if (node.edited_value) |old| node.allocator.free(old);
+            node.edited_value = null;
+        }
+        mergeProps(&node.props, set_props);
     }
 
     // Apply children remove
@@ -189,40 +197,31 @@ fn removeNode(tree: *RenderTree, target_id: u32) bool {
 fn replaceNode(tree: *RenderTree, target_id: u32, replacement: VNode) !bool {
     const existing = tree.node_index.get(target_id) orelse return false;
 
-    // Build new subtree
-    const new_node = try vnodeToRenderNode(tree.allocator, replacement, &tree.node_index);
-
-    // Check if it is the root
-    if (tree.root) |root| {
-        if (root.id == target_id) {
-            removeSubtreeFromIndex(&tree.node_index, existing);
-            existing.deinit();
-            tree.allocator.destroy(existing);
-            tree.root = new_node;
-            return true;
-        }
+    const parent = if (tree.root == existing) null else findParent(tree.root, target_id) orelse return false;
+    // Reusing IDs from this subtree is normal. Previously the old subtree
+    // was unregistered *after* insertion and took the new entries with it.
+    removeSubtreeFromIndex(&tree.node_index, existing);
+    errdefer restoreIndex(&tree.node_index, existing);
+    const next = try vnodeToRenderNode(tree.allocator, replacement, &tree.node_index);
+    if (parent) |p| {
+        for (p.children.items) |*slot| {
+            if (slot.* == existing) {
+                slot.* = next;
+                break;
+            }
+        } else unreachable;
+    } else {
+        tree.root = next;
     }
+    existing.deinit();
+    tree.allocator.destroy(existing);
+    return true;
+}
 
-    // Find parent and swap
-    const parent = findParent(tree.root, target_id) orelse {
-        // Clean up new node since we can't place it
-        removeSubtreeFromIndex(&tree.node_index, new_node);
-        new_node.deinit();
-        tree.allocator.destroy(new_node);
-        return false;
-    };
-
-    for (parent.children.items, 0..) |child, i| {
-        if (child.id == target_id) {
-            removeSubtreeFromIndex(&tree.node_index, existing);
-            existing.deinit();
-            tree.allocator.destroy(existing);
-            parent.children.items[i] = new_node;
-            return true;
-        }
-    }
-
-    return false;
+fn restoreIndex(index: *std.AutoHashMap(u32, *RenderNode), node: *RenderNode) void {
+    // Removing an existing subtree never shrinks the map's allocation.
+    index.putAssumeCapacity(node.id, node);
+    for (node.children.items) |child| restoreIndex(index, child);
 }
 
 /// Remove a node and all descendants from the index.
@@ -605,4 +604,33 @@ test "setTreeRoot replaces existing tree" {
     try std.testing.expectEqual(@as(u32, 10), tree.root.?.id);
     try std.testing.expect(findById(&tree, 1) == null);
     try std.testing.expect(findById(&tree, 10) != null);
+}
+
+test "replacement reuses active IDs and a duplicate in another branch rolls back" {
+    const t = std.testing;
+    var tree = createRenderTree(t.allocator);
+    defer tree.deinit();
+    var kids = [_]VNode{
+        .{ .id = 2, .node_type = .text, .props = .{ .content = "before" }, .children = &.{} },
+        .{ .id = 3, .node_type = .text, .props = .{ .content = "intact" }, .children = &.{} },
+    };
+    const root: VNode = .{ .id = 1, .node_type = .box, .props = .{}, .children = &kids };
+    try setTreeRoot(&tree, root);
+    var next = kids[0];
+    next.props.content = "after";
+    try t.expect(try applyPatch(&tree, .{ .target = 2, .replace = next }));
+    try t.expectEqualStrings("after", findById(&tree, 2).?.props.content.?);
+    const original = tree.root;
+    var collision = root;
+    collision.id = 2;
+    collision.children = kids[1..];
+    try t.expectError(error.DuplicateNodeId, applyPatch(&tree, .{ .target = 2, .replace = collision }));
+    try t.expectEqualStrings("after", findById(&tree, 2).?.props.content.?);
+    try t.expectEqualStrings("intact", findById(&tree, 3).?.props.content.?);
+    collision.children = &kids;
+    try t.expectError(error.DuplicateNodeId, setTreeRoot(&tree, collision));
+    try t.expect(tree.root == original);
+    try t.expectEqual(@as(u32, 3), tree.node_index.count());
+    try t.expect(try applyPatch(&tree, .{ .target = 1, .replace = root }));
+    try t.expectEqualStrings("before", findById(&tree, 2).?.props.content.?);
 }

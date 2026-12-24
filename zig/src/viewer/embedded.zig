@@ -1,0 +1,243 @@
+//! An embedded viewer for hosts that own their wgpu device, event loop and
+//! frame arena. No platform bindings, timers or transport are required.
+//! Frame data borrows the current arena and the viewer's glyph atlas.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("../core/types.zig");
+const tree_mod = @import("../core/tree.zig");
+const layout = @import("layout.zig");
+const controls = @import("../source/controls.zig");
+const core_mod = @import("viewer_core.zig");
+const interaction = @import("interaction.zig");
+const semantics = @import("semantics.zig");
+const field = @import("field.zig");
+const TextStack = @import("text_stack.zig").TextStack;
+const scene = @import("gpu/scene.zig");
+const instances = @import("gpu/instances.zig");
+const Atlas = @import("gpu/atlas.zig").Atlas;
+const Rect = types.ComputedLayout;
+
+/// Counts in a pair of contiguous streams, one entry per paint layer.
+pub const Layer = extern struct { rects: u32, glyphs: u32 };
+
+pub const DrawList = extern struct {
+    rects: [*]const instances.RectInstance,
+    rect_count: usize,
+    glyphs: [*]const instances.GlyphInstance,
+    glyph_count: usize,
+    layers: [*]const Layer,
+    layer_count: usize,
+    atlas: [*]const u8,
+    atlas_width: u32,
+    atlas_height: u32,
+    /// Increases when new shapes are added. A host can skip the upload
+    /// entirely when the revision is unchanged for this viewer.
+    atlas_revision: u32,
+};
+
+pub const Snapshot = struct {
+    nodes: []const semantics.Item,
+    focus: ?u32,
+    hover: ?u32,
+    pressed: ?u32,
+    scope: ?u32,
+    selection: ?@import("editor.zig").Selection = null,
+    caret: ?Rect = null,
+    composing: bool = false,
+};
+
+fn ignore(_: ?*anyopaque, _: core_mod.OutMessage) void {}
+
+pub const Viewer = struct {
+    core: core_mod.ViewerCore,
+    atlas: Atlas,
+
+    pub fn init(a: Allocator) !Viewer {
+        var core = try core_mod.ViewerCore.init(a, ignore, null);
+        errdefer core.deinit();
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const c = controls.Controls{ .arena = scratch.allocator() };
+        for (try c.styles()) |d| if (!try core.handleDefine(d.slot, d.value)) return error.InvalidStyle;
+        return .{ .core = core, .atlas = try Atlas.build(a, 1024) };
+    }
+
+    pub fn setDark(self: *Viewer, dark: bool) !void {
+        if (self.core.theme_is_dark == dark) return;
+        var changed = try self.core.setTheme(dark);
+        changed.deinit();
+    }
+
+    pub fn deinit(self: *Viewer) void {
+        self.atlas.deinit();
+        self.core.deinit();
+    }
+
+    /// The caller owns and resets the arena after consuming the frame.
+    /// Build a fresh frame from app data after an event changes that data.
+    pub fn begin(self: *Viewer, arena: Allocator, stack: ?*const TextStack, width: f32, height: f32) Frame {
+        return .{
+            .viewer = self,
+            .arena = arena,
+            .size = .{ .width = width, .height = height },
+            .tree = tree_mod.createRenderTree(arena),
+            .stack = stack,
+        };
+    }
+};
+
+pub const Frame = struct {
+    viewer: *Viewer,
+    arena: Allocator,
+    size: Rect,
+    tree: types.RenderTree,
+    stack: ?*const TextStack,
+    roots: std.ArrayList(?*types.RenderNode) = .empty,
+    scope: ?u32 = null,
+    issues: std.ArrayList(@import("constraints.zig").Issue) = .empty,
+
+    pub fn layoutRoot(self: *Frame, root: types.VNode) !void {
+        try tree_mod.setTreeRoot(&self.tree, root);
+        try self.arrange(self.tree.root.?, self.size);
+    }
+
+    /// A layer shares ID space and styles with the original tree, but its
+    /// layout and clips are independent. Modal layers receive all input.
+    pub fn overlay(self: *Frame, root: types.VNode, rect: Rect, modal: bool) !void {
+        const n = try tree_mod.vnodeToRenderNode(self.arena, root, &self.tree.node_index);
+        try self.arrange(n, rect);
+        if (modal) self.scope = root.id;
+    }
+
+    fn arrange(self: *Frame, root: *types.RenderNode, rect: Rect) !void {
+        var engine = layout.LayoutEngine.init(self.arena);
+        engine.setTextStack(self.stack);
+        _ = try engine.layoutAt(root, rect);
+        try self.issues.appendSlice(self.arena, engine.issues.items);
+        try self.roots.append(self.arena, root);
+    }
+
+    pub fn bounds(self: *const Frame, id: u32) ?Rect {
+        const node = self.tree.node_index.get(id) orelse return null;
+        return node.computed_layout;
+    }
+
+    pub fn router(self: *const Frame, now_ms: i64) interaction.Router {
+        return .{ .tree = &self.tree, .core = &self.viewer.core, .stack = self.stack, .now_ms = now_ms, .scope = self.scope, .layers = self.roots.items };
+    }
+
+    pub fn snapshot(self: *const Frame) !Snapshot {
+        const core = &self.viewer.core;
+        var items: std.ArrayList(semantics.Item) = .empty;
+        for (self.roots.items) |root| try items.appendSlice(self.arena, try semantics.collect(self.arena, root));
+        var state: Snapshot = .{
+            .nodes = items.items,
+            .focus = core.focus_node,
+            .hover = core.hover_node,
+            .pressed = core.pressed_node orelse core.keyboard_pressed,
+            .scope = self.scope,
+        };
+        if (core.editor) |*ed| {
+            if (self.tree.node_index.get(ed.id)) |n| {
+                state.selection = ed.current.selection;
+                state.caret = (try field.View.build(self.arena, n, self.stack, ed)).caret;
+                state.composing = ed.preedit != null;
+            }
+        }
+        return state;
+    }
+
+    pub fn drawList(self: *const Frame, scale: f32) !DrawList {
+        if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScale;
+        const a = self.arena;
+        const atlas = &self.viewer.atlas;
+        const result = try scene.buildLayers(a, &self.viewer.core, self.roots.items, atlas, self.stack, scale, true);
+        const counts = result.counts();
+        const rects = try a.alloc(instances.RectInstance, counts.rects);
+        const glyphs = try a.alloc(instances.GlyphInstance, counts.glyphs);
+        const layers = try a.alloc(Layer, result.layers.items.len);
+        var ri: usize = 0;
+        var gi: usize = 0;
+        for (result.layers.items, layers) |layer, *entry| {
+            for (layer.rects.items) |r| {
+                rects[ri] = instances.rectInstance(r, scale);
+                ri += 1;
+            }
+            for (layer.glyphs.items) |g| {
+                glyphs[gi] = instances.glyphInstance(g, scale);
+                gi += 1;
+            }
+            entry.* = .{ .rects = @intCast(layer.rects.items.len), .glyphs = @intCast(layer.glyphs.items.len) };
+        }
+        return .{
+            .rects = rects.ptr,
+            .rect_count = rects.len,
+            .glyphs = glyphs.ptr,
+            .glyph_count = glyphs.len,
+            .layers = layers.ptr,
+            .layer_count = layers.len,
+            .atlas = atlas.pixels.ptr,
+            .atlas_width = atlas.width,
+            .atlas_height = atlas.height,
+            .atlas_revision = atlas.revision,
+        };
+    }
+};
+
+test "embedded controls share IDs, hit testing and semantics through modal overlays" {
+    const t = std.testing;
+    var v = try Viewer.init(t.allocator);
+    defer v.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const c = controls.Controls{ .arena = arena.allocator() };
+    var f = v.begin(c.arena, null, 360, 200);
+    var kids = [_]types.VNode{
+        c.field(10, .{ .name = "Wall height", .value = "97" }),
+        try c.checkbox(20, .{ .label = "Include window", .checked = true }),
+        try c.combo(30, .{ .name = "Finish", .value = "Wood", .expanded = true }),
+    };
+    try f.layoutRoot(.{ .id = 1, .node_type = .box, .props = .{}, .children = &kids });
+    var d = @import("../source/dropdown.zig").Dropdown{ .id = 40, .name = "Finish", .labels = &.{ "Wood", "Brick" } };
+    d.open();
+    const box = d.place(f.bounds(30).?, 360, 200, 150);
+    try f.overlay(try d.list(c), box, true);
+    try f.router(0).tab(false);
+    const state = try f.snapshot();
+    try t.expectEqual(@as(?u32, 41), state.focus);
+    try t.expectEqual(@as(usize, 6), state.nodes.len);
+    try t.expect(semantics.find(state.nodes, .checkbox, "Include window").?.checked);
+    try t.expectEqualStrings("97", semantics.find(state.nodes, .textbox, "Wall height").?.value.?);
+    try t.expect(semantics.find(state.nodes, .combobox, "Finish").?.expanded);
+    const out = try f.drawList(2);
+    try t.expectEqual(@as(usize, 2), out.layer_count);
+    try t.expect(out.layers[0].glyphs > 0 and out.layers[1].rects > 0);
+    const again = try f.drawList(2);
+    try t.expectEqual(out.atlas_revision, again.atlas_revision);
+}
+
+test "nonmodal layers participate in tab order, hit testing and slider capture" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var viewer = try Viewer.init(a);
+    defer viewer.deinit();
+    const c = controls.Controls{ .arena = arena.allocator() };
+    var f = viewer.begin(c.arena, null, 256, 200);
+    try f.layoutRoot(try c.button(10, .{ .label = "base" }));
+    try f.overlay(try c.slider(20, .{ .name = "Text size", .range = .{ .min = 80, .max = 150, .step = 5, .value = 100 } }), .{ .x = 30, .y = 20, .width = 150, .height = 32 }, false);
+    const router = f.router(0);
+    try t.expectEqual(@as(u32, 20), router.hit(45, 35).?.id);
+    try t.expectEqual(@as(u32, 10), router.hit(45, 100).?.id);
+    try router.tab(false);
+    try router.tab(false);
+    try t.expectEqual(@as(?u32, 20), viewer.core.focus_node);
+    const k = try router.dispatch(.{ .input = .{ .kind = .key, .key_name = "ArrowLeft" } });
+    try t.expectEqual(@as(f32, 95), k.adjusted.?.value);
+    _ = try router.dispatch(.{ .input = .{ .kind = .pointer_down, .x = 40, .y = 35, .buttons = 1 } });
+    const drag = try router.dispatch(.{ .input = .{ .kind = .pointer_move, .x = 245, .y = 100, .buttons = 1 } });
+    try t.expectEqual(@as(f32, 150), drag.adjusted.?.value);
+    const state = try f.snapshot();
+    try t.expectEqual(@as(f32, 5), semantics.find(state.nodes, .slider, "Text size").?.range.?.step);
+}

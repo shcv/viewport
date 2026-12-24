@@ -81,13 +81,13 @@ fn buildTree(count: i32, buf: []u8, scratch: *TreeScratch) !viewport.VNode {
         .{
             .id = PLUS_BOX_ID,
             .node_type = .box,
-            .props = .{ .padding = .{ .axis = .{ 4, 10 } }, .border = .{ .width = 1, .color = "#3355cc" }, .background = "#eef2ff", .interactive = .clickable },
+            .props = .{ .padding = .{ .axis = .{ 4, 10 } }, .border = .{ .width = 1, .color = .{ .literal = "#3355cc" } }, .background = .{ .literal = "#eef2ff" }, .interactive = .clickable },
             .children = &scratch.plus_children,
         },
         .{
             .id = MINUS_BOX_ID,
             .node_type = .box,
-            .props = .{ .padding = .{ .axis = .{ 4, 10 } }, .border = .{ .width = 1, .color = "#cc3355" }, .background = "#fff0f2", .interactive = .clickable },
+            .props = .{ .padding = .{ .axis = .{ 4, 10 } }, .border = .{ .width = 1, .color = .{ .literal = "#cc3355" } }, .background = .{ .literal = "#fff0f2" }, .interactive = .clickable },
             .children = &scratch.minus_children,
         },
     };
@@ -104,7 +104,7 @@ fn buildTree(count: i32, buf: []u8, scratch: *TreeScratch) !viewport.VNode {
     return .{
         .id = ROOT_ID,
         .node_type = .box,
-        .props = .{ .direction = .column, .padding = .{ .uniform = 12 }, .gap = 8, .background = "#ffffff" },
+        .props = .{ .direction = .column, .padding = .{ .uniform = 12 }, .gap = 8, .background = .{ .literal = "#ffffff" } },
         .children = &scratch.root_children,
     };
 }
@@ -259,12 +259,12 @@ fn window_viewer_getUserPointer(window: ?*glfw.Window) ?*anyopaque {
     return r.glfw_api.glfwGetWindowUserPointer(window);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try init.minimal.args.iterateAllocator(allocator);
     defer args.deinit();
     _ = args.next(); // argv[0]
 
@@ -281,7 +281,7 @@ pub fn main() !void {
 
     if (!window_viewer.displayAvailable()) {
         var stderr_buffer: [512]u8 = undefined;
-        var stderr_writer = std.fs.File.stderr().writer(&stderr_buffer);
+        var stderr_writer = std.Io.File.stderr().writer(viewport.platform.io(), &stderr_buffer);
         const stderr = &stderr_writer.interface;
         try stderr.print("viewport-window: no display reachable (DISPLAY/WAYLAND_DISPLAY unset, or libglfw.so.3 not loadable). See zig/CLAUDE.md's window section.\n", .{});
         try stderr.flush();
@@ -290,7 +290,7 @@ pub fn main() !void {
 
     var renderer = window_viewer.WindowRenderer.init(allocator, WIDTH, HEIGHT, "Viewport (windowed)") catch |err| {
         var stderr_buffer: [512]u8 = undefined;
-        var stderr_writer = std.fs.File.stderr().writer(&stderr_buffer);
+        var stderr_writer = std.Io.File.stderr().writer(viewport.platform.io(), &stderr_buffer);
         const stderr = &stderr_writer.interface;
         try stderr.print("viewport-window: windowed surface unavailable ({s}). See zig/CLAUDE.md's window section.\n", .{@errorName(err)});
         try stderr.flush();
@@ -333,7 +333,7 @@ pub fn main() !void {
     defer scene_allocator.deinit();
 
     var stdout_buffer: [512]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writer(viewport.platform.io(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
     try stdout.print("adapter: {s} {s} ({s}), backend={s}\n", .{ renderer.adapter_info.vendor, renderer.adapter_info.device, renderer.adapter_info.description, @tagName(renderer.backend) });
     try stdout.flush();
@@ -378,7 +378,7 @@ pub fn main() !void {
         // surface.
         var offscreen = viewport.gpu_wgpu_renderer.Renderer.init(allocator, renderer.width, renderer.height) catch |err| {
             var stderr_buffer: [512]u8 = undefined;
-            var stderr_writer = std.fs.File.stderr().writer(&stderr_buffer);
+            var stderr_writer = std.Io.File.stderr().writer(viewport.platform.io(), &stderr_buffer);
             const stderr = &stderr_writer.interface;
             try stderr.print("viewport-window: --screenshot offscreen render unavailable ({s})\n", .{@errorName(err)});
             try stderr.flush();
@@ -393,9 +393,7 @@ pub fn main() !void {
         const png_bytes = try viewport.png.encodePng(allocator, renderer.width, renderer.height, pixels);
         defer allocator.free(png_bytes);
 
-        var file = try std.fs.cwd().createFile(path, .{});
-        defer file.close();
-        try file.writeAll(png_bytes);
+        try viewport.platform.writeFile(path, png_bytes);
 
         try stdout.print("Wrote {d}x{d} PNG ({d} bytes) to {s} (offscreen render of the on-screen tree; see --screenshot's doc comment)\n", .{ renderer.width, renderer.height, png_bytes.len, path });
         try stdout.flush();

@@ -70,7 +70,7 @@ pub fn decodeHeader(data: []const u8) ?types.FrameHeader {
     const raw_type = data[3];
 
     // Validate message type
-    const msg_type = std.meta.intToEnum(types.MessageType, raw_type) catch return null;
+    const msg_type = std.enums.fromInt(types.MessageType, raw_type) orelse return null;
 
     const length = std.mem.readInt(u32, data[4..8], .little);
     const session = std.mem.readInt(u64, data[8..16], .little);

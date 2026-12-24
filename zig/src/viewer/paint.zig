@@ -7,20 +7,8 @@
 // Deterministic: no time, no randomness — the same tree always paints to
 // the same bytes (see the "paint determinism" test below).
 //
-// Token-color fallback: unlike the TS reference — where `node.props.color`
-// /`.background`/`.border.color` may be *either* a literal string or a
-// numeric slot ref, resolved through `SlotTable.resolveProp` — Zig's
-// `NodeProps` color fields are plain `?[]const u8`: there is no slot-ref
-// union wired for per-node props yet (see zig/CLAUDE.md). So this pass
-// treats those fields as literal-or-absent, exactly matching what
-// `resolveProp` degrades to on a literal string in the TS reference; the
-// *fallback* constants (FALLBACK_TEXT, FALLBACK_BORDER, …) are themselves
-// plain constants in the TS source too, not token lookups, so behavior is
-// unchanged for the common case. Only `NodeProps.runs[].color` gets true
-// slot-ref resolution (via the new `types.ColorRef` union — additive,
-// see core/types.zig), and only token-slot lookups that were *already*
-// token-based in the TS reference (surface, border, surface-raised,
-// text-primary, text-secondary) resolve through `SlotTable` here too.
+// Colors are literals or slots. Slots resolve with the element's states
+// (hover, pressed, disabled, ...), which is how controls are styled.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -28,10 +16,10 @@ const types = @import("../core/types.zig");
 const layout_mod = @import("layout.zig");
 const raster = @import("raster.zig");
 const font = @import("font.zig");
-const text_runs = @import("../core/text_runs.zig");
 const slots_mod = @import("../core/slots.zig");
 const viewer_core_mod = @import("viewer_core.zig");
 const text_stack_mod = @import("text_stack.zig");
+const field = @import("field.zig");
 const TextStack = text_stack_mod.TextStack;
 
 const RenderNode = types.RenderNode;
@@ -45,6 +33,9 @@ const TokenSlot = slots_mod.TokenSlot;
 pub const FALLBACK_SURFACE: RGBA = .{ .r = 255, .g = 255, .b = 255, .a = 1 };
 pub const FALLBACK_TEXT: RGBA = .{ .r = 20, .g = 20, .b = 20, .a = 1 };
 pub const FALLBACK_MUTED: RGBA = .{ .r = 130, .g = 130, .b = 130, .a = 1 };
+/// The keyboard focus outline, outside the element.
+pub const FOCUS_GAP: f32 = 1;
+pub const FOCUS_WIDTH: f32 = 2;
 pub const FALLBACK_BORDER: RGBA = .{ .r = 160, .g = 160, .b = 160, .a = 1 };
 
 /// Shared per-paint resolution context: arena for scratch allocations plus
@@ -77,6 +68,40 @@ pub const Ctx = struct {
         const resolved = self.core.slots.resolve(self.arena, @intFromEnum(token), states) catch return null;
         if (resolved != .string) return null;
         return raster.toRGBA(resolved.string);
+    }
+
+    /// The outline of an element reached by keyboard. The viewer draws it, so
+    /// no app can forget it.
+    pub fn focusRing(self: *Ctx, node: *const RenderNode, states: []const []const u8) ?RGBA {
+        if (node.props.interactive == null and node.node_type != .input) return null;
+        var focused = false;
+        for (states) |s| {
+            if (std.mem.eql(u8, s, "disabled")) return null;
+            focused = focused or std.mem.eql(u8, s, "focus-visible");
+        }
+        return if (focused) self.resolveToken(.focus_ring, &.{}) orelse FALLBACK_TEXT else null;
+    }
+
+    /// Text and color to show in an input: its value, or its placeholder.
+    pub fn inputText(self: *Ctx, node: *const RenderNode) struct { []const u8, RGBA } {
+        const value = if (self.core.editorFor(node.id)) |ed| ed.display().text else node.props.value orelse "";
+        const states = self.statesFor(node);
+        const own = if (node.props.color) |ref| self.resolveColorRef(ref, states) else null;
+        if (value.len == 0) {
+            const muted = self.resolveToken(.text_secondary, &.{}) orelse FALLBACK_MUTED;
+            const disabled = for (states) |s| {
+                if (std.mem.eql(u8, s, "disabled")) break true;
+            } else false;
+            return .{ node.props.placeholder orelse "", if (disabled) own orelse muted else muted };
+        }
+        return .{ value, own orelse self.resolveToken(.text_primary, &.{}) orelse FALLBACK_TEXT };
+    }
+
+    pub fn markColor(self: *Ctx, mark: field.Mark) RGBA {
+        if (mark.kind == .caret) return self.resolveToken(.text_primary, &.{}) orelse FALLBACK_TEXT;
+        var accent = self.resolveToken(.accent, &.{}) orelse FALLBACK_TEXT;
+        if (mark.kind == .selection) accent.a *= 0.3;
+        return accent;
     }
 
     pub fn resolveColorRef(self: *Ctx, ref: types.ColorRef, states: []const []const u8) ?RGBA {
@@ -115,11 +140,13 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     const rect = node.computed_layout orelse return;
     if (rect.width <= 0 or rect.height <= 0) return;
 
-    // Background/border: literal-only (see module doc comment above).
     const radius = node.props.border_radius orelse 0;
-    if (node.props.background) |bg_lit| {
-        if (raster.toRGBA(bg_lit)) |bg| {
-            if (radius > 0) {
+    const states = ctx.statesFor(node);
+    if (node.props.background) |ref| {
+        if (ctx.resolveColorRef(ref, states)) |bg| {
+            if (node.stroke_axis) |axis| {
+                fb.strokeSegment(rect.x, rect.y, rect.width, rect.height, axis, bg);
+            } else if (radius > 0) {
                 fb.fillRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bg);
             } else {
                 fb.fillRect(rect.x, rect.y, rect.width, rect.height, bg);
@@ -127,7 +154,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
         }
     }
     if (node.props.border) |b| {
-        const bc = if (b.color) |c| (raster.toRGBA(c) orelse FALLBACK_BORDER) else FALLBACK_BORDER;
+        const bc = if (b.color) |c| (ctx.resolveColorRef(c, states) orelse FALLBACK_BORDER) else FALLBACK_BORDER;
         const bw = b.width orelse 1;
         if (radius > 0) {
             fb.strokeRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bw, bc);
@@ -143,7 +170,16 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
             fb.fillRect(rect.x, rect.y + @floor(rect.height / 2), rect.width, 1, c);
         },
         .input => try paintInput(ctx, node, fb, rect),
-        .image, .canvas => {
+        .image, .canvas => image: {
+            if (node.props.icon) |icon| {
+                const icons = @import("icons.zig");
+                const side = icons.pixels(@min(rect.width, rect.height));
+                const size: f32 = @floatFromInt(side);
+                const tint = if (node.props.color) |ref| ctx.resolveColorRef(ref, states) else null;
+                fb.drawGlyphBitmap(rect.x + @floor((rect.width - size) / 2), rect.y + @floor((rect.height - size) / 2), side, side, try icons.draw(ctx.arena, icon, side), tint orelse FALLBACK_TEXT);
+                break :image;
+            }
+            if ((node.props.surface orelse false) and node.children.items.len != 0) break :image;
             const alt = node.props.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
             fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, FALLBACK_BORDER);
             fb.pushClip(rect.x, rect.y, rect.width, rect.height);
@@ -153,12 +189,17 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
         .box, .scroll => {},
     }
 
-    if (node.node_type == .scroll) {
+    if (node.node_type == .scroll or (node.props.surface orelse false)) {
         fb.pushClip(rect.x, rect.y, rect.width, rect.height);
         for (node.children.items) |child| try paintNode(ctx, child, fb);
         fb.popClip();
     } else {
         for (node.children.items) |child| try paintNode(ctx, child, fb);
+    }
+
+    if (ctx.focusRing(node, states)) |c| {
+        const d = FOCUS_GAP + FOCUS_WIDTH;
+        fb.strokeRoundedRect(rect.x - d, rect.y - d, rect.width + 2 * d, rect.height + 2 * d, radius + d, FOCUS_WIDTH, c);
     }
 }
 
@@ -173,8 +214,8 @@ pub fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
     const states = ctx.statesFor(node);
     const color: ?RGBA = if (run.color) |cref|
         ctx.resolveColorRef(cref, states)
-    else if (node.props.color) |lit|
-        raster.toRGBA(lit)
+    else if (node.props.color) |ref|
+        ctx.resolveColorRef(ref, states)
     else
         null;
 
@@ -189,56 +230,34 @@ pub fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
 }
 
 fn paintText(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayout) !void {
-    const content = try text_runs.textOf(ctx.arena, node.props);
-    if (content.len == 0) return;
-    const size = node.props.size;
-    const scale = font.scaleFor(size);
-    const lines = try layout_mod.wrapTextWithOffsets(ctx.arena, content, rect.width, size);
-
+    const block = try layout_mod.Paragraph.build(ctx.arena, ctx.text_stack, node.props, rect.width);
     fb.pushClip(rect.x, rect.y, rect.width, rect.height);
     defer fb.popClip();
 
     var y = rect.y;
-    for (lines) |line| {
-        var x = rect.x;
-        const align_center = node.props.text_align == .center;
-        const align_right = node.props.text_align == .right;
-        const line_w = if (ctx.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).width else font.textWidth(line.text, scale);
-        if (align_center or align_right) {
-            const slack = rect.width - line_w;
-            x += if (align_center) @max(0, slack / 2) else @max(0, slack);
-        }
-        x = @round(x);
-
-        if (node.props.runs) |runs| {
-            const segs = try text_runs.sliceRuns(ctx.arena, runs, line.start, line.start + line.text.len);
-            for (segs) |seg| {
-                const style = runPaint(ctx, node, seg.run);
-                if (ctx.text_stack) |stack| {
-                    x += try drawTextThroughStack(ctx, stack, fb, x, y, seg.text, size, style.color);
-                } else {
-                    x += fb.drawText(x, y, seg.text, size, style.color, .{
-                        .bold = style.bold,
-                        .underline = style.underline,
-                        .strikethrough = style.strikethrough,
-                    });
-                }
-            }
-        } else {
-            const style = runPaint(ctx, node, .{ .text = "" });
+    for (block.lines) |line| {
+        var x = @round(rect.x + line.x);
+        for (line.segments) |seg| {
+            const style = runPaint(ctx, node, seg.run);
+            const opts = @import("paragraph.zig").withRun(block.options, seg.run);
             if (ctx.text_stack) |stack| {
-                _ = try drawTextThroughStack(ctx, stack, fb, x, y, line.text, size, style.color);
+                const w = try drawTextThroughStack(ctx, stack, fb, x, y, seg.text, opts, style.color);
+                const size = opts.size orelse 14;
+                const baseline = @round(y + (stack.measureLine("", opts).baseline orelse size));
+                const thickness = @max(1, @round(size / 14));
+                if (style.underline) fb.fillRect(x, baseline + @round(size * 0.12), w, thickness, style.color);
+                if (style.strikethrough) fb.fillRect(x, baseline - @round(size * 0.27), w, thickness, style.color);
+                x += w;
             } else {
-                _ = fb.drawText(x, y, line.text, size, style.color, .{
-                    .bold = style.bold,
+                x += fb.drawText(x, y, seg.text, opts.size, style.color, .{
+                    .bold = opts.bold,
                     .underline = style.underline,
                     .strikethrough = style.strikethrough,
                 });
             }
         }
-
-        y += (if (ctx.text_stack) |stack| stack.measureLine(line.text, .{ .size = size }).line_height else font.LINE_HEIGHT * scale);
-        if (y > rect.y + rect.height) break;
+        y += block.line_height;
+        if (y >= rect.y + rect.height) break;
     }
 }
 
@@ -247,52 +266,50 @@ fn paintText(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayou
 /// see `text_stack.SubpixelVariant.forX`), and blit via
 /// `Framebuffer.drawGlyphBitmap`. Returns the total advance, like
 /// `drawText` does, so callers can chain runs on one line the same way.
-fn drawTextThroughStack(ctx: *Ctx, stack: *const TextStack, fb: *Framebuffer, x: f32, y: f32, text: []const u8, size: ?f32, color: raster.RGBA) !f32 {
-    const glyphs = try stack.shapeLine(ctx.arena, text, .{ .size = size });
+fn drawTextThroughStack(ctx: *Ctx, stack: *const TextStack, fb: *Framebuffer, x: f32, y: f32, text: []const u8, opts: text_stack_mod.ShapeOptions, color: raster.RGBA) !f32 {
+    const glyphs = try stack.shapeLine(ctx.arena, text, opts);
+    const baseline = if (stack.measureLine("", opts).baseline) |b| @round(y + b) else @round(y) + font.ASCENT_PAD * font.scaleFor(opts.size);
     var pen_x = x;
-    const top = @round(y) + font.ASCENT_PAD * font.scaleFor(size);
     for (glyphs) |g| {
-        const gx = pen_x + g.x_offset;
-        const variant = text_stack_mod.SubpixelVariant.forX(gx);
-        const raster_glyph = stack.rasterizeGlyph(ctx.arena, g.glyph_id, .{ .size = size }, variant) catch |err| switch (err) {
+        defer pen_x += g.advance;
+        const at = text_stack_mod.SubpixelVariant.split(pen_x + g.x_offset);
+        const bitmap = stack.rasterizeGlyph(ctx.arena, g.glyph_id, opts, at.variant) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            error.RasterizeFailed => {
-                pen_x += g.advance;
-                continue;
-            },
+            error.RasterizeFailed => continue,
         };
-        if (raster_glyph.width > 0 and raster_glyph.height > 0) {
-            fb.drawGlyphBitmap(gx + raster_glyph.bearing_x, top - raster_glyph.bearing_y + g.y_offset, raster_glyph.width, raster_glyph.height, raster_glyph.bitmap, color);
-        }
-        pen_x += g.advance;
+        if (bitmap.width == 0 or bitmap.height == 0) continue;
+        fb.drawGlyphBitmap(at.pixel + bitmap.bearing_x, baseline - bitmap.bearing_y + @round(g.y_offset), bitmap.width, bitmap.height, bitmap.bitmap, color);
     }
     return pen_x - x;
 }
 
 fn paintInput(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayout) !void {
-    if (ctx.resolveToken(.surface_raised, &.{})) |raised| {
+    // Its own background and border, if any, are already painted.
+    if (node.props.background == null) if (ctx.resolveToken(.surface_raised, &.{})) |raised| {
         fb.fillRect(rect.x, rect.y, rect.width, rect.height, raised);
-    }
-    const border = ctx.resolveToken(.border, &.{}) orelse FALLBACK_BORDER;
-    fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, border);
-
-    const value = node.props.value orelse "";
-    const display = if (value.len > 0) value else (node.props.placeholder orelse "");
-    const color: RGBA = blk: {
-        if (value.len > 0) {
-            if (node.props.color) |lit| {
-                if (raster.toRGBA(lit)) |c| break :blk c;
-            }
-            if (ctx.resolveToken(.text_primary, &.{})) |c| break :blk c;
-            break :blk FALLBACK_TEXT;
-        }
-        if (ctx.resolveToken(.text_secondary, &.{})) |c| break :blk c;
-        break :blk FALLBACK_MUTED;
     };
-
-    fb.pushClip(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
-    _ = fb.drawText(rect.x + 5, rect.y + 3, display, node.props.size, color, .{});
-    fb.popClip();
+    if (node.props.border == null) {
+        const border = ctx.resolveToken(.border, &.{}) orelse FALLBACK_BORDER;
+        fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, border);
+    }
+    _, const color = ctx.inputText(node);
+    const view = try field.View.build(ctx.arena, node, ctx.text_stack, ctx.core.editorFor(node.id));
+    const clip = view.clip;
+    fb.pushClip(clip.x, clip.y, clip.width, clip.height);
+    defer fb.popClip();
+    for (view.marks) |mark| {
+        const r = mark.rect;
+        fb.fillRect(@round(r.x), r.y, r.width, r.height, ctx.markColor(mark));
+    }
+    const opts = layout_mod.baseOptions(ctx.text_stack, node.props);
+    for (view.lines) |line| {
+        if (line.y + view.line_height <= clip.y or line.y >= clip.y + clip.height) continue;
+        if (ctx.text_stack) |stack| {
+            _ = try drawTextThroughStack(ctx, stack, fb, view.x, line.y, line.value, opts, color);
+        } else {
+            _ = fb.drawText(view.x, line.y, line.value, node.props.size, color, .{});
+        }
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────
@@ -340,8 +357,8 @@ test "paint is deterministic: rendering the same tree twice yields identical byt
 
     // `root.deinit()` below recursively frees children it owns, so `child`
     // must not also be deferred separately once addChild transfers it.
-    const child = try makeNode(a, 2, .text, .{ .content = "hello", .color = "#112233" });
-    var root = try makeNode(a, 1, .box, .{ .direction = .column, .background = "#ffffff" });
+    const child = try makeNode(a, 2, .text, .{ .content = "hello", .color = .{ .literal = "#112233" } });
+    var root = try makeNode(a, 1, .box, .{ .direction = .column, .background = .{ .literal = "#ffffff" } });
     defer {
         root.deinit();
         a.destroy(root);
@@ -411,7 +428,7 @@ test "explicit border literal overrides the fallback border color" {
     var root = try makeNode(a, 1, .box, .{
         .width = .{ .number = 10 },
         .height = .{ .number = 10 },
-        .border = .{ .width = 1, .color = "#ff0000" },
+        .border = .{ .width = 1, .color = .{ .literal = "#ff0000" } },
     });
     defer {
         root.deinit();

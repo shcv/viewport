@@ -123,15 +123,19 @@ fn cloneStringSlice(arena: Allocator, items: []const []const u8) Allocator.Error
     return out;
 }
 
+fn cloneColor(arena: Allocator, color: ?types.ColorRef) Allocator.Error!?types.ColorRef {
+    return switch (color orelse return null) {
+        .literal => |c| .{ .literal = try cloneString(arena, c) },
+        .slot => |s| .{ .slot = s },
+    };
+}
+
 fn cloneTextRuns(arena: Allocator, runs: []const types.TextRun) Allocator.Error![]const types.TextRun {
     const out = try arena.alloc(types.TextRun, runs.len);
     for (runs, 0..) |r, i| {
         out[i] = .{
             .text = try cloneString(arena, r.text),
-            .color = if (r.color) |c| switch (c) {
-                .literal => |lit| .{ .literal = try cloneString(arena, lit) },
-                .slot => |s| .{ .slot = s },
-            } else null,
+            .color = try cloneColor(arena, r.color),
             .weight = r.weight,
             .italic = r.italic,
             .decoration = r.decoration,
@@ -147,11 +151,11 @@ fn cloneNodeProps(arena: Allocator, props: NodeProps) Allocator.Error!NodeProps 
     if (props.border) |b| {
         out.border = .{
             .width = b.width,
-            .color = try cloneOptString(arena, b.color),
+            .color = try cloneColor(arena, b.color),
             .style = b.style,
         };
     }
-    out.background = try cloneOptString(arena, props.background);
+    out.background = try cloneColor(arena, props.background);
     if (props.shadow) |s| {
         out.shadow = .{
             .x = s.x,
@@ -173,7 +177,13 @@ fn cloneNodeProps(arena: Allocator, props: NodeProps) Allocator.Error!NodeProps 
         };
     }
     out.content = try cloneOptString(arena, props.content);
-    out.color = try cloneOptString(arena, props.color);
+    out.name = try cloneOptString(arena, props.name);
+    out.description = try cloneOptString(arena, props.description);
+    out.action = try cloneOptString(arena, props.action);
+    out.face = try cloneOptString(arena, props.face);
+    if (props.size_rules) |rules| out.size_rules = try arena.dupe(types.SizeRule, rules);
+    if (props.height_rules) |rules| out.height_rules = try arena.dupe(types.SizeRule, rules);
+    out.color = try cloneColor(arena, props.color);
     if (props.runs) |runs| out.runs = try cloneTextRuns(arena, runs);
     out.value = try cloneOptString(arena, props.value);
     out.placeholder = try cloneOptString(arena, props.placeholder);
@@ -809,7 +819,7 @@ test "SourceState: pure set merges into a prior pure set for the same target" {
     var state = SourceState.init(testing.allocator);
     defer state.deinit();
 
-    try state.patch(&.{.{ .target = 1, .set = .{ .content = "a", .color = "red" } }});
+    try state.patch(&.{.{ .target = 1, .set = .{ .content = "a", .color = .{ .literal = "red" } } }});
     try state.patch(&.{.{ .target = 1, .set = .{ .content = "b" } }});
 
     const messages = try state.flush(testing.allocator);
@@ -820,7 +830,7 @@ test "SourceState: pure set merges into a prior pure set for the same target" {
     // (last-write-wins per property).
     try testing.expectEqual(@as(usize, 1), ops.len);
     try testing.expectEqualStrings("b", ops[0].set.?.content.?);
-    try testing.expectEqualStrings("red", ops[0].set.?.color.?);
+    try testing.expectEqualStrings("red", ops[0].set.?.color.?.literal);
 }
 
 test "SourceState: defineSlot last-write-wins within a window" {

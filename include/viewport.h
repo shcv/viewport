@@ -1,0 +1,211 @@
+#ifndef VIEWPORT_H
+#define VIEWPORT_H
+
+/* C11 / C++17 embedding API, version 1. The only required library is
+ * libviewport_ui. The optional runtime supplies fonts, GPU and windows.
+ * All strings are UTF-8. Pass a zero-initialized struct, then set fields.
+ * Each instance has one owner and may not be used concurrently. */
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VP_ABI_VERSION 1u
+
+typedef struct VpUi VpUi;
+typedef struct VpText VpText;
+typedef struct VpBytes { const uint8_t *ptr; size_t len; } VpBytes;
+typedef struct VpRect { float x, y, width, height; } VpRect;
+
+typedef struct VpGlyph {
+    uint32_t id, cluster;
+    float x_offset, y_offset, advance;
+} VpGlyph;
+typedef struct VpWeightRun { size_t end; uint32_t bold; } VpWeightRun;
+typedef struct VpLine { size_t start, end; float width; } VpLine;
+typedef struct VpSpan { size_t start, end; float leading, trailing; size_t word; } VpSpan;
+typedef struct VpMetrics { float width, line_height, baseline; } VpMetrics;
+typedef struct VpBitmap {
+    const uint8_t *pixels;
+    uint32_t width, height;
+    int32_t left, top;
+} VpBitmap;
+
+/* A custom engine may implement this table. The flags after size are
+ * bold and family index (or subpixel quarter for draw). The engine owns
+ * the arrays until the next call to the same function. */
+typedef struct VpTextTable {
+    VpText *context;
+    void (*measure)(VpText *, const uint8_t *, size_t, float, uint32_t, uint32_t, VpMetrics *);
+    const VpGlyph *(*shape)(VpText *, const uint8_t *, size_t, float, uint32_t, uint32_t, size_t *);
+    const VpLine *(*wrap)(VpText *, const uint8_t *, size_t, float, uint32_t, uint32_t, float, size_t *);
+    uint32_t (*draw)(VpText *, uint32_t, float, uint32_t, uint32_t, VpBitmap *);
+    int32_t (*find)(VpText *, const uint8_t *, size_t);
+    const VpSpan *(*spans)(VpText *, const uint8_t *, size_t, float, uint32_t, uint32_t, size_t *);
+    /* Optional on custom text stacks. End offsets are UTF-8 bytes. */
+    const VpLine *(*wrap_runs)(VpText *, const uint8_t *, size_t, float, uint32_t, const VpWeightRun *, size_t, float, size_t *);
+} VpTextTable;
+
+/* The two GPU instance streams and their paint order. Units here are
+ * physical pixels. The clip is min x, min y, max x, max y. */
+typedef struct VpBoxInstance { float rect[4], color[4], clip[4], style[4]; } VpBoxInstance;
+typedef struct VpGlyphInstance { float rect[4], uv[4], color[4], clip[4]; } VpGlyphInstance;
+typedef struct VpLayer { uint32_t rects, glyphs; } VpLayer;
+typedef struct VpDrawList {
+    const VpBoxInstance *rects;
+    size_t rect_count;
+    const VpGlyphInstance *glyphs;
+    size_t glyph_count;
+    const VpLayer *layers;
+    size_t layer_count;
+    const uint8_t *atlas;
+    uint32_t atlas_width, atlas_height, atlas_revision;
+} VpDrawList;
+typedef struct VpFrame {
+    VpDrawList scene;
+    /* JSON object containing the semantic UI snapshot, cursor and issues. */
+    VpBytes state;
+} VpFrame;
+
+enum VpKind {
+    VP_COLUMN, VP_ROW, VP_SCROLL, VP_TEXT, VP_HEADING, VP_BUTTON,
+    VP_FIELD, VP_CHECKBOX, VP_COMBOBOX, VP_OPTION, VP_SURFACE,
+    VP_LISTBOX, VP_DIALOG, VP_STATUS, VP_SEPARATOR, VP_SLIDER, VP_SPLITTER
+};
+enum VpFlags {
+    VP_DISABLED = 1u << 0,  VP_SELECTED = 1u << 1,
+    VP_CHECKED = 1u << 2,   VP_PRIMARY = 1u << 3,
+    VP_MULTILINE = 1u << 4, VP_READ_ONLY = 1u << 5,
+    VP_INVALID = 1u << 6,   VP_EXPANDED = 1u << 7,
+    VP_BOLD = 1u << 8,      VP_CENTER = 1u << 9,
+    VP_TOGGLE = 1u << 10,     VP_STACKED = 1u << 11,
+    VP_KEEP_FOCUS = 1u << 12, /* pointer presses preserve keyboard focus */
+    VP_ACTIVATABLE = 1u << 13, VP_FOCUSABLE = 1u << 14,
+    VP_SKIP_TAB = 1u << 15, VP_BRANCH = 1u << 16,
+    VP_PRECISE_HIT = 1u << 17
+};
+/* Collection roles are independent of presentation. A VP_ROW container
+ * can be a VP_ROLE_ROW and a VP_TEXT or VP_BUTTON can be its header.
+ * Positions, levels and indices are one-based. Counts include virtual
+ * rows outside the frame. Use zero for unspecified values and IDs. */
+enum VpRole {
+    VP_ROLE_AUTO, VP_ROLE_GRID, VP_ROLE_ROWGROUP, VP_ROLE_ROW,
+    VP_ROLE_COLUMNHEADER, VP_ROLE_ROWHEADER, VP_ROLE_GRIDCELL,
+    VP_ROLE_TREE, VP_ROLE_TREEITEM, VP_ROLE_LIST, VP_ROLE_LISTITEM
+};
+enum VpSort { VP_UNSORTED, VP_ASCENDING, VP_DESCENDING };
+typedef struct VpCollection {
+    uint32_t role, rows, columns, row, column, level, position, size, sort;
+    uint32_t active, controls; /* IDs of active descendant and controlled group */
+} VpCollection;
+
+enum VpAxis { VP_WIDTH, VP_HEIGHT };
+enum VpSource { VP_UNITS, VP_NATURAL, VP_FINAL };
+enum VpBound { VP_AT_LEAST, VP_AT_MOST, VP_EQUAL };
+typedef struct VpRule {
+    uint32_t axis, source, bound, other_id;
+    /* VP_UNITS uses value. Other sources use the other element's size
+     * on the same axis. Zero scale means 1. Offset is added last. */
+    float value, scale, offset;
+} VpRule;
+
+enum VpInputMode {
+    VP_KEYS_TEXT, VP_KEYS_DECIMAL, VP_KEYS_NUMERIC, VP_KEYS_TEL,
+    VP_KEYS_SEARCH, VP_KEYS_EMAIL, VP_KEYS_URL
+};
+enum VpTextOverflow {
+    VP_WRAP = 0, VP_CLIP, VP_ELLIPSIS, VP_SHRINK, VP_SCROLL_TEXT
+};
+
+/* A parent precedes its children. The first node is the root (parent 0).
+ * IDs 1..0x7fffffff are app-owned and must be unique across all layers.
+ * Use the same IDs on the next frame to preserve focus and local history.
+ * Ordinary strings are NUL-terminated and copied by the layout call. */
+typedef struct VpNode {
+    uint32_t id, parent, kind, flags;
+    const char *label, *value, *placeholder, *action, *description;
+    const char *foreground, *background; /* #rrggbb or #rrggbbaa */
+    /* Logical units. Zero width, height, size or maximum means automatic. */
+    float width, height, flex, gap, padding_x, padding_y, size, radius;
+    float min_width, min_height, max_width, max_height, scroll_top;
+    const VpRule *rules;
+    size_t rule_count;
+    uint32_t text_overflow;
+    /* Line height is a multiple of the font size. Zero uses the default. */
+    float line_height, min_text_size, scroll_left;
+    /* VP_SLIDER. Zero range_step defaults to one. The optional string
+     * value describes the setting with its units for screen readers.
+     * VP_SPLITTER goes between two flex children of a VP_ROW or a
+     * VP_COLUMN (set VP_STACKED). Apply range_value, 0..100, and
+     * 100-range_value to the leading and trailing flex weights. */
+    float range_min, range_max, range_step, range_value;
+    uint32_t input_mode; /* VP_FIELD keyboard hint. Never restricts input. */
+    const VpCollection *collection;
+} VpNode;
+
+enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
+enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
+/* kind is one of layout, down, move, up, click, cancel, focus, blur,
+ * key, repeat, release, text, paste, preedit, ime, select, replace, cut,
+ * adjust, blink, scroll or gesture. The host reports UTF-8 separately from key names.
+ * a/b are anchor/caret in UTF-8 bytes for select/replace, click count
+ * and pointer type for pointer events, or preedit caret (UINT32_MAX
+ * means end) and unused. For blink, a indicates caret visibility.
+ * For adjust, x is the new value. For scroll, x/y are deltas. Zero target requests hit testing. */
+typedef struct VpEvent {
+    VpBytes kind, text;
+    float x, y;
+    uint32_t target, modifiers, a, b;
+    /* gesture uses x/y as the new centroid, dx/dy as its translation
+     * and zoom as the ratio of this span to the previous one. */
+    float dx, dy, zoom;
+} VpEvent;
+typedef struct VpResult {
+    uint32_t handled, activated, edited, submitted, focus;
+    VpBytes action, value;
+    /* If adjusted is nonzero it is a slider ID. Apply number in your
+     * model, and rebuild the frame to render the accepted value. */
+    uint32_t adjusted;
+    float number;
+} VpResult;
+
+/* Functions returning int32_t return zero on success. A null table uses
+ * the built-in bitmap font. Otherwise the text context must outlive ui.
+ * Pass the ABI version from this header to vp_ui_new. */
+VpUi *vp_ui_new(uint32_t version, const VpTextTable *text);
+void vp_ui_free(VpUi *ui);
+const char *vp_ui_error(const VpUi *ui);
+
+/* The viewport is in logical units. scale = physical / logical pixels.
+ * Rebuild from current app data after consuming the preceding event.
+ * For popup layers call overlay after layout, before frame. */
+int32_t vp_ui_layout(VpUi *ui, const VpNode *nodes, size_t count,
+                     float width, float height, float scale, uint32_t dark);
+int32_t vp_ui_overlay(VpUi *ui, const VpNode *nodes, size_t count, VpRect bounds, uint32_t modal);
+int32_t vp_ui_bounds(const VpUi *ui, uint32_t id, VpRect *out);
+/* Optional app content in surface-local logical coordinates, clipped to
+ * the surface. Rebuild it each frame. A null label draws a filled box. */
+int32_t vp_ui_draw(VpUi *ui, uint32_t surface, VpRect rect,
+                   const char *color, const char *label, float size_or_radius);
+/* Describe one meaningful object after drawing it. Uses id, label,
+ * description, action, flags and kind (VP_SURFACE for an image, VP_BUTTON,
+ * VP_CHECKBOX, VP_OPTION or VP_HEADING). A surface with objects is a group.
+ * VP_PRECISE_HIT keeps pointer events on the surface for app hit testing.
+ * Keyboard and assistive activation still use the object's ID. */
+int32_t vp_ui_object(VpUi *ui, uint32_t surface, VpRect rect, const VpNode *object);
+/* Round caps, same local coordinates and clip as vp_ui_draw. */
+int32_t vp_ui_line(VpUi *ui, uint32_t surface, float x0, float y0,
+                   float x1, float y1, float width, const char *color);
+/* Outputs borrow storage until the next mutating call on this instance.
+ * Copy result.value into app data on edit. Call frame after layout and
+ * before the first event. Scroll and named app actions are app policy. */
+int32_t vp_ui_event(VpUi *ui, const VpEvent *event, VpResult *out);
+int32_t vp_ui_frame(VpUi *ui, VpFrame *out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

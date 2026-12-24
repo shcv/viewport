@@ -43,6 +43,7 @@
 // instead of an owned offscreen one, and presenting instead of reading back.
 
 const std = @import("std");
+const platform = @import("../../core/platform.zig");
 const Allocator = std.mem.Allocator;
 const glfw = @import("glfw.zig");
 const wgpu = @import("../gpu/wgpu_native.zig");
@@ -63,8 +64,7 @@ pub const WindowError = error{
     /// libglfw.so.3 could not be dlopen'd, or a required symbol is missing
     /// (version mismatch) — see glfw.zig's `Api.load`.
     WindowUnavailable,
-    /// GLFW loaded, but neither DISPLAY nor WAYLAND_DISPLAY produced a
-    /// usable native handle (glfwInit failed, or window creation failed).
+    /// Neither DISPLAY nor WAYLAND_DISPLAY provided a usable display.
     NoDisplay,
 } || gpu_renderer.UnavailableError;
 
@@ -80,7 +80,7 @@ fn mapGlfwErr(err: anyerror) WindowError {
 /// required. Cheap and side-effect-free (does not call glfwInit) — meant
 /// for tests/callers that want to skip before paying any GLFW/wgpu cost.
 pub fn displayAvailable() bool {
-    const has_env = std.posix.getenv("DISPLAY") != null or std.posix.getenv("WAYLAND_DISPLAY") != null;
+    const has_env = platform.getenv("DISPLAY") != null or platform.getenv("WAYLAND_DISPLAY") != null;
     if (!has_env) return false;
     var api = glfw.Api.load("libglfw.so.3") catch return false;
     api.close();
@@ -114,11 +114,7 @@ pub const WindowRenderer = struct {
     uniform_bind_group: c.WGPUBindGroup,
 
     atlas: Atlas,
-    atlas_texture: c.WGPUTexture,
-    atlas_view: c.WGPUTextureView,
-    atlas_sampler: c.WGPUSampler,
-    atlas_bind_group_layout: c.WGPUBindGroupLayout,
-    atlas_bind_group: c.WGPUBindGroup,
+    atlas_binding: gpu_renderer.AtlasBinding,
 
     rect_shader: c.WGPUShaderModule,
     rect_pipeline_layout: c.WGPUPipelineLayout,
@@ -135,6 +131,9 @@ pub const WindowRenderer = struct {
     /// configures the swapchain. Returns `WindowError` (never crashes) if
     /// GLFW or wgpu-native can't be reached — see module doc comment.
     pub fn init(allocator: Allocator, width: u32, height: u32, title: [*:0]const u8) !WindowRenderer {
+        // Use the same prerequisite as displayAvailable, even on a headless
+        // machine with no GLFW installation.
+        if (platform.getenv("DISPLAY") == null and platform.getenv("WAYLAND_DISPLAY") == null) return WindowError.NoDisplay;
         var glfw_api = glfw.Api.load("libglfw.so.3") catch |err| return mapGlfwErr(err);
         errdefer glfw_api.close();
 
@@ -163,7 +162,9 @@ pub const WindowRenderer = struct {
 
         var instance_extras: c.WGPUInstanceExtras = std.mem.zeroes(c.WGPUInstanceExtras);
         instance_extras.chain.sType = @intCast(c.WGPUSType_InstanceExtras);
-        instance_extras.backends = c.WGPUInstanceBackend_Primary | c.WGPUInstanceBackend_Secondary;
+        // Primary only. This wgpu-native version panics while starting its
+        // OpenGL backend with current Mesa, before Vulkan is even tried.
+        instance_extras.backends = c.WGPUInstanceBackend_Primary;
         var instance_desc: c.WGPUInstanceDescriptor = std.mem.zeroes(c.WGPUInstanceDescriptor);
         instance_desc.nextInChain = @ptrCast(&instance_extras.chain);
         const instance = api.createInstance(&instance_desc) orelse return WindowError.NoAdapter;
@@ -291,81 +292,8 @@ pub const WindowRenderer = struct {
         var atlas = try Atlas.build(allocator, 512);
         errdefer atlas.deinit();
 
-        var atlas_tex_desc: c.WGPUTextureDescriptor = std.mem.zeroes(c.WGPUTextureDescriptor);
-        atlas_tex_desc.usage = c.WGPUTextureUsage_TextureBinding | c.WGPUTextureUsage_CopyDst;
-        atlas_tex_desc.dimension = c.WGPUTextureDimension_2D;
-        atlas_tex_desc.size = .{ .width = atlas.width, .height = atlas.height, .depthOrArrayLayers = 1 };
-        atlas_tex_desc.format = c.WGPUTextureFormat_R8Unorm;
-        atlas_tex_desc.mipLevelCount = 1;
-        atlas_tex_desc.sampleCount = 1;
-        const atlas_texture = api.deviceCreateTexture(device, &atlas_tex_desc);
-        errdefer api.textureRelease(atlas_texture);
-        const atlas_view = api.textureCreateView(atlas_texture, null) orelse return WindowError.NoDevice;
-        errdefer api.textureViewRelease(atlas_view);
-
-        var atlas_copy_dst: c.WGPUImageCopyTexture = std.mem.zeroes(c.WGPUImageCopyTexture);
-        atlas_copy_dst.texture = atlas_texture;
-        var atlas_layout: c.WGPUTextureDataLayout = std.mem.zeroes(c.WGPUTextureDataLayout);
-        atlas_layout.bytesPerRow = atlas.width;
-        atlas_layout.rowsPerImage = atlas.height;
-        var atlas_extent: c.WGPUExtent3D = .{ .width = atlas.width, .height = atlas.height, .depthOrArrayLayers = 1 };
-        api.queueWriteTexture(queue, &atlas_copy_dst, atlas.pixels.ptr, atlas.pixels.len, &atlas_layout, &atlas_extent);
-
-        var sampler_desc: c.WGPUSamplerDescriptor = std.mem.zeroes(c.WGPUSamplerDescriptor);
-        sampler_desc.addressModeU = c.WGPUAddressMode_ClampToEdge;
-        sampler_desc.addressModeV = c.WGPUAddressMode_ClampToEdge;
-        sampler_desc.addressModeW = c.WGPUAddressMode_ClampToEdge;
-        sampler_desc.magFilter = c.WGPUFilterMode_Nearest;
-        sampler_desc.minFilter = c.WGPUFilterMode_Nearest;
-        sampler_desc.mipmapFilter = c.WGPUMipmapFilterMode_Nearest;
-        sampler_desc.lodMaxClamp = 1.0;
-        sampler_desc.maxAnisotropy = 1;
-        const atlas_sampler = api.deviceCreateSampler(device, &sampler_desc) orelse return WindowError.NoDevice;
-        errdefer api.samplerRelease(atlas_sampler);
-
-        var atlas_bgl_entries = [_]c.WGPUBindGroupLayoutEntry{
-            blk: {
-                var e: c.WGPUBindGroupLayoutEntry = std.mem.zeroes(c.WGPUBindGroupLayoutEntry);
-                e.binding = 0;
-                e.visibility = c.WGPUShaderStage_Fragment;
-                e.texture.sampleType = c.WGPUTextureSampleType_Float;
-                e.texture.viewDimension = c.WGPUTextureViewDimension_2D;
-                break :blk e;
-            },
-            blk: {
-                var e: c.WGPUBindGroupLayoutEntry = std.mem.zeroes(c.WGPUBindGroupLayoutEntry);
-                e.binding = 1;
-                e.visibility = c.WGPUShaderStage_Fragment;
-                e.sampler.type = c.WGPUSamplerBindingType_NonFiltering;
-                break :blk e;
-            },
-        };
-        var atlas_bgl_desc: c.WGPUBindGroupLayoutDescriptor = std.mem.zeroes(c.WGPUBindGroupLayoutDescriptor);
-        atlas_bgl_desc.entryCount = atlas_bgl_entries.len;
-        atlas_bgl_desc.entries = &atlas_bgl_entries;
-        const atlas_bind_group_layout = api.deviceCreateBindGroupLayout(device, &atlas_bgl_desc);
-        errdefer api.bindGroupLayoutRelease(atlas_bind_group_layout);
-
-        var atlas_bg_entries = [_]c.WGPUBindGroupEntry{
-            blk: {
-                var e: c.WGPUBindGroupEntry = std.mem.zeroes(c.WGPUBindGroupEntry);
-                e.binding = 0;
-                e.textureView = atlas_view;
-                break :blk e;
-            },
-            blk: {
-                var e: c.WGPUBindGroupEntry = std.mem.zeroes(c.WGPUBindGroupEntry);
-                e.binding = 1;
-                e.sampler = atlas_sampler;
-                break :blk e;
-            },
-        };
-        var atlas_bg_desc: c.WGPUBindGroupDescriptor = std.mem.zeroes(c.WGPUBindGroupDescriptor);
-        atlas_bg_desc.layout = atlas_bind_group_layout;
-        atlas_bg_desc.entryCount = atlas_bg_entries.len;
-        atlas_bg_desc.entries = &atlas_bg_entries;
-        const atlas_bind_group = api.deviceCreateBindGroup(device, &atlas_bg_desc);
-        errdefer api.bindGroupRelease(atlas_bind_group);
+        var atlas_binding = try gpu_renderer.AtlasBinding.init(&api, device, queue, &atlas);
+        errdefer atlas_binding.deinit(&api);
 
         const rect_shader = try gpu_renderer.makeShaderModule(&api, device, gpu_renderer.RECT_SHADER_SRC);
         errdefer api.shaderModuleRelease(rect_shader);
@@ -380,7 +308,7 @@ pub const WindowRenderer = struct {
 
         const glyph_shader = try gpu_renderer.makeShaderModule(&api, device, gpu_renderer.GLYPH_SHADER_SRC);
         errdefer api.shaderModuleRelease(glyph_shader);
-        var glyph_pl_bgls = [_]c.WGPUBindGroupLayout{ uniform_bind_group_layout, atlas_bind_group_layout };
+        var glyph_pl_bgls = [_]c.WGPUBindGroupLayout{ uniform_bind_group_layout, atlas_binding.layout };
         var glyph_pl_desc: c.WGPUPipelineLayoutDescriptor = std.mem.zeroes(c.WGPUPipelineLayoutDescriptor);
         glyph_pl_desc.bindGroupLayoutCount = glyph_pl_bgls.len;
         glyph_pl_desc.bindGroupLayouts = &glyph_pl_bgls;
@@ -408,11 +336,7 @@ pub const WindowRenderer = struct {
             .uniform_bind_group_layout = uniform_bind_group_layout,
             .uniform_bind_group = uniform_bind_group,
             .atlas = atlas,
-            .atlas_texture = atlas_texture,
-            .atlas_view = atlas_view,
-            .atlas_sampler = atlas_sampler,
-            .atlas_bind_group_layout = atlas_bind_group_layout,
-            .atlas_bind_group = atlas_bind_group,
+            .atlas_binding = atlas_binding,
             .rect_shader = rect_shader,
             .rect_pipeline_layout = rect_pipeline_layout,
             .rect_pipeline = rect_pipeline,
@@ -431,11 +355,7 @@ pub const WindowRenderer = struct {
         self.api.renderPipelineRelease(self.rect_pipeline);
         self.api.pipelineLayoutRelease(self.rect_pipeline_layout);
         self.api.shaderModuleRelease(self.rect_shader);
-        self.api.bindGroupRelease(self.atlas_bind_group);
-        self.api.bindGroupLayoutRelease(self.atlas_bind_group_layout);
-        self.api.samplerRelease(self.atlas_sampler);
-        self.api.textureViewRelease(self.atlas_view);
-        self.api.textureRelease(self.atlas_texture);
+        self.atlas_binding.deinit(&self.api);
         self.api.bindGroupRelease(self.uniform_bind_group);
         self.api.bindGroupLayoutRelease(self.uniform_bind_group_layout);
         self.api.bufferRelease(self.uniform_buffer);
@@ -476,6 +396,7 @@ pub const WindowRenderer = struct {
     /// reconfiguration (caller should `resize()` and retry) rather than
     /// silently drawing garbage.
     pub fn renderAndPresent(self: *WindowRenderer, scene: *const Scene, scratch: Allocator) !void {
+        try self.atlas_binding.sync(&self.api, self.device, self.queue, &self.atlas);
         var surface_texture: c.WGPUSurfaceTexture = std.mem.zeroes(c.WGPUSurfaceTexture);
         self.api.surfaceGetCurrentTexture(self.surface, &surface_texture);
         switch (surface_texture.status) {
@@ -502,7 +423,7 @@ pub const WindowRenderer = struct {
             .encoder = encoder,
             .color_view = view,
             .uniform_bind_group = self.uniform_bind_group,
-            .atlas_bind_group = self.atlas_bind_group,
+            .atlas_bind_group = self.atlas_binding.group,
             .rect_pipeline = self.rect_pipeline,
             .glyph_pipeline = self.glyph_pipeline,
         }, scene);
@@ -546,7 +467,7 @@ test "displayAvailable is a pure probe that never throws" {
 }
 
 test "WindowRenderer.init reports a distinct error when no display is reachable" {
-    if (std.posix.getenv("DISPLAY") != null or std.posix.getenv("WAYLAND_DISPLAY") != null) {
+    if (platform.getenv("DISPLAY") != null or platform.getenv("WAYLAND_DISPLAY") != null) {
         return error.SkipZigTest; // this test only exercises the *unavailable* path
     }
     const result = WindowRenderer.init(testing.allocator, 64, 64, "test");

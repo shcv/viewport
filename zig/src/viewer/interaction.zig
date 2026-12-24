@@ -1,0 +1,424 @@
+//! Tree-aware input. The viewer owns focus, text and pointer capture.
+//! Cell delivery remains in ViewerCore. Embedded apps can consume the
+//! same result synchronously, without subscribing or translating keys.
+const std = @import("std");
+const types = @import("../core/types.zig");
+const layout = @import("layout.zig");
+const core_mod = @import("viewer_core.zig");
+const editing = @import("editor.zig");
+const field = @import("field.zig");
+const Node = types.RenderNode;
+const Mod = types.Modifiers;
+const TextStack = @import("text_stack.zig").TextStack;
+
+pub const Event = union(enum) {
+    input: types.InputEvent,
+    /// Replace the current selection. For an IME this is the final text.
+    text: struct { value: []const u8, source: types.TextSource = .keyboard },
+    /// Transient replacement, never delivered to an app. Empty cancels.
+    preedit: struct { value: []const u8, caret: ?usize = null },
+    /// Host selection and replacement use UTF-8 byte offsets.
+    selection: editing.Selection,
+    replace: struct { value: []const u8, selection: editing.Selection, source: types.TextSource = .autocomplete },
+    adjust: struct { id: u32, value: f32 },
+    cut,
+    cancel_pointer,
+};
+
+pub const Result = struct {
+    handled: bool = false,
+    activated: ?u32 = null,
+    edited: ?u32 = null,
+    submitted: ?u32 = null,
+    adjusted: ?struct { id: u32, value: f32 } = null,
+
+    fn activation(id: u32) Result {
+        return .{ .handled = true, .activated = id };
+    }
+};
+
+const handled: Result = .{ .handled = true };
+
+pub fn hasState(node: *const Node, state: []const u8) bool {
+    for (node.props.states orelse &.{}) |name| {
+        if (std.mem.eql(u8, name, state)) return true;
+    }
+    return false;
+}
+
+pub fn disabled(node: *const Node) bool {
+    return (node.props.disabled orelse false) or hasState(node, "disabled");
+}
+
+pub fn focusable(node: *const Node) bool {
+    return !disabled(node) and (node.node_type == .input or node.props.interactive != null or node.props.tab_index != null);
+}
+
+fn inside(r: types.ComputedLayout, x: f32, y: f32) bool {
+    return x >= r.x and x < r.x + r.width and y >= r.y and y < r.y + r.height;
+}
+
+/// Reverse paint order. A label hits its interactive ancestor. A clipped
+/// scroll child and a disabled subtree cannot receive pointer events.
+pub fn targetAt(root: ?*Node, x: f32, y: f32) ?*Node {
+    const node = root orelse return null;
+    const box = node.computed_layout orelse return null;
+    if (disabled(node) or node.pointer_passthrough) return null;
+    const over = inside(box, x, y);
+    if (!over and (node.node_type == .scroll or node.node_type == .canvas)) return null;
+    var i = node.children.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (targetAt(node.children.items[i], x, y)) |child| return child;
+    }
+    return if (over and (focusable(node) or node.node_type == .canvas)) node else null;
+}
+
+pub fn inScope(node: *const Node, id: u32) bool {
+    if (disabled(node)) return false;
+    if (node.id == id) return true;
+    for (node.children.items) |child| if (inScope(child, id)) return true;
+    return false;
+}
+
+fn tabOrder(a: std.mem.Allocator, node: *Node, out: *std.ArrayList(*Node)) !void {
+    if (disabled(node)) return;
+    if (focusable(node) and (node.props.tab_index orelse 0) >= 0) try out.append(a, node);
+    for (node.children.items) |child| try tabOrder(a, child, out);
+}
+
+fn earlier(_: void, x: *Node, y: *Node) bool {
+    const a = x.props.tab_index orelse 0;
+    const b = y.props.tab_index orelse 0;
+    return a > 0 and (b == 0 or a < b);
+}
+
+/// Borrowed for one dispatch. Nothing retains a pointer into a tree across
+/// frames, so immediate-mode apps may rebuild their tree with stable IDs.
+pub const Router = struct {
+    core: *core_mod.ViewerCore,
+    tree: *const types.RenderTree,
+    stack: ?*const TextStack = null,
+    now_ms: i64 = 0,
+    /// Set this to the root of an open modal to trap focus inside it.
+    scope: ?u32 = null,
+
+    /// In paint order. A non-modal overlay participates in traversal and
+    /// wins a hit over the underlying content. A modal isolates its subtree.
+    layers: []const ?*Node = &.{},
+
+    fn lookup(self: Router, id: ?u32) ?*Node {
+        const node = self.tree.node_index.get(id orelse return null) orelse return null;
+        if (self.scope) |scope| {
+            const n = self.tree.node_index.get(scope) orelse return null;
+            return if (inScope(n, node.id)) node else null;
+        }
+        for (self.layers) |maybe| if (maybe) |n| {
+            if (inScope(n, node.id)) return node;
+        };
+        if (self.layers.len == 0 and inScope(self.tree.root orelse return null, node.id)) return node;
+        return null;
+    }
+
+    pub fn hit(self: Router, x: f32, y: f32) ?*Node {
+        if (self.scope) |id| return targetAt(self.tree.node_index.get(id), x, y);
+        if (self.layers.len == 0) return targetAt(self.tree.root, x, y);
+        var i = self.layers.len;
+        while (i > 0) {
+            i -= 1;
+            if (targetAt(self.layers[i], x, y)) |n| return n;
+        }
+        return null;
+    }
+
+    fn adjust(self: Router, id: u32, value: f32) Result {
+        const n = self.lookup(id) orelse return .{};
+        const range = n.props.range orelse return .{};
+        if (!range.valid() or !std.math.isFinite(value) or hasState(n, "read-only")) return .{};
+        const next = range.snap(value);
+        if (next == range.value) return handled;
+        return .{ .handled = true, .adjusted = .{ .id = id, .value = next } };
+    }
+
+    fn send(self: Router, event: types.InputEvent) !void {
+        try self.core.processInputEvent(event, self.now_ms);
+    }
+
+    /// Call after an app patch. Preserve selection and history for an echo
+    /// of our value. A different value is an authoritative replacement.
+    pub fn reconcile(self: Router) !void {
+        if (self.core.pressed_node != null and self.lookup(self.core.pressed_node) == null) self.core.cancelPress();
+        if (self.core.hover_node != null and self.lookup(self.core.hover_node) == null) try self.send(.{ .kind = .hover });
+        if (self.core.focus_node == null) return;
+        if (self.lookup(self.core.focus_node)) |n| {
+            if (focusable(n)) return self.syncEditor(n);
+        }
+        try self.send(.{ .kind = .blur });
+    }
+
+    fn syncEditor(self: Router, n: *Node) !void {
+        if (n.node_type != .input) return self.core.endEditing();
+        const value = n.props.value orelse "";
+        const multi = n.props.multiline orelse false;
+        if (self.core.editorFor(n.id)) |ed| {
+            if (ed.multiline == multi and std.mem.eql(u8, ed.current.text, value)) return;
+        }
+        const fresh = try editing.Editor.init(self.core.allocator, n.id, value, multi);
+        self.core.endEditing();
+        self.core.editor = fresh;
+    }
+
+    pub fn focus(self: Router, target: ?u32, keyboard: bool) !void {
+        if (keyboard) try self.core.setModality(.keyboard, self.now_ms);
+        const node = self.lookup(target);
+        if (node) |n| {
+            if (focusable(n)) {
+                try self.send(.{ .kind = .focus, .target = n.id });
+                return self.syncEditor(n);
+            }
+        }
+        if (self.core.focus_node != null) try self.send(.{ .kind = .blur });
+    }
+
+    pub fn tab(self: Router, backwards: bool) !void {
+        const a = self.core.allocator;
+        var order: std.ArrayList(*Node) = .empty;
+        defer order.deinit(a);
+        if (self.scope) |id| {
+            if (self.tree.node_index.get(id)) |n| try tabOrder(a, n, &order);
+        } else if (self.layers.len != 0) {
+            for (self.layers) |root| if (root) |n| try tabOrder(a, n, &order);
+        } else if (self.tree.root) |n| try tabOrder(a, n, &order);
+        const len = order.items.len;
+        if (len == 0) return self.focus(null, true);
+        std.mem.sort(*Node, order.items, {}, earlier);
+        var next: usize = if (backwards) len - 1 else 0;
+        for (order.items, 0..) |n, i| {
+            if (n.id == self.core.focus_node) {
+                next = (i + (if (backwards) len - 1 else @as(usize, 1))) % len;
+                break;
+            }
+        }
+        try self.focus(order.items[next].id, true);
+        if (self.core.editor) |*ed| ed.selectAll();
+    }
+
+    pub fn dispatch(self: Router, event: Event) !Result {
+        if (event == .cancel_pointer) {
+            self.core.cancelPress();
+            try self.send(.{ .kind = .hover });
+            return handled;
+        }
+        if (event == .adjust) return self.adjust(event.adjust.id, event.adjust.value);
+        if (event == .input) return self.input(event.input);
+        const ed = if (self.core.editor) |*editor| editor else return .{};
+        const n = self.lookup(ed.id) orelse return .{};
+        if (hasState(n, "read-only") and event != .selection) return handled;
+        switch (event) {
+            .selection => |sel| ed.select(sel.anchor, sel.caret),
+            .preedit => |p| try ed.compose(p.value, p.caret),
+            .text => |t| return self.commit(n, ed, try ed.insert(t.value, t.source), t.source),
+            .replace => |r| {
+                const changed = try ed.replace(.{ .anchor = 0, .caret = ed.current.text.len }, r.value, false);
+                ed.select(r.selection.anchor, r.selection.caret);
+                return self.commit(n, ed, changed, r.source);
+            },
+            .cut => return self.commit(n, ed, try ed.insert("", .keyboard), .keyboard),
+            .cancel_pointer, .input, .adjust => unreachable,
+        }
+        return handled;
+    }
+
+    fn commit(self: Router, n: *Node, ed: *editing.Editor, changed: bool, source: types.TextSource) !Result {
+        if (!changed) return handled;
+        try n.setEditedValue(ed.current.text);
+        try self.send(.{ .kind = .value_change, .target = n.id, .value = ed.current.text, .source = source });
+        return .{ .handled = true, .edited = n.id };
+    }
+
+    fn input(self: Router, event: types.InputEvent) !Result {
+        var ev = event;
+        switch (ev.kind) {
+            .key => {
+                try self.send(ev);
+                return self.key(ev);
+            },
+            .focus, .blur => {
+                try self.focus(if (ev.kind == .focus) ev.target else null, ev.kind == .focus);
+                return handled;
+            },
+            .pointer_down, .pointer_move, .pointer_up, .hover, .click => {
+                const node = if (ev.target) |id| self.lookup(id) else if (ev.x != null and ev.y != null) self.hit(ev.x.?, ev.y.?) else null;
+                // A disabled/removed target is never a click on the background.
+                if (ev.kind == .click and node == null) return .{};
+                ev.target = if (node) |n| n.id else null;
+                if (ev.kind == .hover) {
+                    try self.send(ev);
+                    return handled;
+                }
+                const press = self.core.pressed_node;
+                const primary = (ev.button orelse 0) == 0;
+                const released = ev.kind == .pointer_up;
+                const activated = primary and (ev.kind == .click or (released and press != null and press == ev.target));
+                if (!primary and ev.kind != .pointer_move) return .{};
+                const hover = if (!released and press != null and press != ev.target) null else ev.target;
+                if (hover != self.core.hover_node) try self.send(.{ .kind = .hover, .target = hover });
+                try self.send(ev);
+                const down = ev.kind == .pointer_down or ev.kind == .click;
+                if (down and (node == null or !(node.?.props.preserve_focus orelse false))) try self.focus(ev.target, false);
+                if (self.lookup(if (down) ev.target else press)) |drag| {
+                    if (drag.props.range) |range| if (ev.x) |x| {
+                        const bounds = drag.computed_layout orelse return handled;
+                        if (range.split) |split| {
+                            const parent = self.lookup(split.track) orelse return handled;
+                            const track = parent.computed_layout orelse return handled;
+                            if (down) return if (ev.click_count >= 2) self.adjust(drag.id, 50) else handled;
+                            // A double click resets the divider on press. A release
+                            // by itself should never change the pane ratio.
+                            if (released) return handled;
+                            const delta = if (split.stacked) (ev.y orelse return handled) - track.y - bounds.height / 2 else x - track.x - bounds.width / 2;
+                            const size = if (split.stacked) track.height - bounds.height else track.width - bounds.width;
+                            return self.adjust(drag.id, 100 * delta / @max(1, size));
+                        }
+                        const fraction = (x - bounds.x - 9) / @max(1, bounds.width - 18);
+                        return self.adjust(drag.id, range.min + fraction * (range.max - range.min));
+                    };
+                }
+                if (self.core.editor) |*ed| {
+                    if (((down and ev.target == ed.id) or (ev.kind == .pointer_move and press == ed.id)) and ev.x != null and ev.y != null) {
+                        const n = self.lookup(ed.id) orelse return .{};
+                        var scratch = std.heap.ArenaAllocator.init(self.core.allocator);
+                        defer scratch.deinit();
+                        ed.cancelPreedit();
+                        const view = try field.View.build(scratch.allocator(), n, self.stack, ed);
+                        view.point(ed, ev.x.?, ev.y.?, !down or self.core.modifiers & Mod.shift != 0, if (down) ev.click_count else 1);
+                    }
+                }
+                if (activated and node != null and node.?.props.interactive == .clickable) return .activation(node.?.id);
+                return .{ .handled = node != null or press != null };
+            },
+            .value_change => {
+                const n = self.lookup(ev.target orelse self.core.focus_node) orelse return .{};
+                if (n.node_type != .input or hasState(n, "read-only")) return .{};
+                const value = ev.value orelse "";
+                if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidUtf8;
+                try n.setEditedValue(value);
+                if (self.core.focus_node == n.id) try self.syncEditor(n);
+                ev.target = n.id;
+                ev.value = n.props.value;
+                try self.send(ev);
+                return .{ .handled = true, .edited = n.id };
+            },
+            else => try self.send(ev),
+        }
+        return .{};
+    }
+
+    fn key(self: Router, event: types.InputEvent) !Result {
+        const name = event.key_name orelse return .{};
+        const phase = event.phase orelse .press;
+        const flags = self.core.modifiers;
+        const shift = flags & Mod.shift != 0;
+        const ctrl = flags & (Mod.control | Mod.meta) != 0;
+        const space = eq(name, " ") or eq(name, "Space");
+        if (phase != .release and eq(name, "Tab") and !ctrl and flags & Mod.alt == 0) {
+            try self.tab(shift);
+            return handled;
+        }
+        const n = self.lookup(self.core.focus_node) orelse return .{};
+        if (n.props.range) |r| {
+            if (phase == .release or ctrl or flags & Mod.alt != 0) return .{};
+            const step = r.step * @as(f32, if (shift) 10 else 1);
+            if (eq(name, "Home")) return self.adjust(n.id, r.min);
+            if (eq(name, "End")) return self.adjust(n.id, r.max);
+            if (r.split) |split| {
+                if (eq(name, if (split.stacked) "ArrowUp" else "ArrowLeft")) return self.adjust(n.id, r.value - step);
+                if (eq(name, if (split.stacked) "ArrowDown" else "ArrowRight")) return self.adjust(n.id, r.value + step);
+                if (eq(name, "Enter")) return self.adjust(n.id, 50);
+                return .{};
+            }
+            if (eq(name, "ArrowLeft") or eq(name, "ArrowDown")) return self.adjust(n.id, r.value - step);
+            if (eq(name, "ArrowRight") or eq(name, "ArrowUp")) return self.adjust(n.id, r.value + step);
+            if (eq(name, "PageUp")) return self.adjust(n.id, r.value + 10 * r.step);
+            if (eq(name, "PageDown")) return self.adjust(n.id, r.value - 10 * r.step);
+        }
+        if (n.props.interactive == .clickable and n.node_type != .input and (space or eq(name, "Enter"))) {
+            if (space and phase == .release) {
+                if (self.core.keyboard_pressed != n.id) return .{};
+                self.core.cancelKeyboardPress();
+            } else {
+                if (ctrl or flags & Mod.alt != 0) return .{};
+                if (phase != .press) return handled;
+                if (space) {
+                    try self.core.pressKey(n.id);
+                    return handled;
+                }
+            }
+            try self.core.activate(n.id, self.now_ms);
+            return .activation(n.id);
+        }
+        if (phase == .release) return .{};
+        const ed = self.core.editorFor(n.id) orelse return .{};
+        if (ed.preedit != null) {
+            if (eq(name, "Escape")) ed.cancelPreedit();
+            return handled;
+        }
+        if (ctrl and eq(name, "a")) {
+            ed.selectAll();
+            return handled;
+        }
+        const read_only = hasState(n, "read-only");
+        if (ctrl and (eq(name, "z") or eq(name, "y"))) {
+            if (read_only) return handled;
+            return self.commit(n, ed, try ed.restore(shift or eq(name, "y")), .keyboard);
+        }
+        if (eq(name, "Enter")) {
+            if (read_only) return handled;
+            if (!ed.multiline or ctrl) return .{ .handled = true, .submitted = n.id };
+            return self.commit(n, ed, try ed.insert("\n", .keyboard), .keyboard);
+        }
+        const left = eq(name, "ArrowLeft");
+        const right = eq(name, "ArrowRight");
+        const del = eq(name, "Delete");
+        const back = eq(name, "Backspace");
+        const sel = ed.current.selection;
+        const value = ed.current.text;
+        var scratch = std.heap.ArenaAllocator.init(self.core.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        if (left or right or del or back) {
+            const spans = try field.caretSpans(a, self.stack, value, layout.baseOptions(self.stack, n.props));
+            const dest = editing.adjacent(value, spans, sel.caret, right or del, ctrl);
+            if (back or del) {
+                if (read_only) return handled;
+                const range = if (sel.empty()) editing.Selection{ .anchor = sel.caret, .caret = dest } else sel;
+                return self.commit(n, ed, try ed.replace(range, "", false), .keyboard);
+            }
+            if (!sel.empty() and !shift and !ctrl) {
+                ed.move(if (left) sel.lo() else sel.hi(), false);
+            } else ed.move(dest, shift);
+            return handled;
+        }
+        if (eq(name, "Home") or eq(name, "End")) {
+            const home = eq(name, "Home");
+            if (ctrl or !ed.multiline) {
+                ed.move(if (home) 0 else value.len, shift);
+            } else {
+                const view = try field.View.build(a, n, self.stack, ed);
+                const line = view.lines[view.rowOf(sel.caret)];
+                ed.move(if (home) line.start else line.end(), shift);
+            }
+            return handled;
+        }
+        if (ed.multiline and (eq(name, "ArrowUp") or eq(name, "ArrowDown"))) {
+            const view = try field.View.build(a, n, self.stack, ed);
+            view.vertical(ed, eq(name, "ArrowDown"), shift);
+            return handled;
+        }
+        return .{};
+    }
+};
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}

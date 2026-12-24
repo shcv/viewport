@@ -278,7 +278,7 @@ fn nodeStyle(ctx: *Ctx, node: *const RenderNode) []const u8 {
     if (node.props.italic orelse false) style.appendSlice(ctx.arena, ITALIC) catch {};
     const decoration = node.props.decoration orelse .none;
     if (decoration == .underline) style.appendSlice(ctx.arena, UNDERLINE) catch {} else if (decoration == .strikethrough) style.appendSlice(ctx.arena, STRIKETHROUGH) catch {};
-    if (node.props.color) |c| style.appendSlice(ctx.arena, fg(ctx.arena, c)) catch {};
+    if (node.props.color) |ref| if (ctx.resolveColorRef(ref, ctx.statesFor(node))) |c| style.appendSlice(ctx.arena, fg(ctx.arena, c)) catch {};
     return style.toOwnedSlice(ctx.arena) catch "";
 }
 
@@ -295,7 +295,7 @@ fn runStyle(ctx: *Ctx, node: *const RenderNode, run: TextRun) []const u8 {
     if (decoration == .underline) style.appendSlice(ctx.arena, UNDERLINE) catch {} else if (decoration == .strikethrough) style.appendSlice(ctx.arena, STRIKETHROUGH) catch {};
 
     const states = ctx.statesFor(node);
-    const color = if (run.color) |cref| ctx.resolveColorRef(cref, states) else node.props.color;
+    const color = if (run.color orelse node.props.color) |ref| ctx.resolveColorRef(ref, states) else null;
     if (color) |c| style.appendSlice(ctx.arena, fg(ctx.arena, c)) catch {};
 
     return style.toOwnedSlice(ctx.arena) catch "";
@@ -306,7 +306,7 @@ fn renderNode(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, in
 
     var bg_style: []const u8 = inherited_bg;
     var bg_color: ?[]const u8 = backdrop;
-    if (node.props.background) |background| {
+    if (if (node.props.background) |ref| ctx.resolveColorRef(ref, ctx.statesFor(node)) else null) |background| {
         bg_color = flattenAlpha(ctx.arena, background, backdrop);
         bg_style = bg(ctx.arena, bg_color.?);
         buf.fillRect(rect.x, rect.y, rect.w, rect.h, bg_style);
@@ -360,7 +360,7 @@ fn renderBox(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, bg_
     var inner = rect;
 
     if (has_border) {
-        const border_style: []const u8 = if (node.props.border.?.color) |c| fg(ctx.arena, c) else "";
+        const border_style: []const u8 = if (node.props.border.?.color) |ref| (if (ctx.resolveColorRef(ref, ctx.statesFor(node))) |c| fg(ctx.arena, c) else "") else "";
         buf.drawBox(rect.x, rect.y, rect.w, rect.h, border_style);
         inner = .{ .x = rect.x + 1, .y = rect.y + 1, .w = @max(0, rect.w - 2), .h = @max(0, rect.h - 2) };
     }
@@ -544,7 +544,7 @@ test "renderTree draws a box border" {
     var core = try ViewerCore.init(a, noopEmit, null);
     defer core.deinit();
 
-    var root = try makeNode(a, 1, .box, .{ .border = .{ .width = 1, .color = "#ffffff" } });
+    var root = try makeNode(a, 1, .box, .{ .border = .{ .width = 1, .color = .{ .literal = "#ffffff" } } });
     defer {
         root.deinit();
         a.destroy(root);

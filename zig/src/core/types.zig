@@ -126,6 +126,8 @@ pub const TextDecoration = enum {
     strikethrough,
 };
 
+pub const TextOverflow = enum { wrap, clip, ellipsis, shrink, scroll };
+
 pub const TextAlign = enum {
     left,
     center,
@@ -151,6 +153,57 @@ pub const CanvasMode = enum {
     remote_stream,
 };
 
+/// Embedded controls expose meaning even when built from plain boxes.
+/// These names are local metadata, independent of the wire registry.
+/// Logical range for a slider. The app owns the value and commits a
+/// proposed adjustment when its model accepts it.
+pub const ValueRange = struct {
+    min: f32 = 0,
+    max: f32 = 100,
+    step: f32 = 1,
+    value: f32,
+    /// Splitters measure the leading pane in percent of the parent
+    /// track. A stacked pair has a horizontal divider moving vertically.
+    split: ?struct { track: u32, stacked: bool } = null,
+
+    pub fn cursor(r: ValueRange) []const u8 {
+        return if (r.split != null and r.split.?.stacked) "ns-resize" else "ew-resize";
+    }
+
+    pub fn valid(r: ValueRange) bool {
+        return std.math.isFinite(r.value) and std.math.isFinite(r.min) and std.math.isFinite(r.max) and
+            std.math.isFinite(r.step) and r.step > 0 and r.max > r.min and std.math.isFinite((r.max - r.min) / r.step);
+    }
+
+    pub fn snap(r: ValueRange, value: f32) f32 {
+        if (!r.valid() or !std.math.isFinite(value)) return r.value;
+        if (value <= r.min) return r.min;
+        if (value >= r.max) return r.max;
+        return std.math.clamp(r.min + r.step * @round((value - r.min) / r.step), r.min, r.max);
+    }
+};
+
+pub const InputMode = enum { text, decimal, numeric, tel, search, email, url };
+
+pub const Role = enum { button, textbox, checkbox, radio, combobox, listbox, option, tab, tablist, group, heading, img, dialog, status, slider, separator, menu, menuitem, grid, rowgroup, row, columnheader, rowheader, gridcell, tree, treeitem, list, listitem };
+
+/// Optional collection semantics. Indices and levels are one-based. Zero
+/// means unspecified. Counts include any rows outside a virtual window.
+pub const CollectionInfo = struct {
+    rows: u32 = 0,
+    columns: u32 = 0,
+    row: u32 = 0,
+    column: u32 = 0,
+    level: u32 = 0,
+    position: u32 = 0,
+    size: u32 = 0,
+    sort: ?enum { ascending, descending } = null,
+    branch: bool = false,
+    active: u32 = 0,
+    controls: u32 = 0,
+};
+pub const Icon = enum { check, chevron_down, chevron_right, plus, minus, undo, redo, save, fit, plan, cube, split, close, grid, home, arrow_left, arrow_right, settings, menu, edit, folder, typography };
+
 pub const Interactive = enum {
     clickable,
     focusable,
@@ -171,11 +224,37 @@ pub const Dimension = union(enum) {
     string: []const u8,
 };
 
+// ── Size rules ─────────────────────────────────────────────────────
+
+/// One source for an element's width or height (viewer/constraints.zig). An element may
+/// have several; earlier ones win if they cannot all hold.
+///
+/// Not part of the wire format yet: only embedding apps can set these.
+pub const SizeRule = struct {
+    bound: Bound = .at_least,
+    source: Source,
+    scale: f32 = 1,
+    add: f32 = 0,
+
+    pub const Bound = enum { at_least, at_most, equal };
+    pub const Source = union(enum) {
+        units: f32,
+        /// What the element's content needs, before its own rules.
+        natural_of: u32,
+        /// The element's width after its rules, before the window is
+        /// shared out.
+        width_of: u32,
+        /// The corresponding final height. Widths are solved first, so a
+        /// height can follow wrapped text without feeding back into width.
+        height_of: u32,
+    };
+};
+
 // ── Border style ───────────────────────────────────────────────────
 
 pub const BorderStyle = struct {
     width: ?f32 = null,
-    color: ?[]const u8 = null,
+    color: ?ColorRef = null,
     style: ?BorderStyleType = null,
 };
 
@@ -195,13 +274,16 @@ pub const ShadowStyle = struct {
 // Additive: a text node with `content` set and no `runs` behaves exactly
 // as before; `runs`, when present, wins (see core/text_runs.zig's
 // `textOf`). `color` mirrors the TS `string | number` union (literal
-// color string vs. slot ref) via `ColorRef` — this is new plumbing, not
-// yet available on the older plain-string `NodeProps.color`/`background`
-// fields (see zig/CLAUDE.md "Deliberate deviations").
+// color string vs. slot ref) via `ColorRef`, as do node colors.
 
 pub const ColorRef = union(enum) {
     literal: []const u8,
     slot: u32,
+
+    /// A standard theme color, a `slots.TokenSlot`.
+    pub fn token(t: anytype) ColorRef {
+        return .{ .slot = @intFromEnum(t) };
+    }
 };
 
 pub const TextRun = struct {
@@ -232,7 +314,7 @@ pub const NodeProps = struct {
     // Visual
     border: ?BorderStyle = null,
     border_radius: ?f32 = null,
-    background: ?[]const u8 = null,
+    background: ?ColorRef = null,
     opacity: ?f32 = null,
     shadow: ?ShadowStyle = null,
 
@@ -244,15 +326,27 @@ pub const NodeProps = struct {
     min_height: ?f32 = null,
     max_width: ?f32 = null,
     max_height: ?f32 = null,
+    /// Horizontal rules. Retain this name for existing embedding apps.
+    size_rules: ?[]const SizeRule = null,
+    height_rules: ?[]const SizeRule = null,
 
     // Text
     content: ?[]const u8 = null,
     font_family: ?FontFamily = null,
+    /// A named face (viewer/faces.zig). `size` and `weight` on the node win
+    /// over the face's. Not part of the wire format yet.
+    face: ?[]const u8 = null,
     size: ?f32 = null,
     weight: ?FontWeight = null,
-    color: ?[]const u8 = null,
+    color: ?ColorRef = null,
     decoration: ?TextDecoration = null,
     text_align: ?TextAlign = null,
+    /// Local text fitting. Scroll uses scroll_left. Shrink stops at
+    /// min_text_size logical units and clips any remaining excess.
+    text_overflow: ?TextOverflow = null,
+    min_text_size: ?f32 = null,
+    /// Line height as a multiple of the resolved size.
+    line_height: ?f32 = null,
     italic: ?bool = null,
     /// Styled inline spans; additive to `content` (see `ColorRef`/`TextRun`
     /// above). When present, `core/text_runs.zig`'s `textOf` joins these
@@ -267,6 +361,10 @@ pub const NodeProps = struct {
     template: ?u32 = null, // slot ref for row template
 
     // Input
+    input_mode: ?InputMode = null,
+    /// Accessories such as formatting buttons leave the active editor
+    /// and its selection in place during pointer activation.
+    preserve_focus: ?bool = null,
     value: ?[]const u8 = null,
     placeholder: ?[]const u8 = null,
     multiline: ?bool = null,
@@ -279,6 +377,20 @@ pub const NodeProps = struct {
 
     // Canvas
     mode: ?CanvasMode = null,
+
+    // Embedded drawing slots and vector icons. Hosts draw a surface behind
+    // the interface, falling back to alt_text on other targets.
+    surface: ?bool = null,
+    icon: ?Icon = null,
+
+    // Embedded accessibility and action metadata.
+    toggle: ?bool = null,
+    role: ?Role = null,
+    collection: ?CollectionInfo = null,
+    range: ?ValueRange = null,
+    name: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    action: ?[]const u8 = null,
 
     // Interactive behaviors
     interactive: ?Interactive = null,
@@ -348,6 +460,14 @@ pub const RenderNode = struct {
     props: NodeProps,
     children: std.ArrayList(*RenderNode),
     computed_layout: ?ComputedLayout,
+    /// Other props borrow from the app. A local edit must outlive its
+    /// editor (e.g. after a focus change) and is owned by the node.
+    edited_value: ?[]u8 = null,
+    /// Ephemeral surface stroke. Never serialized or included in layout.
+    stroke_axis: ?[2]f32 = null,
+    /// The app uses precise hit testing for this surface object. Keyboard,
+    /// automation and assistive technology can still address it by ID.
+    pointer_passthrough: bool = false,
     allocator: Allocator,
 
     pub fn init(allocator: Allocator, id: u32, node_type: NodeType, props: NodeProps) RenderNode {
@@ -361,7 +481,15 @@ pub const RenderNode = struct {
         };
     }
 
+    pub fn setEditedValue(self: *RenderNode, value: []const u8) !void {
+        const copy = try self.allocator.dupe(u8, value);
+        if (self.edited_value) |old| self.allocator.free(old);
+        self.edited_value = copy;
+        self.props.value = copy;
+    }
+
     pub fn deinit(self: *RenderNode) void {
+        if (self.edited_value) |old| self.allocator.free(old);
         for (self.children.items) |child| {
             child.deinit();
             self.allocator.destroy(child);
@@ -651,7 +779,22 @@ pub const KeyPhase = enum {
     }
 };
 
+pub const TextSource = enum { keyboard, ime, paste, autocomplete };
+
+/// Host key flags. This follows the GLFW order, independent of the host.
+pub const Modifiers = struct {
+    pub const shift = 1;
+    pub const control = 2;
+    pub const alt = 4;
+    pub const meta = 8;
+};
+
 pub const InputEvent = struct {
+    /// When absent retain the previous modifier state.
+    modifiers: ?u32 = null,
+    source: TextSource = .keyboard,
+    pointer_type: enum { mouse, touch, pen } = .mouse,
+    click_count: u32 = 1,
     target: ?u32 = null,
     kind: InputKind,
     key_name: ?[]const u8 = null,

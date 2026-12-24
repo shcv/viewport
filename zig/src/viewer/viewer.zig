@@ -12,6 +12,7 @@
 //   Embeddable viewer: app -> viewer (direct function calls)
 
 const std = @import("std");
+const platform = @import("../core/platform.zig");
 const types = @import("../core/types.zig");
 const tree_mod = @import("../core/tree.zig");
 const text_proj = @import("../core/text_projection.zig");
@@ -20,6 +21,7 @@ const encoding = @import("../core/encoding.zig");
 const viewer_core_mod = @import("viewer_core.zig");
 const expr_mod = @import("../core/expr.zig");
 const slots_mod = @import("../core/slots.zig");
+const interaction = @import("interaction.zig");
 const layout_mod = @import("layout.zig");
 const raster = @import("raster.zig");
 const png_mod = @import("png.zig");
@@ -258,6 +260,11 @@ pub const Viewer = struct {
         self.tree.deinit();
         self.tree = RenderTree.init(self.allocator);
         self.metrics.reset();
+        self.viewer_core.endEditing();
+        self.viewer_core.cancelPress();
+        self.viewer_core.focus_node = null;
+        self.viewer_core.hover_node = null;
+        self.viewer_core.viewer_states.clearRetainingCapacity();
         self.pixel_dirty = true;
         self.gpu_dirty = true;
     }
@@ -280,9 +287,10 @@ pub const Viewer = struct {
 
     /// Set the root tree directly (no serialization).
     pub fn setTree(self: *Viewer, root: VNode) !void {
-        var timer = std.time.Timer.start() catch null;
+        const timer = platform.Timer.start();
 
         try tree_mod.setTreeRoot(&self.tree, root);
+        try self.router(0).reconcile();
 
         self.metrics.messages_processed += 1;
         self.metrics.tree_node_count = tree_mod.countNodes(self.tree.root);
@@ -291,17 +299,15 @@ pub const Viewer = struct {
         self.pixel_dirty = true;
         self.gpu_dirty = true;
 
-        if (timer) |*t| {
-            const elapsed = t.read();
-            self.metrics.recordFrameTime(elapsed) catch {};
-        }
+        self.metrics.recordFrameTime(timer.read()) catch {};
     }
 
     /// Apply patches directly.
     pub fn applyPatches(self: *Viewer, ops: []const PatchOp) !void {
-        var timer = std.time.Timer.start() catch null;
+        const timer = platform.Timer.start();
 
         const result = try tree_mod.applyPatches(&self.tree, ops);
+        try self.router(0).reconcile();
         self.metrics.patches_applied += result.applied;
         self.metrics.patches_failed += result.failed;
         self.metrics.messages_processed += 1;
@@ -311,10 +317,7 @@ pub const Viewer = struct {
         self.pixel_dirty = true;
         self.gpu_dirty = true;
 
-        if (timer) |*t| {
-            const elapsed = t.read();
-            self.metrics.recordFrameTime(elapsed) catch {};
-        }
+        self.metrics.recordFrameTime(timer.read()) catch {};
     }
 
     /// Define a slot directly. Writes into `viewer_core.slots` (the
@@ -414,6 +417,20 @@ pub const Viewer = struct {
                 self.gpu_dirty = true;
             },
         }
+        if (self.gpu_renderer) |*r| r.atlas.invalidate = true;
+    }
+
+    /// Use a host-provided stack (such as shared_text.Table.asTextStack).
+    /// The host retains the engine and face table for the duration.
+    pub fn useTextStack(self: *Viewer, stack: TextStack) void {
+        if (self.platform_backing) |*p| p.deinit();
+        self.platform_backing = null;
+        self.text_stack = stack;
+        self.layout_engine.setTextStack(&self.text_stack.?);
+        self.pixel_dirty = true;
+        self.gpu_dirty = true;
+        // Glyph indices are local to a particular engine.
+        if (self.gpu_renderer) |*r| r.atlas.invalidate = true;
     }
 
     /// Which text stack is currently active — surfaced for `EnvInfo.
@@ -450,18 +467,18 @@ pub const Viewer = struct {
         // In headless mode, rendering is a no-op
         switch (self.render_target) {
             .headless => {},
-            .ansi => |_| {
+            .ansi => {
                 // ANSI rendering is on-demand (screenshot()); no persistent
                 // buffer to repaint here, matching the TS AnsiViewer, which
                 // renders fresh on every screenshot() call.
             },
-            .framebuffer => |_| {
+            .framebuffer => {
                 self.ensureFramebuffer() catch {};
             },
             .texture => {
                 self.ensureGpuFramebuffer() catch {};
             },
-            .html => |_| {
+            .html => {
                 // TODO: HTML rendering
             },
         }
@@ -473,7 +490,7 @@ pub const Viewer = struct {
 
     /// Process a decoded protocol message, updating internal state.
     pub fn processMessage(self: *Viewer, msg: ProtocolMessage) !void {
-        var timer = std.time.Timer.start() catch null;
+        const timer = platform.Timer.start();
         self.bindCellEmit();
 
         switch (msg) {
@@ -483,11 +500,13 @@ pub const Viewer = struct {
             },
             .tree => |m| {
                 try tree_mod.setTreeRoot(&self.tree, m.root);
+                try self.router(0).reconcile();
                 self.metrics.tree_node_count = tree_mod.countNodes(self.tree.root);
                 self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
             },
             .patch => |m| {
                 const result = try tree_mod.applyPatches(&self.tree, m.ops);
+                try self.router(0).reconcile();
                 self.metrics.patches_applied += result.applied;
                 self.metrics.patches_failed += result.failed;
                 self.metrics.tree_node_count = tree_mod.countNodes(self.tree.root);
@@ -510,10 +529,7 @@ pub const Viewer = struct {
                 self.metrics.data_row_count += 1;
             },
             .input_msg => |m| {
-                // Forward input to registered handlers
-                for (self.message_handlers.items) |entry| {
-                    entry.handler(entry.ctx, .{ .input_msg = m });
-                }
+                _ = try self.dispatch(.{ .input = m.event }, 0);
             },
             .env => |m| {
                 self.env = m.env_info;
@@ -539,10 +555,7 @@ pub const Viewer = struct {
         self.pixel_dirty = true;
         self.gpu_dirty = true;
 
-        if (timer) |*t| {
-            const elapsed = t.read();
-            self.metrics.recordFrameTime(elapsed) catch {};
-        }
+        self.metrics.recordFrameTime(timer.read()) catch {};
     }
 
     /// Process a raw wire frame (24-byte header + canonical CBOR payload)
@@ -643,12 +656,37 @@ pub const Viewer = struct {
 
     // ── Input injection ────────────────────────────────────────────
 
-    /// Inject an input event (for automation).
-    pub fn sendInput(self: *Viewer, event: InputEvent) void {
-        const msg = ProtocolMessage{ .input_msg = .{ .event = event } };
-        for (self.message_handlers.items) |entry| {
-            entry.handler(entry.ctx, msg);
+    fn router(self: *Viewer, now_ms: i64) interaction.Router {
+        self.bindCellEmit();
+        return .{ .core = &self.viewer_core, .tree = &self.tree, .stack = if (self.text_stack) |*s| s else null, .now_ms = now_ms };
+    }
+
+    /// Dispatch host input and return the embedded app's immediate result.
+    /// The same changes reach subscribers through the standard input cells.
+    pub fn dispatch(self: *Viewer, event: interaction.Event, now_ms: i64) !interaction.Result {
+        if (event == .input and event.input.x != null and event.input.target == null) {
+            if (self.tree.root) |root| {
+                if (root.computed_layout == null) {
+                    const size = self.viewportSize();
+                    try self.computeLayout(@floatFromInt(size.w), @floatFromInt(size.h));
+                }
+            }
         }
+        const result = try self.router(now_ms).dispatch(event);
+        self.pixel_dirty = true;
+        self.gpu_dirty = true;
+        self.metrics.dirty = true;
+        // Preserve the original low-level observer API.
+        if (event == .input) {
+            const msg = ProtocolMessage{ .input_msg = .{ .event = event.input } };
+            for (self.message_handlers.items) |entry| entry.handler(entry.ctx, msg);
+        }
+        return result;
+    }
+
+    /// Compatibility wrapper for the original infallible automation API.
+    pub fn sendInput(self: *Viewer, event: InputEvent) void {
+        _ = self.dispatch(.{ .input = event }, 0) catch {};
     }
 
     /// Register a callback for outbound messages.
@@ -743,7 +781,6 @@ pub const Viewer = struct {
         const stack_ptr: ?*const TextStack = if (self.text_stack) |*ts| ts else null;
         var scene = try gpu_scene.buildSceneWithStack(self.allocator, &self.viewer_core, self.tree.root, &self.gpu_renderer.?.atlas, stack_ptr);
         defer scene.deinit();
-        if (stack_ptr != null) self.gpu_renderer.?.reuploadAtlas();
         const pixels = try self.gpu_renderer.?.render(&scene);
 
         if (self.gpu_pixels) |old| self.allocator.free(old);
@@ -989,10 +1026,7 @@ test "Viewer DEFINE-written app slot is observed via a subscription's attach sna
     };
     try viewer.processMessage(.{ .subscribe = .{ .subscriptions = &subs } });
 
-    // processMessage already bound viewer_core's emit callback to this
-    // Viewer; drive the click through viewer_core directly (`sendInput`
-    // only forwards to registered message_handlers, a separate path) to
-    // observe the attach snapshot land in pending_cell_updates.
+    // Exercise the cell path independently of the tree-aware router.
     try viewer.viewer_core.processInputEvent(.{ .kind = .click, .target = 1 }, 0);
 
     try std.testing.expectEqual(@as(usize, 1), viewer.pending_cell_updates.items.len);
@@ -1309,7 +1343,7 @@ test "Viewer .texture target: render() and screenshot() produce real pixels via 
     const root = VNode{
         .id = 1,
         .node_type = .box,
-        .props = .{ .background = "#112233" },
+        .props = .{ .background = .{ .literal = "#112233" } },
         .children = &.{},
     };
     try viewer.setTree(root);
@@ -1428,7 +1462,7 @@ test "Viewer.setTextStack(.platform): framebuffer render produces nonzero covera
     const root = VNode{
         .id = 1,
         .node_type = .text,
-        .props = .{ .content = "Platform", .color = "#ffffff" },
+        .props = .{ .content = "Platform", .color = .{ .literal = "#ffffff" } },
         .children = &.{},
     };
     try viewer.setTree(root);
@@ -1451,4 +1485,106 @@ test "Viewer.setTextStack(.platform) then back to .canonical restores canonical 
     try viewer.setTextStack(.canonical, null);
     try std.testing.expectEqual(types.TextMetrics.canonical, viewer.textMetrics());
     try std.testing.expect(viewer.platform_backing == null);
+}
+
+test "tab order, activation and focus survive tree changes only for enabled controls" {
+    const t = std.testing;
+    var v = try Viewer.init(t.allocator);
+    defer v.deinit();
+    const controls = @import("../source/controls.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const c = controls.Controls{ .arena = arena.allocator() };
+    var kids = [_]VNode{
+        try c.button(2, .{ .label = "Save" }),
+        try c.button(4, .{ .label = "Disabled", .states = &.{"disabled"} }),
+        c.field(6, .{ .value = "height" }),
+        c.field(7, .{}),
+        c.field(8, .{}),
+    };
+    kids[2].props.tab_index = 1;
+    kids[3].props.tab_index = -1;
+    kids[4].props.disabled = true;
+    try v.setTree(.{ .id = 1, .node_type = .box, .props = .{}, .children = &kids });
+    try v.computeLayout(400, 300);
+    try v.processMessage(.{ .subscribe = .{ .subscriptions = &.{ .{ .slot = 131 }, .{ .slot = 135 } } } });
+    v.sendInput(.{ .kind = .key, .key_name = "Tab" });
+    try t.expectEqual(@as(?u32, 6), v.viewer_core.focus_node);
+    try t.expectEqualStrings("height", v.viewer_core.editor.?.selected());
+    v.sendInput(.{ .kind = .key, .key_name = "Tab", .modifiers = types.Modifiers.shift });
+    try t.expectEqual(@as(?u32, 2), v.viewer_core.focus_node);
+    v.sendInput(.{ .kind = .key, .key_name = " ", .modifiers = 0 });
+    try t.expectEqual(@as(?u32, 2), v.viewer_core.keyboard_pressed);
+    v.sendInput(.{ .kind = .key, .key_name = " ", .phase = .release });
+    try t.expectEqual(viewer_core_mod.Modality.keyboard, v.viewer_core.modality);
+    try t.expectEqual(@as(usize, 3), v.pending_cell_updates.items.len);
+    try t.expectEqual(@as(u32, 131), v.pending_cell_updates.items[2].slot);
+    const rect = v.getLayout(3).?;
+    const press = InputEvent{ .kind = .pointer_down, .x = rect.x + 1, .y = rect.y + 1 };
+    v.sendInput(press);
+    try t.expectEqual(@as(?u32, 2), v.viewer_core.pressed_node);
+    _ = try v.dispatch(.cancel_pointer, 0);
+    v.sendInput(.{ .kind = .pointer_up, .target = 2 });
+    v.sendInput(.{ .kind = .click, .target = 4 });
+    try t.expectEqual(@as(usize, 3), v.pending_cell_updates.items.len);
+    v.sendInput(press);
+    try v.applyPatches(&.{.{ .target = 2, .remove = true }});
+    try t.expect(v.viewer_core.pressed_node == null and v.viewer_core.focus_node == null);
+}
+
+test "text stays local through composition and publishes complete values only on commit" {
+    const t = std.testing;
+    var v = try Viewer.initWithTarget(t.allocator, .{ .framebuffer = .{ .ptr = 0 } });
+    defer v.deinit();
+    v.initEnv(.{ .display_width = 160, .display_height = 48 });
+    try v.setTree(.{ .id = 1, .node_type = .input, .props = .{ .value = "abc" }, .children = &.{} });
+    try v.processMessage(.{ .subscribe = .{ .subscriptions = &.{.{ .slot = 133 }} } });
+    v.sendInput(.{ .kind = .focus, .target = 1 });
+    _ = try v.dispatch(.{ .selection = .{ .anchor = 3, .caret = 1 } }, 1);
+    _ = try v.dispatch(.{ .preedit = .{ .value = "に" } }, 2);
+    try t.expectEqualStrings("abc", v.getTree().root.?.props.value.?);
+    try t.expectEqual(@as(usize, 0), v.pending_cell_updates.items.len);
+    try v.ensureFramebuffer();
+    const preview = std.hash.Wyhash.hash(0, v.pixel_fb.?.data);
+    _ = try v.dispatch(.{ .text = .{ .value = "東", .source = .ime } }, 3);
+    try v.ensureFramebuffer();
+    try t.expect(preview != std.hash.Wyhash.hash(0, v.pixel_fb.?.data));
+    const msg = v.pending_cell_updates.items[0].value;
+    try t.expectEqualStrings("a東", msg.get("text").?.string);
+    try t.expectEqualStrings("ime", msg.get("source").?.string);
+    try v.applyPatches(&.{.{ .target = 1, .set = .{ .value = "a東" } }});
+    v.sendInput(.{ .kind = .key, .key_name = "z", .modifiers = types.Modifiers.control });
+    try t.expectEqualStrings("abc", v.getTree().root.?.props.value.?);
+    _ = try v.dispatch(.{ .text = .{ .value = "x", .source = .paste } }, 4);
+    try t.expectEqualStrings("ax", v.getTree().root.?.props.value.?);
+    try t.expectEqualStrings("paste", v.pending_cell_updates.items[2].value.get("source").?.string);
+    v.sendInput(.{ .kind = .blur });
+    try t.expectEqualStrings("ax", v.getTree().root.?.props.value.?);
+    v.sendInput(.{ .kind = .focus, .target = 1 });
+    try v.applyPatches(&.{.{ .target = 1, .set = .{ .value = "new" } }});
+    try t.expectEqualStrings("new", v.viewer_core.editor.?.current.text);
+    try v.applyPatches(&.{.{ .target = 1, .set = .{ .disabled = true } }});
+    try t.expect(v.viewer_core.editor == null and v.viewer_core.focus_node == null);
+}
+
+test "Viewer GPU text grows, reuses and resets its atlas on stack replacement" {
+    const a = std.testing.allocator;
+    var viewer = try Viewer.initWithTarget(a, .{ .texture = {} });
+    defer viewer.deinit();
+    viewer.initEnv(.{ .display_width = 320, .display_height = 96 });
+    try viewer.setTree(.{ .id = 1, .node_type = .text, .props = .{ .content = "Introduce a font, café." }, .children = &.{} });
+    if (!viewer.gpuAvailable()) return error.SkipZigTest;
+    const height = viewer.gpu_renderer.?.atlas.height;
+    try setPlatformOrSkip(&viewer);
+    try viewer.ensureGpuFramebuffer();
+    const renderer = &viewer.gpu_renderer.?;
+    try std.testing.expect(renderer.atlas.height > height);
+    try std.testing.expectEqual(renderer.atlas.height, renderer.atlas_binding.height);
+    const revision = renderer.atlas.revision;
+    viewer.gpu_dirty = true;
+    try viewer.ensureGpuFramebuffer();
+    try std.testing.expectEqual(revision, renderer.atlas.revision);
+    try viewer.setTextStack(.canonical, null);
+    try viewer.ensureGpuFramebuffer();
+    try std.testing.expectEqual(height, renderer.atlas_binding.height);
 }

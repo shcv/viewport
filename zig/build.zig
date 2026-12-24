@@ -21,9 +21,9 @@ const std = @import("std");
 ///      the platform text stack, same as it cannot compile any other
 ///      @cImport-based binding in this codebase without its headers.
 fn discoverIncludePath(b: *std.Build, env_var: []const u8, candidates: []const []const u8) []const u8 {
-    if (std.process.getEnvVarOwned(b.allocator, env_var) catch null) |p| return p;
+    if (b.graph.environ_map.get(env_var)) |p| return p;
     for (candidates) |c| {
-        std.fs.accessAbsolute(c, .{}) catch continue;
+        std.Io.Dir.accessAbsolute(b.graph.io, c, .{}) catch continue;
         return c;
     }
     return candidates[0];
@@ -32,6 +32,10 @@ fn discoverIncludePath(b: *std.Build, env_var: []const u8, candidates: []const [
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    // Zig 0.16's own linker rejects the .sframe relocations in recent
+    // distributions' crt1.o (R_X86_64_PC64), so Linux builds use LLD.
+    const system_linker: ?bool = if (target.result.os.tag == .linux) true else null;
 
     const freetype_include = discoverIncludePath(b, "VIEWPORT_FREETYPE_INCLUDE", &.{
         "/usr/include/freetype2",
@@ -77,6 +81,29 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
+    // Standalone C interface for hosts with their own rendering loop.
+    // No FreeType, window system or wgpu-native link dependencies.
+    const ui_mod = b.createModule(.{
+        .root_source_file = b.path("src/embedded_c.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = true,
+    });
+    ui_mod.addImport("viewport", viewport_mod);
+    ui_mod.addIncludePath(b.path("../include"));
+    const ui = b.addLibrary(.{
+        .name = "viewport_ui",
+        .root_module = ui_mod,
+        .linkage = .static,
+        .use_llvm = true,
+    });
+    ui.bundle_compiler_rt = true;
+    ui.installHeader(b.path("../include/viewport.h"), "viewport.h");
+    const install_ui = b.addInstallArtifact(ui, .{});
+    const c_step = b.step("c", "Build and install the standalone C embedding API");
+    c_step.dependOn(&install_ui.step);
+
     // ── Unit tests ──────────────────────────────────────────────────
 
     // main.zig's `test` block uses refAllDeclsRecursive, so a single test
@@ -103,6 +130,8 @@ pub fn build(b: *std.Build) void {
     test_mod.addIncludePath(.{ .cwd_relative = harfbuzz_include });
 
     const t = b.addTest(.{
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
         .root_module = test_mod,
     });
     const run_t = b.addRunArtifact(t);
@@ -111,6 +140,8 @@ pub fn build(b: *std.Build) void {
     // ── Example / smoke test binary ─────────────────────────────────
 
     const exe = b.addExecutable(.{
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
         .name = "viewport-example",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/viewer/example.zig"),
@@ -132,6 +163,8 @@ pub fn build(b: *std.Build) void {
     // ── Demo: render a counter-like tree to a PNG (phase 3) ──────────
 
     const demo_exe = b.addExecutable(.{
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
         .name = "viewport-demo",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/viewer/demo.zig"),
@@ -154,6 +187,8 @@ pub fn build(b: *std.Build) void {
     // ── GPU demo: render the same tree through the wgpu render path ──
 
     const gpu_demo_exe = b.addExecutable(.{
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
         .name = "viewport-gpu-demo",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/viewer/gpu/demo.zig"),
@@ -176,6 +211,8 @@ pub fn build(b: *std.Build) void {
     // ── Windowed viewer: a real on-screen window (GLFW + wgpu surface) ──
 
     const window_exe = b.addExecutable(.{
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
         .name = "viewport-window",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/viewer/window/demo.zig"),
