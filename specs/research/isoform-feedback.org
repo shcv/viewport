@@ -2,7 +2,7 @@
 #+DATE: 2026-12-24
 
 From writing Viewport's element set as a schema (=specs/schema/elements.json=, 12 messages, 16 enums) with codecs in
-TypeScript and Zig. First at Isoform commit =eb2d6fa=, then with the uncommitted changes of 2026-12-24. Measurements are
+TypeScript and Zig. First at Isoform commit =eb2d6fa=, then at =551abbe=. Measurements are
 in =specs/design-decisions.md=, "Payload encoding".
 
 * What worked
