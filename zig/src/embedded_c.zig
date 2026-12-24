@@ -235,7 +235,6 @@ const App = struct {
                 p.states = statesOf(n.flags);
             },
             .canvas => {
-                p.surface = true;
                 p.name = label;
                 p.role = .img;
                 p.interactive = .focusable;
@@ -248,7 +247,6 @@ const App = struct {
     fn adjust(a: Allocator, n: *const c.VpNode, p: anytype) !void {
         p.action = try copy(a, n.action);
         p.description = try copy(a, n.description);
-        p.disabled = n.flags & c.VP_DISABLED != 0;
         p.toggle = n.flags & c.VP_TOGGLE != 0;
         p.multiline = n.flags & c.VP_MULTILINE != 0;
         if (n.flags & c.VP_KEEP_FOCUS != 0) {
@@ -304,10 +302,11 @@ const App = struct {
         }
         if (n.rule_count != 0) {
             if (n.rules == null or n.rule_count > 65535) return error.InvalidRules;
-            var lists: [2]std.ArrayList(Rule) = .{ .empty, .empty };
-            for (n.rules[0..n.rule_count]) |r| {
+            const rules = try a.alloc(Rule, n.rule_count);
+            for (rules, n.rules[0..n.rule_count]) |*to, r| {
                 if (r.axis > c.VP_HEIGHT or r.bound > c.VP_EQUAL) return error.InvalidRule;
-                try lists[r.axis].append(a, .{
+                to.* = .{
+                    .axis = if (r.axis == c.VP_WIDTH) .width else .height,
                     .source = switch (r.source) {
                         c.VP_UNITS => .{ .units = r.value },
                         c.VP_NATURAL => .{ .natural_of = r.other_id },
@@ -317,10 +316,9 @@ const App = struct {
                     .bound = @enumFromInt(r.bound),
                     .scale = if (r.scale == 0) 1 else r.scale,
                     .add = r.offset,
-                });
+                };
             }
-            p.size_rules = lists[0].items;
-            p.height_rules = lists[1].items;
+            p.rules = rules;
         }
     }
 
@@ -364,7 +362,7 @@ const App = struct {
         if (n.radius > 0) p.border_radius = n.radius;
         if (try paintColor(a, n.foreground)) |color| p.color = color;
         if (try paintColor(a, n.background)) |color| p.background = color;
-        if (try paintColor(a, n.border)) |color| p.border = .{ .width = 1, .color = color };
+        if (try paintColor(a, n.border)) |color| p.border = .{ .width = .{ .uniform = 1 }, .color = color };
     }
 
     /// The look for `n`, shared with the frame's earlier elements that asked

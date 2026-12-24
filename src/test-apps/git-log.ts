@@ -82,7 +82,7 @@ function diffLineRun(line: string, isLast: boolean): TextRun {
   const text = isLast ? line : `${line}\n`;
   if (line.startsWith('+') && !line.startsWith('+++')) return { text, color: TokenSlot.SUCCESS };
   if (line.startsWith('-') && !line.startsWith('---')) return { text, color: TokenSlot.ERROR };
-  if (line.startsWith('@@')) return { text, color: TokenSlot.INFO, weight: 'bold' };
+  if (line.startsWith('@@')) return { text, color: TokenSlot.INFO, weight: 700 };
   if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('+++') || line.startsWith('---')) {
     return { text, color: TokenSlot.TEXT_SECONDARY };
   }
@@ -144,7 +144,7 @@ export function gitLogApp(data: GitLogData): AppFactory {
               data.commits.map((c, i) => commitRow(c, i)),
             ),
             column({ id: DETAIL, gap: 1, flex: 1 }, [
-              text({ id: DETAIL_TITLE, content: detailTitle(selected), weight: 'bold' }),
+              text({ id: DETAIL_TITLE, content: detailTitle(selected), weight: 700 }),
               text({ id: DETAIL_BODY, runs: detailBody(selected) }),
             ]),
           ]),

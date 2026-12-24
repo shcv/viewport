@@ -144,23 +144,12 @@ fn projectScroll(
         }
     }
 
-    // If the scroll has a template and data rows, project those too
-    if (node.extra.template) |template_ref| {
-        if (render_tree.slots.get(template_ref)) |slot_val| {
-            switch (slot_val) {
-                .row_template => |tmpl| {
-                    if (render_tree.data_rows.get(tmpl.schema_ref)) |rows| {
-                        if (render_tree.schemas.get(tmpl.schema_ref)) |schema| {
-                            const data_text = try projectDataRows(allocator, rows.items, schema);
-                            if (data_text.len > 0) {
-                                try parts.append(allocator, data_text);
-                            } else {
-                                allocator.free(data_text);
-                            }
-                        }
-                    }
-                },
-                else => {},
+    // Rows sent for its data schema
+    if (node.extra.schema) |slot| {
+        if (render_tree.data_rows.get(slot)) |rows| {
+            if (render_tree.schemas.get(slot)) |schema| {
+                const data_text = try projectDataRows(allocator, rows.items, schema);
+                if (data_text.len > 0) try parts.append(allocator, data_text) else allocator.free(data_text);
             }
         }
     }
@@ -174,7 +163,7 @@ fn projectInput(allocator: Allocator, node: *const RenderNode, indent: []const u
 }
 
 fn projectImage(allocator: Allocator, node: *const RenderNode, indent: []const u8) ![]u8 {
-    const alt = node.extra.alt_text orelse "[image]";
+    const alt = node.props.name orelse "[image]";
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, alt });
 }
 
@@ -433,7 +422,7 @@ test "textProjection image/canvas with altText" {
     const root = types.VNode{
         .id = 1,
         .node_type = .image,
-        .props = .{ .alt_text = "logo.png" },
+        .props = .{ .name = "logo.png" },
         .children = &.{},
     };
     try tree_mod.setTreeRoot(&render_tree, root);

@@ -263,7 +263,7 @@ function renderNodeToHtml(node: RenderNode): string {
       if (node.props.multiline) {
         return `<textarea class="vp-input" ${dataAttr} style="${style}" placeholder="${escapeAttr(node.props.placeholder ?? '')}">${escapeHtml(node.props.value ?? '')}</textarea>`;
       }
-      return `<input class="vp-input" ${dataAttr} style="${style}" type="text" value="${escapeAttr(node.props.value ?? '')}" placeholder="${escapeAttr(node.props.placeholder ?? '')}"${node.props.disabled ? ' disabled' : ''}>`;
+      return `<input class="vp-input" ${dataAttr} style="${style}" type="${node.props.secret ? 'password' : 'text'}"${node.props.maxLength ? ` maxlength="${Number(node.props.maxLength)}"` : ''} value="${escapeAttr(node.props.value ?? '')}" placeholder="${escapeAttr(node.props.placeholder ?? '')}"${node.props.states?.includes('disabled') ? ' disabled' : ''}>`;
     }
 
     case 'separator':
@@ -271,11 +271,11 @@ function renderNodeToHtml(node: RenderNode): string {
 
     case 'canvas': {
       const style = canvasStyle(node.props);
-      return `<div class="vp-canvas" ${dataAttr} style="${style}">${escapeHtml(node.props.altText ?? '[canvas]')}</div>`;
+      return `<div class="vp-canvas" ${dataAttr} style="${style}">${escapeHtml(node.props.name ?? '[canvas]')}</div>`;
     }
 
     case 'image': {
-      const alt = escapeAttr(node.props.altText ?? '');
+      const alt = escapeAttr(node.props.name ?? '');
       const style = imageStyle(node.props);
       return `<img class="vp-image" ${dataAttr} style="${style}" alt="${alt}">`;
     }
@@ -306,10 +306,9 @@ function boxStyle(props: NodeProps): string {
 function textStyle(props: NodeProps): string {
   const parts: string[] = [];
 
-  if (props.fontFamily === 'monospace') parts.push('font-family: monospace');
+  if (props.face === 'mono') parts.push('font-family: monospace');
   if (props.size) parts.push(`font-size: ${props.size}px`);
-  if (props.weight === 'bold') parts.push('font-weight: bold');
-  else if (props.weight === 'light') parts.push('font-weight: 300');
+  if (props.weight !== undefined) parts.push(`font-weight: ${Number(props.weight)}`);
   if (props.color && typeof props.color === 'string') parts.push(`color: ${props.color}`);
   if (props.decoration === 'underline') parts.push('text-decoration: underline');
   else if (props.decoration === 'strikethrough') parts.push('text-decoration: line-through');
@@ -321,8 +320,6 @@ function textStyle(props: NodeProps): string {
 
 function scrollStyle(props: NodeProps): string {
   const parts: string[] = [];
-  if (props.virtualHeight) parts.push(`max-height: ${props.virtualHeight}px`);
-  if (props.virtualWidth) parts.push(`max-width: ${props.virtualWidth}px`);
 
   pushSpacing(parts, props);
   pushVisual(parts, props);
@@ -353,19 +350,15 @@ function pushSpacing(parts: string[], props: NodeProps): void {
   if (props.padding !== undefined) {
     parts.push(`padding: ${cssSpacing(props.padding)}`);
   }
-  if (props.margin !== undefined) {
-    parts.push(`margin: ${cssSpacing(props.margin)}`);
-  }
 }
 
 function pushVisual(parts: string[], props: NodeProps): void {
   if (props.background && typeof props.background === 'string') {
     parts.push(`background: ${props.background}`);
   }
-  if (props.opacity !== undefined) parts.push(`opacity: ${props.opacity}`);
   if (props.border) {
     const b = props.border as BorderStyle;
-    parts.push(`border: ${b.width ?? 1}px ${b.style ?? 'solid'} ${b.color ?? '#000'}`);
+    parts.push(`border: solid ${b.color ?? '#000'}`, `border-width: ${cssSpacing(b.width ?? 1)}`);
   }
   if (props.borderRadius !== undefined) parts.push(`border-radius: ${props.borderRadius}px`);
   if (props.shadow) {

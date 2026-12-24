@@ -88,7 +88,7 @@ export const chatApp = defineApp({
             text({
               id: base + 2,
               content: msg.sender,
-              weight: 'bold',
+              weight: 700,
               size: 12,
               color: msg.isUser ? '#1e1e2e' : '#89b4fa',
             }),
@@ -117,7 +117,7 @@ export const chatApp = defineApp({
             padding: [8, 16],
             background: '#181825',
           }, [
-            text({ content: 'Viewport Chat', weight: 'bold', size: 16 }),
+            text({ content: 'Viewport Chat', weight: 700, size: 16 }),
           ]),
 
           // Message list
@@ -175,7 +175,7 @@ export const chatApp = defineApp({
                 id: ID.SEND_LABEL,
                 content: 'Send',
                 color: inputValue.trim() ? '#1e1e2e' : '#6c7086',
-                weight: 'bold',
+                weight: 700,
               }),
             ]),
           ]),

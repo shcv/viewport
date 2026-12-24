@@ -6,6 +6,7 @@
  */
 
 import { createPage } from './page.js';
+import { isBold } from '../core/text-runs.js';
 import { ALL_APPS } from '../test-apps/index.js';
 import { createTreePatchBackend } from '../protocol/variants/tree-patch/index.js';
 import { createHeadlessViewer } from '../viewer/headless/index.js';
@@ -164,7 +165,7 @@ async function demoLocators(): Promise<void> {
   const firstText = byType.first();
   log(`First text node content: "${firstText.textContent()}"`);
 
-  const filtered = page.filter((n) => n.props.weight === 'bold');
+  const filtered = page.filter((n) => isBold(n.props.weight));
   log(`Bold nodes: ${filtered.count()}`);
 
   log('Testing assertions...');

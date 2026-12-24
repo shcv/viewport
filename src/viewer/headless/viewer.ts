@@ -213,10 +213,10 @@ export class HeadlessViewer implements ViewerBackend {
           lines.push(`${indent}────────────────`);
           break;
         case 'canvas':
-          lines.push(`${indent}[canvas${idStr}: ${node.props.altText ?? ''}]`);
+          lines.push(`${indent}[canvas${idStr}: ${node.props.name ?? ''}]`);
           break;
         case 'image':
-          lines.push(`${indent}[image${idStr}: ${node.props.altText ?? ''}]`);
+          lines.push(`${indent}[image${idStr}: ${node.props.name ?? ''}]`);
           break;
       }
     });

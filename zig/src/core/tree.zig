@@ -36,7 +36,6 @@ pub fn vnodeToRenderNode(
     errdefer allocator.destroy(node);
     node.* = try RenderNode.init(allocator, vnode.id, vnode.node_type, vnode.props);
     errdefer node.deinit();
-    if (vnode.text_alt) |alt| (try node.editExtra()).text_alt = alt;
     try index.put(vnode.id, node);
     errdefer removeSubtreeFromIndex(index, node);
     try node.children.ensureTotalCapacity(allocator, vnode.children.len);

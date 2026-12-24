@@ -24,13 +24,13 @@ const button_look = look: {
     p.gap = 6;
     p.padding = .{ .axis = .{ 0, 12 } };
     p.background = tint(.button);
-    p.border = .{ .width = 1, .color = tint(.button_border) };
+    p.border = .{ .width = .{ .uniform = 1 }, .color = tint(.button_border) };
     break :look p;
 };
 const primary_look = look: {
     var p = button_look;
     p.background = tint(.primary);
-    p.border = .{ .width = 1, .color = tint(.primary) };
+    p.border = .{ .width = .{ .uniform = 1 }, .color = tint(.primary) };
     break :look p;
 };
 const check_look = look: {
@@ -46,12 +46,12 @@ const empty_mark_look: Props = .{
     .height = .{ .number = 18 },
     .border_radius = 4,
     .background = tint(.field),
-    .border = .{ .width = 1, .color = tint(.button_border) },
+    .border = .{ .width = .{ .uniform = 1 }, .color = tint(.button_border) },
 };
 const mark_look = look: {
     var p = empty_mark_look;
     p.background = tint(.primary);
-    p.border = .{ .width = 1, .color = tint(.primary) };
+    p.border = .{ .width = .{ .uniform = 1 }, .color = tint(.primary) };
     break :look p;
 };
 const tab_look = look: {
@@ -66,7 +66,7 @@ pub const field_look: Props = .{
     .min_height = looks.HEIGHT,
     .padding = .{ .axis = .{ 4, 8 } },
     .background = tint(.field),
-    .border = .{ .width = 1, .color = tint(.field_border) },
+    .border = .{ .width = .{ .uniform = 1 }, .color = tint(.field_border) },
     .border_radius = 6,
     .color = tint(.field_text),
 };
@@ -91,7 +91,7 @@ fn caption(ui: *Ui, content: []const u8, comptime color: types.ColorRef, on: []c
 
 fn icon(ui: *Ui, kind: types.Icon, comptime size: f32, comptime color: types.ColorRef, on: []const []const u8) void {
     const p = &ui.add(null, .image, .{ .width = .{ .number = size }, .height = .{ .number = size }, .color = color }).props;
-    p.icon = kind;
+    p.picture = .{ .icon = kind };
     p.states = on;
 }
 

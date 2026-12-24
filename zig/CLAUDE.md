@@ -29,6 +29,7 @@ src/
     slot_table.zig           SlotTable: DAG cells, compound states, themes, overrides
     cbor.zig                 RFC 8949 CBOR codec (cborg-compatible canonical subset)
     encoding.zig             Canonical [opcode, ...args] message codec (WireMessage)
+    props.zig                Element properties on the wire: one key table; encode, decode and copy derived from the types
     golden.zig               Golden-vector conformance tests (reads ../tests/golden/)
     golden_payloads.zig      Canonical CBOR payload conformance (reads ../tests/golden/payloads.json)
   source/                   Source-side local state
@@ -188,15 +189,7 @@ Ported from the TypeScript reference (`../src/core/slots.ts`,
   ≥ `slots.APP_SLOT_MIN` = 256) — previously the legacy `tree.slots` map
   had no such constraint, since it wasn't really "DEFINE" in the protocol
   sense, just a bag apps could put anything in.
-  **Known gap, out of this task's file ownership:** `core/text_projection.zig`
-  still reads `RenderTree.slots` (the pre-existing, now-permanently-empty
-  legacy map on `RenderTree` itself — distinct from `ViewerCore.slots`) to
-  resolve a scroll node's `row_template` schema link. Nothing writes to
-  `RenderTree.slots` anymore, so that lookup always misses; this was
-  already effectively dead code (no app or test ever defined a
-  `row_template` slot), so there is no behavioral regression, but wiring
-  scroll/row-template rendering to read through `ViewerCore.slots` instead
-  is follow-up work for whoever owns `text_projection.zig`.
+  A scroll area's `schema` property adds the rows sent for that schema to its text (`core/text_projection.zig`).
 - **`NodeProps.states` and pointer/key event fields are additive.** Added
   `states: ?[]const []const u8` to `NodeProps` (app-set state keys,
   mirroring `props.states` in TS) and `pointer_down`/`pointer_up`/
@@ -626,30 +619,20 @@ below (those notes are left as historical record of what changed).
   round-trip (decoded value is correct) but not a *byte-exact* one for
   that one field. `golden_payloads.zig` tests this explicitly rather than
   silently skipping it.
-- **Float-precision gap (documented, not fixed)**: several `NodeProps`
-  fields (`opacity`, `gap`, spacing, etc.) are pre-existing `?f32`, while
-  the wire format carries full f64 precision (JS has only one `number`
-  type). A value like `opacity: 0.9` has no exact `f32` representation, so
-  it round-trips through this codec as the float32 approximation of 0.9
-  (still cborg-canonical — smallest width that round-trips the *f32*
-  value exactly) rather than the golden vector's f64-precision bytes.
-  Exercised by the `tree-nested-styled` golden vector's `opacity: 0.9`
-  field — the one byte range excluded from that vector's exact-encode
-  assertions, with a dedicated test quantifying that this is the only
-  affected field and bounding the discrepancy. Widening the affected
-  fields to `f64` would fix this but touches shared pre-existing types
-  more broadly than this task's scope covered.
-- **Golden verification** (`core/golden_payloads.zig`): for each of the 14
+- **Float precision**: number properties are `f32`. A value such as 0.9 from TypeScript (f64) is rounded, so passing
+  it on gives other bytes. No golden vector has such a value.
+- **Damaged input**: counts are checked against the bytes left, nesting is limited to 256 levels, numbers that do not
+  fit are errors, and a test feeds 20,000 damaged frames to the decoder.
+- **Golden verification** (`core/golden_payloads.zig`): for each of the
   vectors in `../tests/golden/payloads.json`, (a) builds a `WireMessage`
   from the vector's JSON `message` (a generic `std.json.Value` walk,
   `jsonToWireMessage` — not per-message typed JSON structs, since the
   shapes here are too varied for one narrow struct the way
   `viewer/golden_pixels.zig`'s scene JSON is) and asserts the encoded
   bytes match the golden hex exactly; (b) decodes the golden hex and
-  asserts the *re-encoded* bytes still match exactly. All 14 vectors pass
-  both directions except the two documented exceptions above (each tested
-  with its own narrow, explicit assertion rather than being silently
-  skipped).
+  asserts the *re-encoded* bytes still match exactly. All vectors pass
+  both directions except the subscription exception above (tested with its
+  own explicit assertion).
 
 ## Local State Architecture
 
@@ -791,9 +774,8 @@ The viewer already implements the viewer-side state model:
 - Canonical CBOR wire encoding (`core/cbor.zig` + `core/encoding.zig`):
   full `[opcode, ...args]` message codec for all 11 opcodes, verified
   byte-for-byte against `../tests/golden/payloads.json` — see the
-  "Canonical CBOR Encoding" section above for the two documented,
-  narrow exceptions (subscription coalesce omission, opacity f32
-  precision)
+  "Canonical CBOR Encoding" section above for the one documented
+  exception (subscription coalesce omission)
 - Full render tree operations
 - Complete text projection engine
 - Cell/subscription/theming model: slot registry, expression evaluator,

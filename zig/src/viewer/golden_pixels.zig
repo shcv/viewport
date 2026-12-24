@@ -42,7 +42,7 @@ const ViewerCore = viewer_core_mod.ViewerCore;
 const RunJson = struct {
     text: []const u8,
     color: ?[]const u8 = null,
-    weight: ?[]const u8 = null,
+    weight: ?u16 = null,
 };
 
 const BorderJson = struct {
@@ -70,7 +70,7 @@ const PropsJson = struct {
 
 const SceneNodeJson = struct {
     id: u32,
-    @"type": []const u8,
+    type: []const u8,
     props: PropsJson = .{},
     children: []const SceneNodeJson = &.{},
 };
@@ -98,19 +98,11 @@ fn mapDirection(s: ?[]const u8) ?types.Direction {
     return null;
 }
 
-fn mapWeight(s: ?[]const u8) ?types.FontWeight {
-    const v = s orelse return null;
-    if (std.mem.eql(u8, v, "bold")) return .bold;
-    if (std.mem.eql(u8, v, "light")) return .light;
-    if (std.mem.eql(u8, v, "normal")) return .normal;
-    return null;
-}
-
 fn toNodeProps(allocator: Allocator, p: PropsJson) !types.NodeProps {
     var props = types.NodeProps{};
     if (p.background) |c| props.background = .{ .literal = c };
     if (p.padding) |pad| props.padding = .{ .uniform = pad };
-    if (p.border) |b| props.border = .{ .width = b.width, .color = if (b.color) |c| .{ .literal = c } else null };
+    if (p.border) |b| props.border = .{ .width = if (b.width) |w| .{ .uniform = w } else null, .color = if (b.color) |c| .{ .literal = c } else null };
     props.border_radius = p.borderRadius;
     props.direction = mapDirection(p.direction);
     props.gap = p.gap;
@@ -128,7 +120,7 @@ fn toNodeProps(allocator: Allocator, p: PropsJson) !types.NodeProps {
             runs[i] = .{
                 .text = r.text,
                 .color = if (r.color) |c| types.ColorRef{ .literal = c } else null,
-                .weight = mapWeight(r.weight),
+                .weight = if (r.weight) |w| @enumFromInt(w) else null,
             };
         }
         props.runs = runs;
@@ -139,7 +131,7 @@ fn toNodeProps(allocator: Allocator, p: PropsJson) !types.NodeProps {
 const BuildError = error{ UnknownNodeType, OutOfMemory };
 
 fn buildNode(allocator: Allocator, json_node: SceneNodeJson) BuildError!*RenderNode {
-    const node_type = types.NodeType.fromString(json_node.@"type") orelse return error.UnknownNodeType;
+    const node_type = types.NodeType.fromString(json_node.type) orelse return error.UnknownNodeType;
     const props = try toNodeProps(allocator, json_node.props);
     const node = try allocator.create(RenderNode);
     node.* = try RenderNode.init(allocator, json_node.id, node_type, props);
@@ -192,9 +184,10 @@ fn expectPixelsEqual(name: []const u8, width: u32, expected: []const u8, actual:
         std.debug.print(
             "golden pixels '{s}': mismatch at ({d},{d}): expected rgba({d},{d},{d},{d}), got rgba({d},{d},{d},{d})\n",
             .{
-                name,               x,                  y,
-                expected[i],        expected[i + 1],    expected[i + 2], expected[i + 3],
-                actual[i],          actual[i + 1],       actual[i + 2],   actual[i + 3],
+                name,            x,               y,
+                expected[i],     expected[i + 1], expected[i + 2],
+                expected[i + 3], actual[i],       actual[i + 1],
+                actual[i + 2],   actual[i + 3],
             },
         );
         return error.PixelMismatch;

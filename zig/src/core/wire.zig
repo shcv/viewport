@@ -229,8 +229,8 @@ test "encodeHeader produces correct bytes" {
     try std.testing.expectEqual(@as(u8, 0x56), header[0]);
     try std.testing.expectEqual(@as(u8, 0x50), header[1]);
 
-    // Version: 2
-    try std.testing.expectEqual(@as(u8, 2), header[2]);
+    // Version
+    try std.testing.expectEqual(types.PROTOCOL_VERSION, header[2]);
 
     // Type: TREE = 0x02
     try std.testing.expectEqual(@as(u8, 0x02), header[3]);

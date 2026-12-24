@@ -90,7 +90,7 @@ export function projectNode(
 
     case 'image':
     case 'canvas':
-      return indent + (node.props.altText ?? '[image]');
+      return indent + (node.props.name ?? '[image]');
 
     case 'separator':
       return indent + '────────────────';

@@ -29,6 +29,12 @@ const ITALIC = ESC ++ "3m";
 const UNDERLINE = ESC ++ "4m";
 const STRIKETHROUGH = ESC ++ "9m";
 
+/// A terminal has bold, normal and dim.
+fn weightStyle(weight: ?types.FontWeight) []const u8 {
+    const w = weight orelse return "";
+    return if (w.heavy()) BOLD else if (@intFromEnum(w) < 400) DIM else "";
+}
+
 fn charLen(s: []const u8) usize {
     return std.unicode.utf8CountCodepoints(s) catch s.len;
 }
@@ -274,7 +280,7 @@ pub fn renderTree(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, c
 
 fn nodeStyle(ctx: *Ctx, node: *const RenderNode) []const u8 {
     var style: std.ArrayList(u8) = .empty;
-    style.appendSlice(ctx.arena, if ((node.look.weight orelse .normal) == .bold) BOLD else if ((node.look.weight orelse .normal) == .light) DIM else "") catch {};
+    style.appendSlice(ctx.arena, weightStyle(node.look.weight)) catch {};
     if (node.look.italic orelse false) style.appendSlice(ctx.arena, ITALIC) catch {};
     const decoration = node.look.decoration orelse .none;
     if (decoration == .underline) style.appendSlice(ctx.arena, UNDERLINE) catch {} else if (decoration == .strikethrough) style.appendSlice(ctx.arena, STRIKETHROUGH) catch {};
@@ -290,7 +296,7 @@ fn runStyle(ctx: *Ctx, node: *const RenderNode, run: TextRun) []const u8 {
     const italic = if (run.italic) |i| i else (node.look.italic orelse false);
     const decoration = run.decoration orelse node.look.decoration orelse .none;
 
-    if (weight == .bold) style.appendSlice(ctx.arena, BOLD) catch {} else if (weight == .light) style.appendSlice(ctx.arena, DIM) catch {};
+    style.appendSlice(ctx.arena, weightStyle(weight)) catch {};
     if (italic) style.appendSlice(ctx.arena, ITALIC) catch {};
     if (decoration == .underline) style.appendSlice(ctx.arena, UNDERLINE) catch {} else if (decoration == .strikethrough) style.appendSlice(ctx.arena, STRIKETHROUGH) catch {};
 
@@ -321,7 +327,7 @@ fn renderNode(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, in
         .input => renderInput(node, buf, rect, style),
         .separator => buf.drawHLine(rect.x, rect.y, rect.w, "\u{2500}", style),
         .canvas, .image => {
-            const alt = node.extra.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
+            const alt = node.props.name orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
             const clipped = truncateChars(alt, @intCast(@max(0, rect.w)));
             _ = buf.writeString(rect.x, rect.y, clipped, try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ bg_style, DIM }));
         },
@@ -356,7 +362,7 @@ fn renderText(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, st
 }
 
 fn renderBox(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, bg_style: []const u8, bg_color: ?[]const u8) Allocator.Error!void {
-    const has_border = node.look.border != null;
+    const has_border = if (node.look.border) |b| !std.mem.eql(f32, &b.sides(), &.{ 0, 0, 0, 0 }) else false;
     var inner = rect;
 
     if (has_border) {
@@ -564,7 +570,7 @@ test "renderTree draws a box border" {
     var core = try ViewerCore.init(a, noopEmit, null);
     defer core.deinit();
 
-    var root = try makeNode(a, 1, .box, .{ .border = .{ .width = 1, .color = .{ .literal = "#ffffff" } } });
+    var root = try makeNode(a, 1, .box, .{ .border = .{ .width = .{ .uniform = 1 }, .color = .{ .literal = "#ffffff" } } });
     defer {
         root.deinit();
         a.destroy(root);

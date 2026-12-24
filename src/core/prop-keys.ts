@@ -10,7 +10,14 @@
  * implementations (TS, Zig, Go).
  */
 
-/** Property keys for VNode serialization. */
+/**
+ * Property keys for VNode serialization. Zig has the same table in
+ * zig/src/core/props.zig.
+ *
+ * Never reuse a number. Retired: 21 margin, 28 opacity, 46 fontFamily,
+ * 60 virtualHeight, 61 virtualWidth, 73 disabled, 80 data, 81 format,
+ * 82 altText, 83 mode, 93 transition. 96 is reserved for popup anchors.
+ */
 export const enum NodeKey {
   // Core (0-9)
   ID          = 0,
@@ -27,13 +34,11 @@ export const enum NodeKey {
 
   // Spacing (20-24)
   PADDING     = 20,
-  MARGIN      = 21,
 
   // Visual (25-34)
   BORDER      = 25,
   BORDER_RADIUS = 26,
   BACKGROUND  = 27,
-  OPACITY     = 28,
   SHADOW      = 29,
 
   // Sizing (35-44)
@@ -44,10 +49,10 @@ export const enum NodeKey {
   MIN_HEIGHT  = 39,
   MAX_WIDTH   = 40,
   MAX_HEIGHT  = 41,
+  RULES       = 42,
 
   // Text (45-59)
   CONTENT     = 45,
-  FONT_FAMILY = 46,
   SIZE        = 47,
   WEIGHT      = 48,
   COLOR       = 49,
@@ -55,32 +60,45 @@ export const enum NodeKey {
   TEXT_ALIGN  = 51,
   ITALIC      = 52,
   RUNS        = 53,
+  FACE        = 54,
+  TEXT_OVERFLOW = 55,
+  MIN_TEXT_SIZE = 56,
+  LINE_HEIGHT = 57,
 
   // Scroll (60-69)
-  VIRTUAL_HEIGHT = 60,
-  VIRTUAL_WIDTH  = 61,
   SCROLL_TOP  = 62,
   SCROLL_LEFT = 63,
   SCHEMA      = 64,
+  CONTENT_SIZE = 65,
 
   // Input (70-79)
   VALUE       = 70,
   PLACEHOLDER = 71,
   MULTILINE   = 72,
-  DISABLED    = 73,
+  INPUT_MODE  = 74,
+  MAX_LENGTH  = 75,
+  SECRET      = 76,
+  PRESERVE_FOCUS = 77,
 
-  // Image/Canvas (80-89)
-  DATA        = 80,
-  FORMAT      = 81,
-  ALT_TEXT    = 82,
-  MODE        = 83,
+  // Image (80-89)
+  PICTURE     = 84,
+  FIT         = 85,
 
   // Interactive (90-95)
   INTERACTIVE = 90,
   TAB_INDEX   = 91,
   STYLE       = 92,
-  TRANSITION  = 93,
   STATES      = 94,
+  CURSOR      = 95,
+
+  // Accessibility and actions (100-109)
+  ROLE        = 100,
+  NAME        = 101,
+  DESCRIPTION = 102,
+  ACTION      = 103,
+  TOGGLE      = 104,
+  COLLECTION  = 105,
+  RANGE       = 106,
 }
 
 /** Property keys for PatchOp serialization. */
@@ -203,11 +221,9 @@ export const NODE_KEY_TO_PROP: Record<number, string> = {
   [NodeKey.ALIGN]: 'align',
   [NodeKey.GAP]: 'gap',
   [NodeKey.PADDING]: 'padding',
-  [NodeKey.MARGIN]: 'margin',
   [NodeKey.BORDER]: 'border',
   [NodeKey.BORDER_RADIUS]: 'borderRadius',
   [NodeKey.BACKGROUND]: 'background',
-  [NodeKey.OPACITY]: 'opacity',
   [NodeKey.SHADOW]: 'shadow',
   [NodeKey.WIDTH]: 'width',
   [NodeKey.HEIGHT]: 'height',
@@ -217,7 +233,6 @@ export const NODE_KEY_TO_PROP: Record<number, string> = {
   [NodeKey.MAX_WIDTH]: 'maxWidth',
   [NodeKey.MAX_HEIGHT]: 'maxHeight',
   [NodeKey.CONTENT]: 'content',
-  [NodeKey.FONT_FAMILY]: 'fontFamily',
   [NodeKey.SIZE]: 'size',
   [NodeKey.WEIGHT]: 'weight',
   [NodeKey.COLOR]: 'color',
@@ -225,24 +240,36 @@ export const NODE_KEY_TO_PROP: Record<number, string> = {
   [NodeKey.TEXT_ALIGN]: 'textAlign',
   [NodeKey.ITALIC]: 'italic',
   [NodeKey.RUNS]: 'runs',
-  [NodeKey.VIRTUAL_HEIGHT]: 'virtualHeight',
-  [NodeKey.VIRTUAL_WIDTH]: 'virtualWidth',
   [NodeKey.SCROLL_TOP]: 'scrollTop',
   [NodeKey.SCROLL_LEFT]: 'scrollLeft',
   [NodeKey.SCHEMA]: 'schema',
   [NodeKey.VALUE]: 'value',
   [NodeKey.PLACEHOLDER]: 'placeholder',
   [NodeKey.MULTILINE]: 'multiline',
-  [NodeKey.DISABLED]: 'disabled',
-  [NodeKey.DATA]: 'data',
-  [NodeKey.FORMAT]: 'format',
-  [NodeKey.ALT_TEXT]: 'altText',
-  [NodeKey.MODE]: 'mode',
   [NodeKey.INTERACTIVE]: 'interactive',
   [NodeKey.TAB_INDEX]: 'tabIndex',
   [NodeKey.STYLE]: 'style',
-  [NodeKey.TRANSITION]: 'transition',
   [NodeKey.STATES]: 'states',
+  [NodeKey.RULES]: 'rules',
+  [NodeKey.FACE]: 'face',
+  [NodeKey.TEXT_OVERFLOW]: 'textOverflow',
+  [NodeKey.MIN_TEXT_SIZE]: 'minTextSize',
+  [NodeKey.LINE_HEIGHT]: 'lineHeight',
+  [NodeKey.CONTENT_SIZE]: 'contentSize',
+  [NodeKey.INPUT_MODE]: 'inputMode',
+  [NodeKey.MAX_LENGTH]: 'maxLength',
+  [NodeKey.SECRET]: 'secret',
+  [NodeKey.PRESERVE_FOCUS]: 'preserveFocus',
+  [NodeKey.CURSOR]: 'cursor',
+  [NodeKey.PICTURE]: 'picture',
+  [NodeKey.FIT]: 'fit',
+  [NodeKey.ROLE]: 'role',
+  [NodeKey.NAME]: 'name',
+  [NodeKey.DESCRIPTION]: 'description',
+  [NodeKey.ACTION]: 'action',
+  [NodeKey.TOGGLE]: 'toggle',
+  [NodeKey.COLLECTION]: 'collection',
+  [NodeKey.RANGE]: 'range',
 };
 
 /** Reverse mapping: property name → NodeKey integer. */

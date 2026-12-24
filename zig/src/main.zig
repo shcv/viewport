@@ -17,6 +17,7 @@ pub const types = @import("core/types.zig");
 pub const wire = @import("core/wire.zig");
 pub const cbor = @import("core/cbor.zig");
 pub const encoding = @import("core/encoding.zig");
+pub const props = @import("core/props.zig");
 pub const tree = @import("core/tree.zig");
 pub const text_projection = @import("core/text_projection.zig");
 pub const text_runs = @import("core/text_runs.zig");

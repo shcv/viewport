@@ -74,3 +74,8 @@ export function hardLineOffsets(text: string): LineOffset[] {
   }
   return lines;
 }
+
+/** For renderers with only two weights. */
+export function isBold(weight: number | undefined): boolean {
+  return (weight ?? 400) >= 600;
+}

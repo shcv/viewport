@@ -34,7 +34,8 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
-import { textOf, sliceRuns, hardLineOffsets } from '../../core/text-runs.js';
+import { borderSides } from '../../core/layout.js';
+import { textOf, sliceRuns, hardLineOffsets, isBold } from '../../core/text-runs.js';
 import { ViewerCore } from '../viewer-core.js';
 import { parseColor as parseColorFull, colorToSrgb, srgbToColor, formatColor } from '../../core/color.js';
 
@@ -424,7 +425,7 @@ export class AnsiViewer implements ViewerBackend {
 
       case 'canvas':
       case 'image': {
-        const alt = node.props.altText ?? (node.type === 'canvas' ? '[canvas]' : '[image]');
+        const alt = node.props.name ?? (node.type === 'canvas' ? '[canvas]' : '[image]');
         buf.writeString(rect.x, rect.y, alt.slice(0, rect.w), bgStyle + DIM);
         break;
       }
@@ -458,8 +459,8 @@ export class AnsiViewer implements ViewerBackend {
     const weight = run.weight ?? node.props.weight;
     const italic = run.italic ?? node.props.italic;
     const decoration = run.decoration ?? node.props.decoration;
-    if (weight === 'bold') style += BOLD;
-    else if (weight === 'light') style += DIM;
+    if (isBold(weight)) style += BOLD;
+    else if ((weight ?? 400) < 400) style += DIM;
     if (italic) style += ITALIC;
     if (decoration === 'underline') style += UNDERLINE;
     else if (decoration === 'strikethrough') style += STRIKETHROUGH;
@@ -480,7 +481,7 @@ export class AnsiViewer implements ViewerBackend {
     bgStyle = '',
     bgColor: string | null = null,
   ): void {
-    const hasBorder = !!node.props.border;
+    const hasBorder = Object.values(borderSides(node.props.border)).some((w) => w > 0);
     let innerRect = { ...rect };
 
     if (hasBorder) {
@@ -567,8 +568,8 @@ export class AnsiViewer implements ViewerBackend {
     let style = '';
     const props = node.props;
 
-    if (props.weight === 'bold') style += BOLD;
-    else if (props.weight === 'light') style += DIM;
+    if (isBold(props.weight)) style += BOLD;
+    else if ((props.weight ?? 400) < 400) style += DIM;
     if (props.italic) style += ITALIC;
     if (props.decoration === 'underline') style += UNDERLINE;
     else if (props.decoration === 'strikethrough') style += STRIKETHROUGH;

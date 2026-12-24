@@ -26,6 +26,7 @@
 
 import type { ComputedLayout, RenderNode } from '../../core/types.js';
 import { scaleFor, textWidth, LINE_HEIGHT, ADVANCE } from './font.js';
+import { borderSides } from '../../core/layout.js';
 import { textOf } from '../../core/text-runs.js';
 
 export const SEPARATOR_HEIGHT = 5;
@@ -135,12 +136,13 @@ function insetsOf(node: RenderNode): Insets {
   else if (Array.isArray(p) && p.length === 2) pad = { top: p[0], right: p[1], bottom: p[0], left: p[1] };
   else if (Array.isArray(p) && p.length === 4) pad = { top: p[0], right: p[1], bottom: p[2], left: p[3] };
 
-  const bw = node.props.border ? Math.max(1, Math.round(node.props.border.width ?? 1)) : 0;
+  const lines = borderSides(node.props.border);
+  const px = (w: number) => (w > 0 ? Math.max(1, Math.round(w)) : 0);
   return {
-    top: pad.top + bw,
-    right: pad.right + bw,
-    bottom: pad.bottom + bw,
-    left: pad.left + bw,
+    top: pad.top + px(lines.top),
+    right: pad.right + px(lines.right),
+    bottom: pad.bottom + px(lines.bottom),
+    left: pad.left + px(lines.left),
   };
 }
 

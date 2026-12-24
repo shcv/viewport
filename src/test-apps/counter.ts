@@ -40,9 +40,9 @@ export const counterApp = defineApp({
     // Build initial tree
     conn.setTree(
       column({ id: ID.ROOT, padding: 16, gap: 12 }, [
-        text({ id: ID.TITLE, content: 'Counter', weight: 'bold', size: 20 }),
+        text({ id: ID.TITLE, content: 'Counter', weight: 700, size: 20 }),
 
-        text({ id: ID.DISPLAY, content: `Count: ${count}`, size: 16, fontFamily: 'monospace' }),
+        text({ id: ID.DISPLAY, content: `Count: ${count}`, size: 16, face: 'mono' }),
 
         row({ id: ID.CONTROLS, gap: 8 }, [
           clickable({

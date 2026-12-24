@@ -160,7 +160,7 @@ export function statusBoardApp(services: Service[] = DEMO_SERVICES): AppFactory 
               text({
                 id: DETAIL_NAME,
                 content: services[current].name,
-                weight: 'bold',
+                weight: 700,
                 color: TokenSlot.TEXT_PRIMARY,
               }),
               text({

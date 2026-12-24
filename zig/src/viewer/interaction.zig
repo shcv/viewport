@@ -49,7 +49,7 @@ pub fn hasState(node: *const Node, state: []const u8) bool {
 }
 
 pub fn disabled(node: *const Node) bool {
-    return (node.props.disabled orelse false) or hasState(node, "disabled");
+    return hasState(node, "disabled");
 }
 
 pub fn focusable(node: *const Node) bool {

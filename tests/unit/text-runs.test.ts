@@ -23,7 +23,7 @@ import { createAnsiViewer } from '../../src/viewer/ansi/index.js';
 
 const SAMPLE_RUNS: TextRun[] = [
   { text: 'removed ', color: '#ff0000' },
-  { text: 'added', color: '#00aa00', weight: 'bold' },
+  { text: 'added', color: '#00aa00', weight: 700 },
 ];
 
 // ── core/text-runs.ts ───────────────────────────────────────────────

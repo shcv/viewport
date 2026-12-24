@@ -12,14 +12,13 @@
  * - align-items: start | end | center | stretch
  * - gap
  * - padding (uniform, 2-value, 4-value)
- * - margin (uniform, 2-value, 4-value)
  * - width, height (fixed px or percentage string)
  * - flex grow
  * - min/max width/height constraints
  * - wrap (basic)
  */
 
-import type { RenderNode, RenderTree, ComputedLayout, NodeProps } from './types.js';
+import type { RenderNode, RenderTree, ComputedLayout, NodeProps, BorderStyle, Spacing } from './types.js';
 import { textOf } from './text-runs.js';
 
 export interface LayoutConstraints {
@@ -80,14 +79,11 @@ function layoutNode(
   if (props.minHeight !== undefined) height = Math.max(height, props.minHeight);
   if (props.maxHeight !== undefined) height = Math.min(height, props.maxHeight);
 
-  // Apply margin
-  const margin = resolveSpacing(props.margin);
-
   const layout: ComputedLayout = {
-    x: bounds.x + margin.left,
-    y: bounds.y + margin.top,
-    width: Math.max(0, width - margin.left - margin.right),
-    height: Math.max(0, height - margin.top - margin.bottom),
+    x: bounds.x,
+    y: bounds.y,
+    width: Math.max(0, width),
+    height: Math.max(0, height),
   };
 
   node.computedLayout = layout;
@@ -137,16 +133,12 @@ function layoutChildren(
       ? resolveSize(cProps.height, contentH, viewportWidth)
       : resolveSize(cProps.width, contentW, viewportWidth);
     const flexGrow = cProps.flex ?? 0;
-    const cMargin = resolveSpacing(cProps.margin);
-    const mainMargin = isRow ? cMargin.left + cMargin.right : cMargin.top + cMargin.bottom;
 
     return {
       child,
       fixedMain,
       fixedCross,
       flexGrow,
-      margin: cMargin,
-      mainMargin,
       allocatedMain: 0,
       allocatedCross: 0,
     };
@@ -159,15 +151,14 @@ function layoutChildren(
 
   for (const info of childInfos) {
     if (info.fixedMain !== null) {
-      fixedTotal += info.fixedMain + info.mainMargin;
+      fixedTotal += info.fixedMain;
       info.allocatedMain = info.fixedMain;
     } else if (info.flexGrow > 0) {
       totalFlex += info.flexGrow;
-      fixedTotal += info.mainMargin;
     } else {
       // No fixed size, no flex: give a default based on content
       const defaultSize = estimateContentSize(info.child, isRow, contentW, contentH);
-      fixedTotal += defaultSize + info.mainMargin;
+      fixedTotal += defaultSize;
       info.allocatedMain = defaultSize;
     }
   }
@@ -196,21 +187,15 @@ function layoutChildren(
 
   // Cross-axis allocation
   for (const info of childInfos) {
-    const crossMargin = isRow
-      ? info.margin.top + info.margin.bottom
-      : info.margin.left + info.margin.right;
-
     if (info.fixedCross !== null) {
       info.allocatedCross = info.fixedCross;
-    } else if (align === 'stretch') {
-      info.allocatedCross = Math.max(0, crossSize - crossMargin);
     } else {
-      info.allocatedCross = Math.max(0, crossSize - crossMargin);
+      info.allocatedCross = crossSize;
     }
   }
 
   // Determine total used main-axis space for justify
-  const totalUsed = childInfos.reduce((sum, info) => sum + info.allocatedMain + info.mainMargin, 0) + totalGap;
+  const totalUsed = childInfos.reduce((sum, info) => sum + info.allocatedMain, 0) + totalGap;
   const freeSpace = Math.max(0, mainSize - totalUsed);
 
   // Compute starting position based on justify-content
@@ -250,9 +235,6 @@ function layoutChildren(
   for (let i = 0; i < childInfos.length; i++) {
     const info = childInfos[i];
 
-    const mainOffset = isRow ? info.margin.left : info.margin.top;
-    const crossOffset = isRow ? info.margin.top : info.margin.left;
-
     // Cross-axis alignment
     let crossPos = isRow ? contentY : contentX;
     const crossAvail = crossSize;
@@ -260,38 +242,36 @@ function layoutChildren(
 
     switch (align) {
       case 'end':
-        crossPos += crossAvail - childCross - crossOffset;
+        crossPos += crossAvail - childCross;
         break;
       case 'center':
         crossPos += (crossAvail - childCross) / 2;
         break;
       case 'baseline': // treat as start for simplicity
       case 'start':
-        crossPos += crossOffset;
         break;
       case 'stretch':
       default:
-        crossPos += crossOffset;
         break;
     }
 
     const childBounds: ComputedLayout = isRow
       ? {
-          x: mainPos + mainOffset,
+          x: mainPos,
           y: crossPos,
           width: info.allocatedMain,
           height: info.allocatedCross,
         }
       : {
           x: crossPos,
-          y: mainPos + mainOffset,
+          y: mainPos,
           width: info.allocatedCross,
           height: info.allocatedMain,
         };
 
     layoutNode(info.child, childBounds, layouts, viewportWidth);
 
-    mainPos += info.allocatedMain + info.mainMargin + (i < childInfos.length - 1 ? itemGap : 0);
+    mainPos += info.allocatedMain + (i < childInfos.length - 1 ? itemGap : 0);
   }
 }
 
@@ -320,14 +300,14 @@ function resolveSize(
   return null;
 }
 
-interface Spacing {
+export interface Sides {
   top: number;
   right: number;
   bottom: number;
   left: number;
 }
 
-function resolveSpacing(val: number | [number, number] | [number, number, number, number] | undefined): Spacing {
+export function resolveSpacing(val: Spacing | undefined): Sides {
   if (val === undefined) return { top: 0, right: 0, bottom: 0, left: 0 };
   if (typeof val === 'number') return { top: val, right: val, bottom: val, left: val };
   if (Array.isArray(val)) {
@@ -335,6 +315,32 @@ function resolveSpacing(val: number | [number, number] | [number, number, number
     if (val.length === 4) return { top: val[0], right: val[1], bottom: val[2], left: val[3] };
   }
   return { top: 0, right: 0, bottom: 0, left: 0 };
+}
+
+/** Line widths of a border; one with no width has lines of 1. */
+export function borderSides(border: BorderStyle | undefined): Sides {
+  return resolveSpacing(border ? (border.width ?? 1) : 0);
+}
+
+/** The width when all sides have the same one, else null. */
+export function evenBorder(s: Sides): number | null {
+  return s.top === s.right && s.top === s.bottom && s.top === s.left ? s.top : null;
+}
+
+/** The lines of a border whose sides differ: x, y, width, height. */
+export function borderLines(s: Sides, r: ComputedLayout): [number, number, number, number][] {
+  const top = Math.min(s.top, r.height);
+  const bottom = Math.min(s.bottom, r.height - top);
+  const right = Math.min(s.right, r.width);
+  const left = Math.min(s.left, r.width - right);
+  const inner = r.height - top - bottom;
+  const lines: [number, number, number, number][] = [
+    [r.x, r.y, r.width, top],
+    [r.x + r.width - right, r.y + top, right, inner],
+    [r.x, r.y + r.height - bottom, r.width, bottom],
+    [r.x, r.y + top, left, inner],
+  ];
+  return lines.filter(([, , w, h]) => w > 0 && h > 0);
 }
 
 function estimateContentSize(node: RenderNode, isMainRow: boolean, parentW: number, parentH: number): number {

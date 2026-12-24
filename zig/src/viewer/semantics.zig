@@ -114,7 +114,7 @@ fn roleFor(n: *const Node) ?types.Role {
     if (n.props.role) |role| return role;
     if (n.node_type == .input) return .textbox;
     if (n.props.interactive == .clickable) return .button;
-    if (n.node_type == .canvas or (n.node_type == .image and n.extra.alt_text != null)) return .img;
+    if (n.node_type == .canvas or (n.node_type == .image and n.props.name != null)) return .img;
     return null;
 }
 
@@ -123,14 +123,14 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
     const suppressed = disabled or interaction.disabled(n);
     if (roleFor(n)) |role| {
         const p = &n.props;
-        const label = p.name orelse n.extra.alt_text orelse n.extra.text_alt orelse firstText(n) orelse p.placeholder orelse "";
+        const label = p.name orelse n.extra.text_alt orelse firstText(n) orelse p.placeholder orelse "";
         try out.append(a, .{
             .id = n.id,
             .parent = ancestor,
             .role = role,
             .collection = n.extra.collection,
             .activatable = p.interactive == .clickable,
-            .surface = p.surface orelse false,
+            .surface = n.node_type == .canvas,
             .name = label,
             .description = p.description,
             .value = p.value,
@@ -155,7 +155,7 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
         }
     }
     for (n.children.items) |child| {
-        if (n.props.surface == true and child.id == 0) continue;
+        if (n.node_type == .canvas and child.id == 0) continue;
         try visit(a, child, parent, suppressed, out);
     }
 }
@@ -166,11 +166,26 @@ test "encoded items hold what the plain JSON does, and the hash follows any chan
     defer arena.deinit();
     const a = arena.allocator();
     var item: Item = .{
-        .id = 7, .parent = 3, .role = .slider, .collection = .{ .rows = 4, .sort = .ascending }, .activatable = true,
-        .name = "Say \"hi\"\n\\ に", .description = null, .value = "8' 0\"", .action = "go",
-        .bounds = .{ .x = -3, .y = 0.1, .width = 80, .height = 32.5 }, .tab_index = -1, .disabled = false,
-        .invalid = true, .checked = false, .selected = false, .toggle = false, .expanded = true, .read_only = false,
-        .multiline = false, .range = .{ .min = 0, .max = 1, .step = 0.1, .value = 0.5 },
+        .id = 7,
+        .parent = 3,
+        .role = .slider,
+        .collection = .{ .rows = 4, .sort = .ascending },
+        .activatable = true,
+        .name = "Say \"hi\"\n\\ に",
+        .description = null,
+        .value = "8' 0\"",
+        .action = "go",
+        .bounds = .{ .x = -3, .y = 0.1, .width = 80, .height = 32.5 },
+        .tab_index = -1,
+        .disabled = false,
+        .invalid = true,
+        .checked = false,
+        .selected = false,
+        .toggle = false,
+        .expanded = true,
+        .read_only = false,
+        .multiline = false,
+        .range = .{ .min = 0, .max = 1, .step = 0.1, .value = 0.5 },
     };
     const Json = std.json.Value;
     const before = try std.json.parseFromSliceLeaky(Json, a, try encode(a, &.{ item, item }), .{});

@@ -93,6 +93,7 @@ const types = @import("../core/types.zig");
 
 const VNode = types.VNode;
 const NodeProps = types.NodeProps;
+const props_mod = @import("../core/props.zig");
 const PatchOp = types.PatchOp;
 const SlotValue = types.SlotValue;
 const SchemaColumn = types.SchemaColumn;
@@ -145,53 +146,7 @@ fn cloneTextRuns(arena: Allocator, runs: []const types.TextRun) Allocator.Error!
 }
 
 fn cloneNodeProps(arena: Allocator, props: NodeProps) Allocator.Error!NodeProps {
-    var out = props;
-    out.padding = props.padding;
-    out.margin = props.margin;
-    if (props.border) |b| {
-        out.border = .{
-            .width = b.width,
-            .color = try cloneColor(arena, b.color),
-            .style = b.style,
-        };
-    }
-    out.background = try cloneColor(arena, props.background);
-    if (props.shadow) |s| {
-        out.shadow = .{
-            .x = s.x,
-            .y = s.y,
-            .blur = s.blur,
-            .color = try cloneString(arena, s.color),
-        };
-    }
-    if (props.width) |w| {
-        out.width = switch (w) {
-            .number => w,
-            .string => |s| .{ .string = try cloneString(arena, s) },
-        };
-    }
-    if (props.height) |h| {
-        out.height = switch (h) {
-            .number => h,
-            .string => |s| .{ .string = try cloneString(arena, s) },
-        };
-    }
-    out.content = try cloneOptString(arena, props.content);
-    out.name = try cloneOptString(arena, props.name);
-    out.description = try cloneOptString(arena, props.description);
-    out.action = try cloneOptString(arena, props.action);
-    out.face = try cloneOptString(arena, props.face);
-    if (props.size_rules) |rules| out.size_rules = try arena.dupe(types.SizeRule, rules);
-    if (props.height_rules) |rules| out.height_rules = try arena.dupe(types.SizeRule, rules);
-    out.color = try cloneColor(arena, props.color);
-    if (props.runs) |runs| out.runs = try cloneTextRuns(arena, runs);
-    out.value = try cloneOptString(arena, props.value);
-    out.placeholder = try cloneOptString(arena, props.placeholder);
-    out.data = try cloneOptString(arena, props.data);
-    out.alt_text = try cloneOptString(arena, props.alt_text);
-    out.text_alt = try cloneOptString(arena, props.text_alt);
-    if (props.states) |states| out.states = try cloneStringSlice(arena, states);
-    return out;
+    return props_mod.clone(arena, props);
 }
 
 /// Deep-clone a VNode tree into `arena`. Recursive — depth is bounded by
@@ -206,7 +161,6 @@ fn cloneVNode(arena: Allocator, node: VNode) Allocator.Error!VNode {
         .node_type = node.node_type,
         .props = try cloneNodeProps(arena, node.props),
         .children = children,
-        .text_alt = try cloneOptString(arena, node.text_alt),
     };
 }
 

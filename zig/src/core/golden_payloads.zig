@@ -33,6 +33,7 @@ const types = @import("types.zig");
 const expr_mod = @import("expr.zig");
 const cbor = @import("cbor.zig");
 const encoding = @import("encoding.zig");
+const props_mod = @import("props.zig");
 const golden_paths = @import("golden_paths");
 
 const JsonValue = std.json.Value;
@@ -79,14 +80,6 @@ fn hexAlloc(allocator: Allocator, hex: []const u8) ![]u8 {
 
 fn obj(v: JsonValue) std.json.ObjectMap {
     return v.object;
-}
-
-fn getColor(o: std.json.ObjectMap, key: []const u8) ?types.ColorRef {
-    return switch (o.get(key) orelse return null) {
-        .string => |c| .{ .literal = c },
-        .integer => |slot| .{ .slot = @intCast(slot) },
-        else => null,
-    };
 }
 
 fn getStr(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -242,106 +235,51 @@ fn jsonToSlotValue(a: Allocator, v: JsonValue) !types.SlotValue {
     return .{ .cell = try jsonToCellValue(a, o.get("value").?) };
 }
 
-fn jsonToDirection(s: []const u8) ?types.Direction {
-    if (std.mem.eql(u8, s, "row")) return .row;
-    if (std.mem.eql(u8, s, "column")) return .column;
-    return null;
-}
-
-fn jsonToBorderStyle(s: []const u8) ?types.BorderStyleType {
-    if (std.mem.eql(u8, s, "solid")) return .solid;
-    if (std.mem.eql(u8, s, "dashed")) return .dashed;
-    if (std.mem.eql(u8, s, "dotted")) return .dotted;
-    if (std.mem.eql(u8, s, "none")) return .none;
-    return null;
-}
-
-fn jsonToFontWeight(s: []const u8) ?types.FontWeight {
-    if (std.mem.eql(u8, s, "bold")) return .bold;
-    if (std.mem.eql(u8, s, "light")) return .light;
-    if (std.mem.eql(u8, s, "normal")) return .normal;
-    return null;
-}
-
-fn jsonToTextDecoration(s: []const u8) ?types.TextDecoration {
-    if (std.mem.eql(u8, s, "underline")) return .underline;
-    if (std.mem.eql(u8, s, "strikethrough")) return .strikethrough;
-    if (std.mem.eql(u8, s, "none")) return .none;
-    return null;
-}
-
-fn jsonToSpacing(v: JsonValue) types.Spacing {
-    return switch (v) {
-        .integer, .float => .{ .uniform = @floatCast(getF64(v)) },
-        .array => |arr| blk: {
-            if (arr.items.len == 2) {
-                break :blk .{ .axis = .{ @floatCast(getF64(arr.items[0])), @floatCast(getF64(arr.items[1])) } };
-            }
-            break :blk .{ .sides = .{ @floatCast(getF64(arr.items[0])), @floatCast(getF64(arr.items[1])), @floatCast(getF64(arr.items[2])), @floatCast(getF64(arr.items[3])) } };
-        },
-        else => unreachable,
-    };
-}
-
-fn jsonToTextRun(v: JsonValue) types.TextRun {
-    const o = obj(v);
-    var r = types.TextRun{ .text = o.get("text").?.string };
-    r.color = getColor(o, "color");
-    if (getStr(o, "weight")) |w| r.weight = jsonToFontWeight(w);
-    if (o.get("italic")) |it| r.italic = it.bool;
-    if (getStr(o, "decoration")) |d| r.decoration = jsonToTextDecoration(d);
-    return r;
-}
-
+/// The JSON has the TypeScript names: `borderRadius`, and values as on the wire.
 fn jsonToNodeProps(a: Allocator, v: JsonValue) !types.NodeProps {
     var props = types.NodeProps{};
-    const o = obj(v);
-
-    if (getStr(o, "direction")) |s| props.direction = jsonToDirection(s);
-    if (o.get("gap")) |g| props.gap = @floatCast(getF64(g));
-    if (o.get("padding")) |p| props.padding = jsonToSpacing(p);
-    if (o.get("margin")) |m| props.margin = jsonToSpacing(m);
-    if (o.get("border")) |bv| {
-        const bo = obj(bv);
-        var b = types.BorderStyle{};
-        if (bo.get("width")) |w| b.width = @floatCast(getF64(w));
-        b.color = getColor(bo, "color");
-        if (getStr(bo, "style")) |s| b.style = jsonToBorderStyle(s);
-        props.border = b;
-    }
-    if (o.get("borderRadius")) |br| props.border_radius = @floatCast(getF64(br));
-    props.background = getColor(o, "background");
-    if (o.get("opacity")) |op| props.opacity = @floatCast(getF64(op));
-    if (o.get("shadow")) |sv| {
-        const so = obj(sv);
-        props.shadow = .{
-            .x = @floatCast(getF64(so.get("x").?)),
-            .y = @floatCast(getF64(so.get("y").?)),
-            .blur = @floatCast(getF64(so.get("blur").?)),
-            .color = so.get("color").?.string,
-        };
-    }
-    if (getStr(o, "content")) |c| props.content = c;
-    if (o.get("runs")) |runs_json| {
-        const arr = runs_json.array;
-        const runs = try a.alloc(types.TextRun, arr.items.len);
-        for (arr.items, 0..) |rv, i| runs[i] = jsonToTextRun(rv);
-        props.runs = runs;
-    }
-    props.color = getColor(o, "color");
-    if (o.get("states")) |states_json| {
-        const arr = states_json.array;
-        const states = try a.alloc([]const u8, arr.items.len);
-        for (arr.items, 0..) |sv, i| states[i] = sv.string;
-        props.states = states;
+    var it = obj(v).iterator();
+    next: while (it.next()) |entry| {
+        inline for (comptime std.meta.fieldNames(types.NodeProps)) |name| {
+            if (comptime std.mem.eql(u8, name, "unknown_props")) continue;
+            if (std.mem.eql(u8, entry.key_ptr.*, props_mod.camel(name))) {
+                const T = @typeInfo(@FieldType(types.NodeProps, name)).optional.child;
+                @field(props, name) = try props_mod.fromValue(a, T, try jsonToCbor(a, entry.value_ptr.*));
+                continue :next;
+            }
+        }
+        std.debug.print("unknown property in the corpus: {s}\n", .{entry.key_ptr.*});
+        return error.UnknownProperty;
     }
     return props;
+}
+
+fn jsonToCbor(a: Allocator, v: JsonValue) !cbor.Value {
+    return switch (v) {
+        .null => .null_val,
+        .bool => |b| .{ .boolean = b },
+        .integer => |n| cbor.Value.int(n),
+        .float => |n| cbor.Value.num(n),
+        .string => |s| .{ .string = s },
+        .array => |list| out: {
+            const items = try a.alloc(cbor.Value, list.items.len);
+            for (items, list.items) |*to, x| to.* = try jsonToCbor(a, x);
+            break :out .{ .array = items };
+        },
+        .object => |o| out: {
+            const items = try a.alloc(cbor.Entry, o.count());
+            for (items, o.keys(), o.values()) |*to, key, x| to.* = .{ .key = .{ .str = key }, .value = try jsonToCbor(a, x) };
+            break :out .{ .map = items };
+        },
+        else => error.UnknownProperty,
+    };
 }
 
 fn jsonToVNode(a: Allocator, v: JsonValue) !types.VNode {
     const o = obj(v);
     const node_type = types.NodeType.fromString(o.get("type").?.string).?;
-    const props = try jsonToNodeProps(a, o.get("props") orelse JsonValue{ .object = .empty });
+    var props = try jsonToNodeProps(a, o.get("props") orelse JsonValue{ .object = .empty });
+    if (o.get("textAlt")) |ta| props.text_alt = ta.string;
 
     var children: []types.VNode = &.{};
     if (o.get("children")) |children_json| {
@@ -356,7 +294,6 @@ fn jsonToVNode(a: Allocator, v: JsonValue) !types.VNode {
         .node_type = node_type,
         .props = props,
         .children = children,
-        .text_alt = if (o.get("textAlt")) |ta| ta.string else null,
     };
 }
 
@@ -484,17 +421,6 @@ test "golden payload vectors: encode matches, decode->re-encode round-trips" {
 
         const expected = try hexAlloc(arena, v.cbor);
 
-        // "tree-nested-styled" has a documented, narrow exception: its
-        // `opacity: 0.9` is JS-f64-precision on the wire, but
-        // types.NodeProps.opacity is `?f32` (a pre-existing field type,
-        // not introduced by this codec) — 0.9 has no exact f32
-        // representation, so it round-trips through this codec as the
-        // *float32 approximation* of 0.9 (still cborg-canonical: smallest
-        // width that round-trips the *f32* value exactly), not the golden
-        // vector's f64 literal. See the dedicated test below, which pins
-        // down that this is the only field affected and quantifies the
-        // (sub-ULP-at-f32-precision) discrepancy.
-        const has_f32_precision_exception = std.mem.eql(u8, v.name, "tree-nested-styled");
         // "subscribe-with-policy" has the documented coalesce exception:
         // `types.CellSubscription.coalesce` is a plain `CoalesceMode` (not
         // optional — see encoding.zig's coalesceToString comment), so this
@@ -506,7 +432,7 @@ test "golden payload vectors: encode matches, decode->re-encode round-trips" {
         // (a) JSON -> WireMessage -> encode must match the golden bytes.
         const built = try jsonToWireMessage(arena, v.message);
         const encoded = try encoding.encodeMessage(arena, built);
-        if (!has_f32_precision_exception and !has_coalesce_exception) {
+        if (!has_coalesce_exception) {
             std.testing.expectEqualSlices(u8, expected, encoded) catch |err| {
                 std.debug.print("vector '{s}': encode mismatch\n  expected: {x}\n  actual:   {x}\n", .{ v.name, expected, encoded });
                 return err;
@@ -514,8 +440,8 @@ test "golden payload vectors: encode matches, decode->re-encode round-trips" {
         }
 
         // (b) decode(golden bytes) -> re-encode. Byte-exact for every
-        // vector except the two documented exceptions above.
-        if (has_coalesce_exception or has_f32_precision_exception) continue;
+        // vector except the exception above.
+        if (has_coalesce_exception) continue;
 
         const decoded = try encoding.decodeMessage(arena, expected);
         const reencoded = try encoding.encodeMessage(arena, decoded);
@@ -524,50 +450,6 @@ test "golden payload vectors: encode matches, decode->re-encode round-trips" {
             return err;
         };
     }
-}
-
-test "tree-nested-styled: opacity f32-precision is the only byte discrepancy" {
-    const allocator = std.testing.allocator;
-    const parsed = try readCorpus(allocator);
-    defer parsed.deinit();
-
-    var target: ?PayloadVector = null;
-    for (parsed.value.vectors) |v| {
-        if (std.mem.eql(u8, v.name, "tree-nested-styled")) target = v;
-    }
-    const v = target.?;
-
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const expected = try hexAlloc(arena, v.cbor);
-    const built = try jsonToWireMessage(arena, v.message);
-    const encoded = try encoding.encodeMessage(arena, built);
-
-    // Same length would require the f64-width encoding cborg chose (9
-    // bytes) vs. this codec's f32-width encoding (5 bytes) for the same
-    // field, so lengths necessarily differ by exactly 4.
-    try std.testing.expectEqual(expected.len, encoded.len + 4);
-
-    // Byte-for-byte identical everywhere except the opacity field's value
-    // bytes: find the single differing region and confirm it's bounded
-    // (one CBOR float token) and everything before/after matches.
-    var first_diff: usize = 0;
-    while (first_diff < encoded.len and expected[first_diff] == encoded[first_diff]) : (first_diff += 1) {}
-    try std.testing.expect(first_diff > 0 and first_diff < expected.len);
-
-    // Confirm the byte right before the divergence is the opacity NodeKey
-    // (28 -> CBOR `0x18 0x1c`), and the decoded opacity value is the
-    // documented f32-precision approximation of 0.9, not exactly 0.9.
-    try std.testing.expectEqual(@as(u8, 0x1c), expected[first_diff - 1]);
-    const decoded = try encoding.decodeMessage(arena, expected);
-    const root = decoded.tree.root;
-    const box_child = root.children[1]; // the styled box with opacity: 0.9
-    const opacity: f32 = box_child.props.opacity.?;
-    const opacity_as_f64: f64 = opacity;
-    try std.testing.expect(opacity_as_f64 != 0.9); // f32 cannot hold 0.9 exactly
-    try std.testing.expectApproxEqAbs(@as(f64, 0.9), opacity_as_f64, 1e-6);
 }
 
 test "subscribe-with-policy: decode preserves semantics; coalesce round-trip is the one documented exception" {

@@ -108,7 +108,7 @@ pub const Dropdown = struct {
             .padding = .{ .uniform = 4 },
             .border_radius = 8,
             .background = .token(Token.surface_raised),
-            .border = .{ .width = 1, .color = .token(Token.border) },
+            .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.border) },
         }, .children = children };
     }
 };

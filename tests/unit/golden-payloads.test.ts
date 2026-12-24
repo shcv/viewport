@@ -93,7 +93,7 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
     roundTrip({
       type: MessageType.DEFINE,
       slot: 5,
-      value: { kind: 'style', color: '#e0e0e0', weight: 'bold', nested: { a: 1, b: [1, 2] } } as any,
+      value: { kind: 'style', color: '#e0e0e0', weight: 700, nested: { a: 1, b: [1, 2] } } as any,
     });
   });
 
@@ -104,17 +104,16 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
         id: 1,
         type: 'box',
         props: {
-          border: { width: 2, color: '#000', style: 'dashed' },
+          border: { width: 2, color: '#000' },
           shadow: { x: 1, y: 1, blur: 4, color: '#0008' },
           padding: [1, 2],
-          margin: 3,
         },
         children: [
           {
             id: 2,
             type: 'box',
             props: {
-              border: { width: 1, color: 0x10, style: 'solid' },
+              border: { width: 1, color: 0x10 },
             },
             children: [{ id: 3, type: 'text', props: { content: 'leaf' } }],
           },
@@ -127,7 +126,7 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
     roundTrip({
       type: MessageType.PATCH,
       ops: [
-        { target: 1, set: { border: { width: 1, color: '#fff', style: 'solid' } } },
+        { target: 1, set: { border: { width: 1, color: '#fff' } } },
         { target: 2, childrenInsert: { index: 0, node: { id: 9, type: 'text', props: { content: 'x' } } } },
         { target: 3, childrenRemove: { index: 1 } },
         { target: 4, childrenMove: { from: 0, to: 2 } },
@@ -258,7 +257,7 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
           set: {
             runs: [
               { text: 'a', color: '#f00' },
-              { text: 'b', weight: 'light', italic: true },
+              { text: 'b', weight: 300, italic: true },
             ],
           },
         },

@@ -1269,7 +1269,7 @@ test "tab order, activation and focus survive tree changes only for enabled cont
     };
     kids[2].props.tab_index = 1;
     kids[3].props.tab_index = -1;
-    kids[4].props.disabled = true;
+    kids[4].props.states = &.{"disabled"};
     try v.setTree(.{ .id = 1, .node_type = .box, .props = .{}, .children = &kids });
     try v.computeLayout(400, 300);
     try v.processMessage(.{ .subscribe = .{ .subscriptions = &.{ .{ .slot = 131 }, .{ .slot = 135 } } } });
@@ -1328,6 +1328,6 @@ test "text stays local through composition and publishes complete values only on
     v.sendInput(.{ .kind = .focus, .target = 1 });
     try v.applyPatches(&.{.{ .target = 1, .set = .{ .value = "new" } }});
     try t.expectEqualStrings("new", v.viewer_core.editor.?.current.text);
-    try v.applyPatches(&.{.{ .target = 1, .set = .{ .disabled = true } }});
+    try v.applyPatches(&.{.{ .target = 1, .set = .{ .states = &.{"disabled"} } }});
     try t.expect(v.viewer_core.editor == null and v.viewer_core.focus_node == null);
 }

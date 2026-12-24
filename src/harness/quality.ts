@@ -275,7 +275,7 @@ function checkInteractiveAccessibility(tree: RenderTree): QualityCheck {
 
     // Canvas/image should have alt text
     if (node.type === 'canvas' || node.type === 'image') {
-      if (!node.props.altText && !node.props.textAlt) {
+      if (!node.props.name && !node.props.textAlt) {
         issues.push(`${node.type} node #${node.id} has no alt text`);
       }
     }

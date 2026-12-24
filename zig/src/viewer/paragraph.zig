@@ -82,7 +82,7 @@ pub const Paragraph = struct {
 
 pub fn withRun(base: Options, run: types.TextRun) Options {
     var out = base;
-    if (run.weight) |w| out.bold = w == .bold;
+    if (run.weight) |w| out.bold = w.heavy();
     if (run.italic) |v| out.italic = v;
     return out;
 }
@@ -129,7 +129,7 @@ fn wrap(a: Allocator, stack: ?*const Stack, content: []const u8, opts: Options, 
                 return lines;
             }
             // Conservative fallback for custom engines without styled wrapping.
-            for (styled) |run| base.bold = base.bold or run.weight == .bold;
+            for (styled) |run| base.bold = base.bold or (run.weight orelse types.FontWeight.normal).heavy();
         }
     }
     return layout.wrapLines(a, stack, content, limit, base);

@@ -207,7 +207,7 @@ const Builder = struct {
         const rect = node.computed_layout orelse return;
         if (rect.width <= 0 or rect.height <= 0) return;
         if (!self.visible(node, rect, clip)) {
-            if (node.node_type == .scroll or (node.props.surface orelse false)) return;
+            if (node.node_type == .scroll or node.node_type == .canvas) return;
             for (node.children.items) |child| try self.build(child, clip);
             return;
         }
@@ -228,7 +228,11 @@ const Builder = struct {
         }
         if (node.look.border) |b| {
             const bc = if (b.color) |c| (self.ctx.resolveColorRef(c, states) orelse paint.FALLBACK_BORDER) else paint.FALLBACK_BORDER;
-            try self.pushStrokeRect(rect, b.width orelse 1, Color.from(bc), clip, radius);
+            if (b.even()) |width| {
+                if (width > 0) try self.pushStrokeRect(rect, width, Color.from(bc), clip, radius);
+            } else for (b.lines(rect.x, rect.y, rect.width, rect.height)) |l| {
+                if (l[2] > 0 and l[3] > 0) try self.scene.pushRect(.{ .x = l[0], .y = l[1], .w = l[2], .h = l[3], .color = Color.from(bc), .clip = clip });
+            }
         }
 
         switch (node.node_type) {
@@ -246,7 +250,7 @@ const Builder = struct {
             },
             .input => try self.buildInput(node, rect, clip),
             .image, .canvas => image: {
-                if (node.props.icon) |icon| {
+                if (types.Picture.builtin(node.props.picture)) |icon| {
                     const size = @min(rect.width, rect.height);
                     const side = icons.pixels(size * self.scale);
                     const key = atlas_mod.Key{ .len = 6, .style = side, .variant = @intFromEnum(icon) };
@@ -266,8 +270,8 @@ const Builder = struct {
                     });
                     break :image;
                 }
-                if (self.embedded and (node.props.surface orelse false)) break :image;
-                const alt = node.extra.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
+                if (self.embedded and node.node_type == .canvas) break :image;
+                const alt = node.props.name orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
                 try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip, 0);
                 const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
                 _ = try self.buildGlyphRun(alt, rect.x + 3, rect.y + 3, node.look.size, Color.from(paint.FALLBACK_MUTED), .{}, inner_clip);
@@ -275,7 +279,7 @@ const Builder = struct {
             .box, .scroll => {},
         }
 
-        if (node.node_type == .scroll or (node.props.surface orelse false)) {
+        if (node.node_type == .scroll or node.node_type == .canvas) {
             const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
             for (node.children.items) |child| try self.build(child, inner_clip);
         } else {

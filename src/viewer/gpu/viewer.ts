@@ -37,7 +37,7 @@ import {
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
 import { textOf } from '../../core/text-runs.js';
-import { computeLayout } from '../../core/layout.js';
+import { borderSides, computeLayout } from '../../core/layout.js';
 import { ViewerCore } from '../viewer-core.js';
 import type { GpuConfig, GpuCommand, NativeGpuBridge } from './types.js';
 
@@ -336,7 +336,8 @@ export class GpuViewer implements ViewerBackend {
             rect: {
               x, y, width, height,
               color: [0, 0, 0, 0],
-              borderWidth: node.props.border.width ?? 1,
+              // One width for now: the widest side.
+              borderWidth: Math.max(...Object.values(borderSides(node.props.border))),
               borderColor,
             },
           });

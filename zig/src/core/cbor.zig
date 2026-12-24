@@ -38,6 +38,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const CborError = error{
+    TooDeep,
     InvalidCbor,
     UnexpectedType,
     UnsupportedValue,
@@ -449,10 +450,14 @@ fn sortCompare(a: MapKey, b: MapKey) std.math.Order {
 
 // ── Decoding ─────────────────────────────────────────────────────────
 
+/// Two levels for each element inside another, so 128 of those.
+const MAX_DEPTH = 256;
+
 const Decoder = struct {
     data: []const u8,
     pos: usize = 0,
     allocator: Allocator,
+    depth: usize = 0,
 
     fn byte(self: *Decoder) CborError!u8 {
         if (self.pos >= self.data.len) return error.Truncated;
@@ -462,7 +467,7 @@ const Decoder = struct {
     }
 
     fn take(self: *Decoder, n: usize) CborError![]const u8 {
-        if (self.pos + n > self.data.len) return error.Truncated;
+        if (n > self.data.len - self.pos) return error.Truncated;
         const s = self.data[self.pos .. self.pos + n];
         self.pos += n;
         return s;
@@ -481,7 +486,18 @@ const Decoder = struct {
         };
     }
 
+    /// How many bytes or items follow. Each takes at least `size` bytes, so a
+    /// false count fails here instead of reserving memory for it.
+    fn count(self: *Decoder, ai: u8, size: usize) CborError!usize {
+        const n = try self.readArg(ai);
+        if (n > (self.data.len - self.pos) / size) return error.Truncated;
+        return @intCast(n);
+    }
+
     fn readValue(self: *Decoder) CborError!Value {
+        if (self.depth == MAX_DEPTH) return error.TooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
         const head = try self.byte();
         const major = head >> 5;
         const ai = head & 0x1f;
@@ -495,32 +511,30 @@ const Decoder = struct {
                 break :blk .{ .negint = -1 - magi };
             },
             Major.bytes => blk: {
-                const len = try self.readArg(ai);
-                const raw = try self.take(@intCast(len));
+                const raw = try self.take(try self.count(ai, 1));
                 break :blk .{ .bytes = try self.allocator.dupe(u8, raw) };
             },
             Major.string => blk: {
-                const len = try self.readArg(ai);
-                const raw = try self.take(@intCast(len));
+                const raw = try self.take(try self.count(ai, 1));
                 break :blk .{ .string = try self.allocator.dupe(u8, raw) };
             },
             Major.array => blk: {
-                const len = try self.readArg(ai);
-                const arr = try self.allocator.alloc(Value, @intCast(len));
+                const len = try self.count(ai, 1);
+                const arr = try self.allocator.alloc(Value, len);
                 var built: usize = 0;
                 errdefer {
                     for (arr[0..built]) |v| v.deinit(self.allocator);
                     self.allocator.free(arr);
                 }
-                for (0..@intCast(len)) |i| {
+                for (0..len) |i| {
                     arr[i] = try self.readValue();
                     built += 1;
                 }
                 break :blk .{ .array = arr };
             },
             Major.map => blk: {
-                const len = try self.readArg(ai);
-                const entries = try self.allocator.alloc(Entry, @intCast(len));
+                const len = try self.count(ai, 2);
+                const entries = try self.allocator.alloc(Entry, len);
                 var built: usize = 0;
                 errdefer {
                     for (entries[0..built]) |e| {
@@ -532,10 +546,10 @@ const Decoder = struct {
                     }
                     self.allocator.free(entries);
                 }
-                for (0..@intCast(len)) |i| {
+                for (0..len) |i| {
                     const key_val = try self.readValue();
                     const key: MapKey = switch (key_val) {
-                        .uint => |v| .{ .int = @intCast(v) },
+                        .uint => |v| .{ .int = std.math.cast(i64, v) orelse return error.IntegerOverflow },
                         .negint => |v| .{ .int = v },
                         .string => |s| .{ .str = s },
                         else => return error.UnsupportedValue, // protocol never uses other key kinds

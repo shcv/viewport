@@ -30,12 +30,23 @@ inline fn places(n: anytype) switch (@TypeOf(n)) {
     return if (@TypeOf(n) == types.VNode) .{ .look = &n.props, .extra = &n.props } else .{ .look = n.look, .extra = n.extra };
 }
 
-pub const Axis = enum {
+pub fn allRules(n: anytype) []const SizeRule {
+    return places(n).extra.rules orelse &.{};
+}
+
+pub const Axis = enum(u1) {
     width,
     height,
 
-    pub fn rules(axis: Axis, n: anytype) []const SizeRule {
-        return (if (axis == .width) places(n).extra.size_rules else places(n).extra.height_rules) orelse &.{};
+    /// Whether this rule is about this axis. An element's rules are one list,
+    /// and a rule is known by its place in it.
+    pub fn has(axis: Axis, rule: SizeRule) bool {
+        return @intFromEnum(axis) == @intFromEnum(rule.axis);
+    }
+
+    pub fn any(axis: Axis, n: anytype) bool {
+        for (allRules(n)) |rule| if (axis.has(rule)) return true;
+        return false;
     }
 
     pub fn fixed(axis: Axis, n: anytype) ?f32 {
@@ -159,7 +170,7 @@ fn dropKey(node: usize, rule: usize) u64 {
 }
 
 fn hasRules(node: *const RenderNode, axis: Axis) bool {
-    if (axis.rules(node).len > 0) return true;
+    if (axis.any(node)) return true;
     for (node.children.items) |child| if (hasRules(child, axis)) return true;
     return false;
 }
@@ -224,7 +235,8 @@ const Walk = struct {
                 if (to < depth) return self.abandon(depth, to);
                 unreachable; // the step to its own content is not a rule
             }
-            for (self.axis.rules(node), 0..) |rule, r| {
+            for (allRules(node), 0..) |rule, r| {
+                if (!self.axis.has(rule)) continue;
                 if (self.dropped.contains(dropKey(n, r))) continue;
                 if (!self.axis.valid(rule)) {
                     try self.dropped.put(self.arena, dropKey(n, r), {});
@@ -383,7 +395,8 @@ fn StaticGraph(comptime n: usize) type {
                 }
             } else {
                 if (g.visit(axis, cell - 1, depth + 1)) |problem| return problem;
-                for (axis.rules(node), 0..) |rule, i| {
+                for (allRules(node), 0..) |rule, i| {
+                    if (!axis.has(rule)) continue;
                     if (!axis.valid(rule)) return format("Invalid {s} rule {d} on element {d}", .{ @tagName(axis), i, node.id });
                     const target = switch (rule.source) {
                         .units => continue,
@@ -406,7 +419,7 @@ const LayoutEngine = @import("layout.zig").LayoutEngine;
 const VNode = types.VNode;
 
 fn leaf(id: u32, content: []const u8, rules: []const SizeRule) VNode {
-    return .{ .id = id, .node_type = .text, .props = .{ .content = content, .size_rules = rules }, .children = &.{} };
+    return .{ .id = id, .node_type = .text, .props = .{ .content = content, .rules = rules }, .children = &.{} };
 }
 
 const Case = struct {
@@ -574,7 +587,7 @@ test "random rules: every cell once, after everything it reads" {
         for (boxes, 0..) |*box, b| {
             const kids = try a.alloc(VNode, 3);
             for (kids, 0..) |*kid, k| kid.* = leaf(@intCast(10 * (b + 1) + k), "ab", try randomRules(a, random));
-            box.* = .{ .id = @intCast(b + 2), .node_type = .box, .props = .{ .size_rules = try randomRules(a, random) }, .children = kids };
+            box.* = .{ .id = @intCast(b + 2), .node_type = .box, .props = .{ .rules = try randomRules(a, random) }, .children = kids };
         }
         try c.set(.{ .direction = .row }, boxes);
         const plan = try Plan.build(a, c.tree.root.?) orelse continue;
@@ -590,7 +603,7 @@ test "random rules: every cell once, after everything it reads" {
             for (node.children.items) |child| {
                 try testing.expect(at[plan.index.get(child.id).? * 2 + 1].? < at[n * 2].?);
             }
-            for (node.extra.size_rules orelse &.{}, 0..) |rule, r| {
+            for (node.extra.rules orelse &.{}, 0..) |rule, r| {
                 if (plan.isDropped(n, r)) continue;
                 if (sourceCell(&plan.index, rule.source)) |source| try testing.expect(at[source].? < own);
             }
@@ -620,7 +633,7 @@ test "height follows actual text width and propagates through container padding"
         leaf(4, "a", &.{}),
     };
     kids[1].props.width = .{ .number = 10 };
-    kids[1].props.height_rules = &.{.{ .bound = .equal, .source = .{ .natural_of = 2 } }};
+    kids[1].props.rules = &.{.{ .axis = .height, .bound = .equal, .source = .{ .natural_of = 2 } }};
     try c.set(.{ .direction = .row, .@"align" = .start }, &kids);
     try testing.expectEqual(0, (try c.run(50)).len);
     try testing.expectEqual(16, tree_mod.findById(&c.tree, 4).?.computed_layout.?.height);
@@ -633,8 +646,8 @@ test "column height shortages, contradictions, loops and wrong-axis sources" {
     var c = Case.init();
     defer c.deinit();
     var kids = [_]VNode{ leaf(2, "a", &.{}), leaf(3, "b", &.{}), leaf(4, "c", &.{}) };
-    kids[0].props.height_rules = &.{.{ .source = .{ .units = 60 } }};
-    kids[1].props.height_rules = &.{.{ .source = .{ .height_of = 2 }, .scale = 0.75 }};
+    kids[0].props.rules = &.{.{ .axis = .height, .source = .{ .units = 60 } }};
+    kids[1].props.rules = &.{.{ .axis = .height, .source = .{ .height_of = 2 }, .scale = 0.75 }};
     try c.set(.{ .gap = 4 }, &kids);
     const shortage = try c.run(100);
     try testing.expectEqual(1, shortage.len);
@@ -642,11 +655,11 @@ test "column height shortages, contradictions, loops and wrong-axis sources" {
     try testing.expectEqual(Axis.height, shortage[0].axis);
     try testing.expectEqual(@as(f32, 13), shortage[0].amount);
     try testing.expectEqual(@as(?f32, 113), try c.engine.leastHeight(c.tree.root.?, 100, 240));
-    kids[0].props.height_rules = &.{.{ .source = .{ .height_of = 3 } }};
-    kids[2].props.height_rules = &.{
-        .{ .source = .{ .width_of = 2 } },
-        .{ .source = .{ .units = 20 } },
-        .{ .bound = .at_most, .source = .{ .units = 10 } },
+    kids[0].props.rules = &.{.{ .axis = .height, .source = .{ .height_of = 3 } }};
+    kids[2].props.rules = &.{
+        .{ .axis = .height, .source = .{ .width_of = 2 } },
+        .{ .axis = .height, .source = .{ .units = 20 } },
+        .{ .axis = .height, .bound = .at_most, .source = .{ .units = 10 } },
     };
     try c.set(.{}, &kids);
     const issues = try c.run(100);
@@ -667,7 +680,7 @@ test "flex respects rule floors and redistributes room left by ceilings" {
     try testing.expectEqual(0, (try c.run(100)).len);
     try testing.expectEqual(80, c.width(2));
     try testing.expectEqual(20, c.width(3));
-    kids[0].props.size_rules = &.{.{ .bound = .at_most, .source = .{ .units = 30 } }};
+    kids[0].props.rules = &.{.{ .bound = .at_most, .source = .{ .units = 30 } }};
     try c.set(.{ .direction = .row }, &kids);
     try testing.expectEqual(0, (try c.run(100)).len);
     try testing.expectEqual(30, c.width(2));
@@ -678,13 +691,12 @@ test "static check validates both axes without a renderer" {
     comptime {
         var kids = [_]VNode{ leaf(2, "a", &.{}), leaf(3, "b", &.{}) };
         const root = VNode{ .id = 1, .node_type = .box, .props = .{}, .children = &kids };
-        kids[0].props.height_rules = &.{.{ .source = .{ .height_of = 3 } }};
-        kids[1].props.height_rules = &.{.{ .source = .{ .natural_of = 2 } }};
+        kids[0].props.rules = &.{.{ .axis = .height, .source = .{ .height_of = 3 } }};
+        kids[1].props.rules = &.{.{ .axis = .height, .source = .{ .natural_of = 2 } }};
         assertStatic(root);
-        kids[1].props.height_rules = &.{.{ .source = .{ .height_of = 2 } }};
+        kids[1].props.rules = &.{.{ .axis = .height, .source = .{ .height_of = 2 } }};
         if (!std.mem.eql(u8, checkStatic(root).?, "Viewport height loop -> 2 -> 3 -> 2")) @compileError("missing height path");
-        kids[1].props.height_rules = null;
-        kids[1].props.size_rules = &.{.{ .source = .{ .width_of = 1 } }};
+        kids[1].props.rules = &.{.{ .source = .{ .width_of = 1 } }};
         if (checkStatic(root) == null) @compileError("missing ancestor loop");
     }
 }

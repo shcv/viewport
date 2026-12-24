@@ -44,7 +44,7 @@ const App = struct {
         }
         if (app.surface != 0 and ui.chosen(ui.host.objectId(app.surface, 1) catch 0)) app.hits += 1;
         app.surface = 0;
-        if (app.drawing) app.surface = ui.add("plan", .canvas, .{ .surface = true, .width = .{ .number = 100 }, .height = .{ .number = 100 } }).id;
+        if (app.drawing) app.surface = ui.add("plan", .canvas, .{ .width = .{ .number = 100 }, .height = .{ .number = 100 } }).id;
         switch (app.broken) {
             .none => {},
             .duplicate => _ = w.button(ui, "add", .{ .label = "Again" }),
@@ -216,7 +216,7 @@ test "remembered sizes give the same layout as measuring every time" {
                 if (kids.len > 0 and rand.uintLessThan(u32, 3) == 0) {
                     const rules = try a.alloc(types.SizeRule, 1);
                     rules[0] = .{ .source = .{ .natural_of = kids[0].id } };
-                    kids[kids.len - 1].props.size_rules = rules;
+                    kids[kids.len - 1].props.rules = rules;
                 }
             }
             return .{ .id = me, .node_type = kind, .props = p, .children = kids };
@@ -401,8 +401,8 @@ test "elements share a look until one of them changes its own" {
         try t.expectEqual(@as(?f32, 99), nodes[1].look.border_radius);
         try t.expectEqual(radius, nodes[0].look.border_radius);
         try t.expectEqual(nodes[0].look, nodes[2].look);
-        ui.extra(nodes[2]).alt_text = "only here";
-        try t.expect(nodes[0].extra.alt_text == null);
+        ui.extra(nodes[2]).text_alt = "only here";
+        try t.expect(nodes[0].extra.text_alt == null);
     }
     _ = try host.finish();
 }
@@ -410,12 +410,12 @@ test "elements share a look until one of them changes its own" {
 test "merged properties reach their part and leave the others" {
     var node = try types.RenderNode.init(t.allocator, 1, .box, .{ .gap = 4, .name = "a" });
     defer node.deinit();
-    try node.merge(&.{ .color = .{ .slot = 2 }, .action = "go", .alt_text = "x" });
+    try node.merge(&.{ .color = .{ .slot = 2 }, .action = "go", .text_alt = "x" });
     try t.expectEqual(@as(?f32, 4), node.look.gap);
     try t.expectEqual(@as(u32, 2), node.look.color.?.slot);
     try t.expectEqualStrings("a", node.props.name.?);
     try t.expectEqualStrings("go", node.props.action.?);
-    try t.expectEqualStrings("x", node.extra.alt_text.?);
+    try t.expectEqualStrings("x", node.extra.text_alt.?);
     // Nothing to set means nothing to allocate.
     var plain = try types.RenderNode.init(t.failing_allocator, 1, .box, .{ .name = "a" });
     defer plain.deinit();

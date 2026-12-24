@@ -92,11 +92,11 @@ export const dashboardApp = defineApp({
         flex: 1,
         padding: 12,
         gap: 8,
-        border: { width: 1, color: '#45475a', style: 'solid' },
+        border: { width: 1, color: '#45475a' },
         borderRadius: 8,
         background: '#1e1e2e',
       }, [
-        text({ id: titleId, content: title, weight: 'bold', size: 14, color: '#89b4fa' }),
+        text({ id: titleId, content: title, weight: 700, size: 14, color: '#89b4fa' }),
         ...children,
       ]);
     }
@@ -113,7 +113,7 @@ export const dashboardApp = defineApp({
     function buildTree() {
       conn.setTree(
         column({ id: ID.ROOT, padding: 8, gap: 8, background: '#11111b' }, [
-          text({ id: ID.TITLE, content: '  System Monitor', weight: 'bold', size: 18 }),
+          text({ id: ID.TITLE, content: '  System Monitor', weight: 700, size: 18 }),
 
           // Top row: CPU, Memory, Network
           row({ id: ID.TOP_ROW, gap: 8, height: 150 }, [
@@ -123,15 +123,14 @@ export const dashboardApp = defineApp({
                 id: ID.CPU_GRAPH,
                 width: 200,
                 height: 60,
-                altText: `CPU usage graph: ${state.cpu.toFixed(1)}%`,
-                mode: 'vector2d',
+                name: `CPU usage graph: ${state.cpu.toFixed(1)}%`,
               }),
               text({
                 id: ID.CPU_VALUE,
                 content: `${state.cpu.toFixed(1)}%`,
                 size: 24,
-                weight: 'bold',
-                fontFamily: 'monospace',
+                weight: 700,
+                face: 'mono',
                 color: state.cpu > 80 ? '#f38ba8' : state.cpu > 50 ? '#f9e2af' : '#a6e3a1',
               }),
             ]),
@@ -156,7 +155,7 @@ export const dashboardApp = defineApp({
               text({
                 id: ID.MEM_VALUE,
                 content: `${state.memory.used.toFixed(1)} / ${state.memory.total.toFixed(1)} GB`,
-                fontFamily: 'monospace',
+                face: 'mono',
                 color: '#cdd6f4',
               }),
             ]),
@@ -166,13 +165,13 @@ export const dashboardApp = defineApp({
               text({
                 id: ID.NET_UP,
                 content: `▲ ${state.network.up.toFixed(1)} MB/s`,
-                fontFamily: 'monospace',
+                face: 'mono',
                 color: '#a6e3a1',
               }),
               text({
                 id: ID.NET_DOWN,
                 content: `▼ ${state.network.down.toFixed(1)} MB/s`,
-                fontFamily: 'monospace',
+                face: 'mono',
                 color: '#89b4fa',
               }),
             ]),
@@ -186,32 +185,32 @@ export const dashboardApp = defineApp({
               flex: 2,
               padding: 12,
               gap: 4,
-              border: { width: 1, color: '#45475a', style: 'solid' },
+              border: { width: 1, color: '#45475a' },
               borderRadius: 8,
               background: '#1e1e2e',
             }, [
-              text({ id: ID.PROC_TITLE, content: 'Processes', weight: 'bold', size: 14, color: '#89b4fa' }),
+              text({ id: ID.PROC_TITLE, content: 'Processes', weight: 700, size: 14, color: '#89b4fa' }),
               row({ gap: 16, padding: [4, 0] }, [
-                text({ content: 'PID', weight: 'bold', width: 60, fontFamily: 'monospace' }),
-                text({ content: 'Name', weight: 'bold', width: 120, fontFamily: 'monospace' }),
-                text({ content: 'CPU%', weight: 'bold', width: 60, fontFamily: 'monospace', textAlign: 'right' }),
-                text({ content: 'MEM GB', weight: 'bold', fontFamily: 'monospace', textAlign: 'right' }),
+                text({ content: 'PID', weight: 700, width: 60, face: 'mono' }),
+                text({ content: 'Name', weight: 700, width: 120, face: 'mono' }),
+                text({ content: 'CPU%', weight: 700, width: 60, face: 'mono', textAlign: 'right' }),
+                text({ content: 'MEM GB', weight: 700, face: 'mono', textAlign: 'right' }),
               ]),
               separator(),
               ...state.processes.map((proc, i) =>
                 row({ id: ID.PROC_ROW_BASE + i, gap: 16, padding: [2, 0] }, [
-                  text({ content: String(proc.pid), width: 60, fontFamily: 'monospace', color: '#6c7086' }),
-                  text({ content: proc.name, width: 120, fontFamily: 'monospace' }),
+                  text({ content: String(proc.pid), width: 60, face: 'mono', color: '#6c7086' }),
+                  text({ content: proc.name, width: 120, face: 'mono' }),
                   text({
                     content: proc.cpu.toFixed(1),
                     width: 60,
-                    fontFamily: 'monospace',
+                    face: 'mono',
                     textAlign: 'right',
                     color: proc.cpu > 10 ? '#f9e2af' : '#cdd6f4',
                   }),
                   text({
                     content: proc.mem.toFixed(1),
-                    fontFamily: 'monospace',
+                    face: 'mono',
                     textAlign: 'right',
                   }),
                 ])
@@ -224,16 +223,16 @@ export const dashboardApp = defineApp({
               flex: 1,
               padding: 12,
               gap: 8,
-              border: { width: 1, color: '#45475a', style: 'solid' },
+              border: { width: 1, color: '#45475a' },
               borderRadius: 8,
               background: '#1e1e2e',
             }, [
-              text({ id: ID.DISK_TITLE, content: 'Disk Usage', weight: 'bold', size: 14, color: '#89b4fa' }),
+              text({ id: ID.DISK_TITLE, content: 'Disk Usage', weight: 700, size: 14, color: '#89b4fa' }),
               ...state.disks.map((disk, i) =>
                 column({ id: ID.DISK_ROW_BASE + i, gap: 2 }, [
                   row({ justify: 'between' }, [
-                    text({ content: disk.mount, fontFamily: 'monospace' }),
-                    text({ content: diskPct(disk), fontFamily: 'monospace', color: '#6c7086' }),
+                    text({ content: disk.mount, face: 'mono' }),
+                    text({ content: diskPct(disk), face: 'mono', color: '#6c7086' }),
                   ]),
                   box({ height: 8, background: '#313244', borderRadius: 4 }, [
                     box({
@@ -256,8 +255,8 @@ export const dashboardApp = defineApp({
             background: '#181825',
             borderRadius: 4,
           }, [
-            text({ id: ID.UPTIME, content: `Uptime: ${state.uptime}`, color: '#6c7086', fontFamily: 'monospace' }),
-            text({ id: ID.LOAD, content: `Load: ${state.loadAvg.map(l => l.toFixed(2)).join(' ')}`, color: '#6c7086', fontFamily: 'monospace' }),
+            text({ id: ID.UPTIME, content: `Uptime: ${state.uptime}`, color: '#6c7086', face: 'mono' }),
+            text({ id: ID.LOAD, content: `Load: ${state.loadAvg.map(l => l.toFixed(2)).join(' ')}`, color: '#6c7086', face: 'mono' }),
           ]),
         ])
       );
@@ -282,7 +281,7 @@ export const dashboardApp = defineApp({
           color: state.cpu > 80 ? '#f38ba8' : state.cpu > 50 ? '#f9e2af' : '#a6e3a1',
         }},
         { target: ID.CPU_GRAPH, set: {
-          altText: `CPU usage graph: ${state.cpu.toFixed(1)}%`,
+          name: `CPU usage graph: ${state.cpu.toFixed(1)}%`,
         }},
         { target: ID.MEM_BAR_FILL, set: {
           width: `${(state.memory.used / state.memory.total * 100).toFixed(1)}%`,

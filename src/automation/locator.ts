@@ -7,7 +7,7 @@
 
 import type { RenderNode, RenderTree } from '../core/types.js';
 import { findNodes, walkTree } from '../core/tree.js';
-import { textOf } from '../core/text-runs.js';
+import { textOf, isBold } from '../core/text-runs.js';
 
 export type LocatorStrategy =
   | { type: 'id'; id: number }
@@ -137,7 +137,7 @@ function resolveStrategy(tree: RenderTree, strategy: LocatorStrategy): RenderNod
           return findNodes(tree.root, (n) => n.type === 'scroll');
         case 'heading':
           return findNodes(tree.root, (n) =>
-            n.type === 'text' && (n.props.weight === 'bold' && (n.props.size as number) > 14)
+            n.type === 'text' && (isBold(n.props.weight) && (n.props.size as number) > 14)
           );
         case 'separator':
           return findNodes(tree.root, (n) => n.type === 'separator');

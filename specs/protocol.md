@@ -438,13 +438,14 @@ below are the standard ones themes can target.
 **Layout:**
 
 - **box** — Flex/grid container. Properties: direction, wrap, justify, align, gap,
-  border, padding, margin, background, border-radius, shadow, opacity.
+  border, padding, background, border-radius, shadow. §4.2a lists every property.
 - **scroll** — A box that clips content and is natively scrollable. The viewer handles
-  scroll input, inertia, scroll bars. Supports virtualization via `virtualHeight`.
+  scroll input, inertia, scroll bars. `contentSize` gives the full size when
+  the app builds only the part on screen.
 
 **Content:**
 
-- **text** — Font family, size, weight, color, decoration, alignment, plus one of:
+- **text** — Face, size, weight, color, decoration, alignment, plus one of:
   - `content: string` — plain, uniformly-styled text (the canonical form for the common
     case), or
   - `runs: TextRun[]` — inline styled spans (layer 1 of the text model, adopted
@@ -454,8 +455,8 @@ below are the standard ones themes can target.
   *(Layer 1 is the inline-run model only. Paragraph/typesetting quality (line-break
   algorithm, justification, hyphenation) and text flow across linked regions remain
   open — see design-decisions.md → Open Questions → Text layout model, layers 2–3.)*
-- **image** — Raster or vector image data with alt-text.
-- **canvas** — Programmer-controlled rendering surface (vector 2D or WebGPU).
+- **image** — A built-in icon, or a picture in a slot. `name` says what it shows.
+- **canvas** — An area the app draws itself. `name` says what it shows.
 
 **Interactive behaviors (attached to any box):**
 
@@ -481,7 +482,7 @@ A `TextRun` is a styled span:
 interface TextRun {
   text: string;
   color?: string | number;   // literal or slot ref — same grammar as text.color
-  weight?: 'normal' | 'bold' | 'light';
+  weight?: number;           // 100–900
   italic?: boolean;
   decoration?: 'none' | 'underline' | 'strikethrough';
 }
@@ -527,6 +528,44 @@ Node IDs are integers assigned by the application. The application is responsibl
 ID uniqueness within its connection. The viewer maintains an ID→node index for O(1)
 patch dispatch.
 
+### 4.2a Element Properties (reviewed 2026-12-24)
+
+A property belongs on an element only if the viewer must know it to lay out, draw, handle input locally or inform
+assistive technology, and if other elements cannot give the same result. There is one way to say each thing. The
+evidence for every property is in `research/property-review.org`.
+
+| Group | Properties |
+|---|---|
+| Layout | `direction` `wrap` `justify` `align` `gap` `padding` |
+| Look | `border` `borderRadius` `background` `shadow` |
+| Size | `width` `height` `flex` `minWidth` `minHeight` `maxWidth` `maxHeight` `rules` |
+| Text | `content` `runs` `face` `size` `weight` `color` `decoration` `textAlign` `textOverflow` `minTextSize` `lineHeight` `italic` |
+| Scroll | `scrollTop` `scrollLeft` `contentSize` `schema` |
+| Input | `value` `placeholder` `inputMode` `multiline` `preserveFocus` `maxLength` `secret` |
+| Picture | `picture` `fit` |
+| Meaning and actions | `role` `name` `description` `action` `toggle` `collection` `range` `interactive` `tabIndex` `textAlt` `cursor` |
+| Shared | `states` `style` |
+
+- **`rules`**: directed size rules (`{axis, bound, source, scale, add}`); see app-framework.md.
+- **`border.width`** is one number, or one for each side as in `padding`. Zero means no line. There are no dashed or
+  dotted lines, because no viewer drew them.
+- **`weight`** is a number from 100 to 900. A viewer without that weight uses the nearest it has.
+- **`picture`** is the name of a built-in icon or the number of a slot. The slot's value may be an image, or later a
+  live stream, without a change to the element.
+- **`name`** is also what an image or canvas shows. It replaces `altText`.
+- **`states: ['disabled']`** replaces the `disabled` property, so that one thing decides both input and look.
+
+Removed: `margin` (use `gap` and `padding`), `fontFamily` (use `face: 'mono'`), `virtualWidth` and `virtualHeight` (use
+`contentSize`), `disabled`, `altText`, `data` and `format` (use `picture`), `mode` (a canvas is always drawn by the
+app), and `opacity` and `transition` until animation exists.
+
+**Wire.** The keys are in `src/core/prop-keys.ts` and `zig/src/core/props.zig`. Retired numbers are listed there and
+are never used again. Structured values are maps with camelCase string keys; names that are values use hyphens
+(`at-least`). A viewer that does not know a property, or a new name for one, ignores it and passes it on unchanged. In
+Zig, encoding, decoding and copying are derived from the types, so a new property needs one key and one field.
+Numbers that cannot be right, such as a negative slot, make the message invalid. These changes make this protocol
+version 3.
+
 ### 4.3 Tree Serialization
 
 **Initial render** sends a complete nested tree:
@@ -563,8 +602,11 @@ message for frame coherence.
 Style property changes can be animated declaratively:
 
 ```
-PATCH {target: 3, set: {opacity: 0.0}, transition: @64}
+PATCH {target: 3, set: {background: @5}, transition: @64}
 ```
+
+> **Not implemented.** `transition` was also an element property, and `opacity` existed, but no viewer animated
+> either. Both were removed on 2026-12-24 and return together with animation.
 
 The viewer interpolates the property over the duration and easing specified in slot 64.
 This keeps animation efficient over remote connections (one message instead of 60) and
@@ -640,7 +682,7 @@ projection and visual rendering:
 TREE {root: {
   id: 1, type: "box", dir: "column", children: [
     {id: 2, type: "text", content: "Files", style: @82},
-    {id: 3, type: "scroll", schema: @100, virtual_height: 10000}
+    {id: 3, type: "scroll", schema: @100, contentSize: [0, 10000]}
   ]
 }}
 ```
@@ -847,8 +889,8 @@ Every node type has a well-defined text projection rule:
 | `box`       | Children joined by newlines (column) or tabs (row)        |
 | `scroll`    | Children content, plus data rows formatted via schema     |
 | `input`     | Current value (or placeholder)                            |
-| `image`     | Alt-text (or `[image]`)                                   |
-| `canvas`    | Alt-text (or `[image]`)                                   |
+| `image`     | `name` (or `[image]`)                                     |
+| `canvas`    | `name` (or `[canvas]`)                                    |
 | `separator` | A line of dashes                                          |
 
 For scroll nodes with a schema reference, data rows are projected as a TSV-like table:
@@ -981,7 +1023,7 @@ send(sock, SCHEMA, {slot: 100, columns: [
 send(sock, TREE, {root: {
   id: 1, type: "box", dir: "column", children: [
     {id: 2, type: "text", content: "Files", style: @82},
-    {id: 3, type: "scroll", schema: @100, virtual_height: 10000}
+    {id: 3, type: "scroll", schema: @100, contentSize: [0, 10000]}
   ]
 }})
 

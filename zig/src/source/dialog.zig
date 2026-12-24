@@ -102,7 +102,7 @@ pub const Dialog = struct {
             .gap = 12,
             .padding = .{ .uniform = pad },
             .border_radius = 12,
-            .border = .{ .width = 1, .color = .token(Token.border) },
+            .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.border) },
         }, .children = if (opts.footer.len == 0) children[0..2] else children };
         // Measure the actual children at the current font settings. Header
         // and actions remain reachable when only the body can fit partially.

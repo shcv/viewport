@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
             .node_type = .box,
             .props = .{
                 .padding = .{ .axis = .{ 4, 10 } },
-                .border = .{ .width = 1, .color = .{ .literal = "#3355cc" } },
+                .border = .{ .width = .{ .uniform = 1 }, .color = .{ .literal = "#3355cc" } },
                 .background = .{ .literal = "#eef2ff" },
                 .interactive = .clickable,
             },
@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
             .node_type = .box,
             .props = .{
                 .padding = .{ .axis = .{ 4, 10 } },
-                .border = .{ .width = 1, .color = .{ .literal = "#cc3355" } },
+                .border = .{ .width = .{ .uniform = 1 }, .color = .{ .literal = "#cc3355" } },
                 .background = .{ .literal = "#fff0f2" },
                 .interactive = .clickable,
             },

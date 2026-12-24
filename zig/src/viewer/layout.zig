@@ -174,11 +174,11 @@ pub const Paragraph = @import("paragraph.zig").Paragraph;
 /// weight on top.
 pub fn baseOptions(stack: ?*const TextStack, node: *const RenderNode) text_stack_mod.ShapeOptions {
     const look = node.look;
-    const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = look.size, .bold = look.weight == .bold, .line_height = look.line_height };
+    const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = look.size, .bold = (look.weight orelse types.FontWeight.normal).heavy(), .line_height = look.line_height };
     const face = faces.get(look.face);
     return .{
         .size = if (look.size) |s| s * faces.scale else face.size,
-        .bold = if (look.weight) |w| w == .bold else face.bold,
+        .bold = if (look.weight) |w| w.heavy() else face.bold,
         .family = face.family,
         .line_height = look.line_height orelse face.line_height,
     };
@@ -214,8 +214,12 @@ fn insetsOf(node: *const RenderNode) Insets {
             .sides => |s| pad = .{ .top = s[0], .right = s[1], .bottom = s[2], .left = s[3] },
         }
     }
-    const bw: f32 = if (node.look.border) |b| @max(1, @round(b.width orelse 1)) else 0;
-    return .{ .top = pad.top + bw, .right = pad.right + bw, .bottom = pad.bottom + bw, .left = pad.left + bw };
+    const border = node.look.border orelse return pad;
+    var lines = border.sides();
+    for (&lines) |*w| if (w.* > 0) {
+        w.* = @max(1, @round(w.*));
+    };
+    return .{ .top = pad.top + lines[0], .right = pad.right + lines[1], .bottom = pad.bottom + lines[2], .left = pad.left + lines[3] };
 }
 
 /// Resolve a width/height prop (number px or 'N%' of the container).
@@ -285,10 +289,10 @@ pub const LayoutEngine = struct {
     /// `PlatformStack` instead, once a viewer has opted into `.platform`
     /// text metrics.
     text_stack: ?*const TextStack = null,
-    /// Width ranges from `size_rules`, for the elements that have any.
+    /// Width ranges from `rules`, for the elements that have any.
     ranges: Ranges = .empty,
     height_ranges: Ranges = .empty,
-    /// Problems with `size_rules` in the last layout. Valid until the next.
+    /// Problems with `rules` in the last layout. Valid until the next.
     issues: std.ArrayList(constraints.Issue) = .empty,
     /// Off only in the test which checks that this changes nothing.
     remember: bool = true,
@@ -396,14 +400,14 @@ pub const LayoutEngine = struct {
                 continue;
             }
             const natural = values[cell - 1];
-            const rules = axis.rules(node);
-            if (rules.len == 0) {
+            if (!axis.any(node)) {
                 values[cell] = natural;
                 continue;
             }
             var range: constraints.Range = .{ .min = axis.min(node) orelse 0 };
             if (axis.max(node)) |m| range.max = @max(range.min, m);
-            for (rules, 0..) |rule, r| {
+            for (constraints.allRules(node), 0..) |rule, r| {
+                if (!axis.has(rule)) continue;
                 if (plan.isDropped(n, r)) continue;
                 const source = switch (rule.source) {
                     .units => |u| u,

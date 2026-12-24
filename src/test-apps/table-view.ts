@@ -117,11 +117,11 @@ export const tableViewApp = defineApp({
 
       conn.setTree(
         column({ id: ID.ROOT, padding: 12, gap: 8 }, [
-          text({ id: ID.TITLE, content: 'Users', weight: 'bold', size: 18 }),
+          text({ id: ID.TITLE, content: 'Users', weight: 700, size: 18 }),
 
           // Filter row
           row({ id: ID.FILTER_ROW, gap: 8, align: 'center' }, [
-            text({ id: ID.FILTER_LABEL, content: 'Filter:', weight: 'bold' }),
+            text({ id: ID.FILTER_LABEL, content: 'Filter:', weight: 700 }),
             input({
               id: ID.FILTER_INPUT,
               value: filter,
@@ -150,8 +150,8 @@ export const tableViewApp = defineApp({
               }, [
                 text({
                   content: `${COLUMN_LABELS[col]} ${sortCol === col ? (sortAsc ? '▲' : '▼') : ''}`,
-                  weight: 'bold',
-                  fontFamily: 'monospace',
+                  weight: 700,
+                  face: 'mono',
                 }),
               ])
             )
@@ -161,7 +161,7 @@ export const tableViewApp = defineApp({
           scroll({
             id: ID.TABLE_BODY,
             flex: 1,
-            virtualHeight: filtered.length * 28,
+            contentSize: [0, filtered.length * 28],
           },
             filtered.map((dataRow, i) =>
               clickable({
@@ -171,11 +171,11 @@ export const tableViewApp = defineApp({
                 padding: [4, 8],
                 background: i === selectedRow ? '#313244' : (i % 2 === 0 ? '#1e1e2e' : '#181825'),
               }, [
-                text({ id: ID.ROW_BASE + 1000 + i, content: dataRow.name, width: COLUMN_WIDTHS.name, fontFamily: 'monospace' }),
-                text({ id: ID.ROW_BASE + 2000 + i, content: dataRow.email, width: COLUMN_WIDTHS.email, fontFamily: 'monospace', color: '#89b4fa' }),
-                text({ id: ID.ROW_BASE + 3000 + i, content: dataRow.role, width: COLUMN_WIDTHS.role, fontFamily: 'monospace' }),
-                text({ id: ID.ROW_BASE + 4000 + i, content: dataRow.status, width: COLUMN_WIDTHS.status, fontFamily: 'monospace', color: statusColor(dataRow.status) }),
-                text({ id: ID.ROW_BASE + 5000 + i, content: new Date(dataRow.lastLogin * 1000).toLocaleDateString(), fontFamily: 'monospace', color: '#6c7086' }),
+                text({ id: ID.ROW_BASE + 1000 + i, content: dataRow.name, width: COLUMN_WIDTHS.name, face: 'mono' }),
+                text({ id: ID.ROW_BASE + 2000 + i, content: dataRow.email, width: COLUMN_WIDTHS.email, face: 'mono', color: '#89b4fa' }),
+                text({ id: ID.ROW_BASE + 3000 + i, content: dataRow.role, width: COLUMN_WIDTHS.role, face: 'mono' }),
+                text({ id: ID.ROW_BASE + 4000 + i, content: dataRow.status, width: COLUMN_WIDTHS.status, face: 'mono', color: statusColor(dataRow.status) }),
+                text({ id: ID.ROW_BASE + 5000 + i, content: new Date(dataRow.lastLogin * 1000).toLocaleDateString(), face: 'mono', color: '#6c7086' }),
               ])
             )
           ),

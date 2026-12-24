@@ -109,7 +109,7 @@ export const formWizardApp = defineApp({
             ]),
             text({
               content: l,
-              weight: i === step ? 'bold' : 'normal',
+              weight: i === step ? 700 : 400,
               color: i <= step ? '#cdd6f4' : '#6c7086',
             }),
             ...(i < labels.length - 1 ? [
@@ -125,7 +125,7 @@ export const formWizardApp = defineApp({
         id,
         padding: [6, 16],
         borderRadius: 4,
-        border: { width: 1, color: selected ? '#89b4fa' : '#45475a', style: 'solid' },
+        border: { width: 1, color: selected ? '#89b4fa' : '#45475a' },
         background: selected ? '#313244' : undefined,
       }, [
         text({ content: label, color: selected ? '#89b4fa' : '#cdd6f4' }),
@@ -136,13 +136,13 @@ export const formWizardApp = defineApp({
       return column({ id: ID.FORM_AREA, gap: 16 }, [
         // Name field
         column({ gap: 4 }, [
-          text({ id: ID.S1_NAME_LABEL, content: 'Full Name', weight: 'bold' }),
+          text({ id: ID.S1_NAME_LABEL, content: 'Full Name', weight: 700 }),
           input({ id: ID.S1_NAME_INPUT, value: form.name, placeholder: 'Enter your name', width: 300 }),
           ...(errors.name ? [text({ id: ID.S1_NAME_ERROR, content: errors.name, color: '#f38ba8', size: 12 })] : []),
         ]),
         // Email field
         column({ gap: 4 }, [
-          text({ id: ID.S1_EMAIL_LABEL, content: 'Email Address', weight: 'bold' }),
+          text({ id: ID.S1_EMAIL_LABEL, content: 'Email Address', weight: 700 }),
           input({ id: ID.S1_EMAIL_INPUT, value: form.email, placeholder: 'you@example.com', width: 300 }),
           ...(errors.email ? [text({ id: ID.S1_EMAIL_ERROR, content: errors.email, color: '#f38ba8', size: 12 })] : []),
         ]),
@@ -153,21 +153,21 @@ export const formWizardApp = defineApp({
       return column({ id: ID.FORM_AREA, gap: 16 }, [
         // Role selection
         column({ gap: 8 }, [
-          text({ id: ID.S2_ROLE_LABEL, content: 'Role', weight: 'bold' }),
+          text({ id: ID.S2_ROLE_LABEL, content: 'Role', weight: 700 }),
           row({ gap: 8 },
             ROLES.map((role, i) => optionButton(ID.S2_ROLE_OPTIONS + i, role, form.role === role))
           ),
         ]),
         // Theme selection
         column({ gap: 8 }, [
-          text({ id: ID.S2_THEME_LABEL, content: 'Theme', weight: 'bold' }),
+          text({ id: ID.S2_THEME_LABEL, content: 'Theme', weight: 700 }),
           row({ gap: 8 },
             THEMES.map((theme, i) => optionButton(ID.S2_THEME_OPTIONS + i, theme, form.theme === theme))
           ),
         ]),
         // Notifications toggle
         row({ gap: 12, align: 'center' }, [
-          text({ id: ID.S2_NOTIFY_LABEL, content: 'Email Notifications', weight: 'bold' }),
+          text({ id: ID.S2_NOTIFY_LABEL, content: 'Email Notifications', weight: 700 }),
           clickable({
             id: ID.S2_NOTIFY_TOGGLE,
             width: 48, height: 24,
@@ -185,26 +185,26 @@ export const formWizardApp = defineApp({
 
     function step3() {
       return column({ id: ID.FORM_AREA, gap: 12 }, [
-        text({ id: ID.S3_SUMMARY, content: 'Review your information:', weight: 'bold', size: 16 }),
+        text({ id: ID.S3_SUMMARY, content: 'Review your information:', weight: 700, size: 16 }),
         separator(),
         row({ gap: 8 }, [
-          text({ content: 'Name:', weight: 'bold', width: 120 }),
+          text({ content: 'Name:', weight: 700, width: 120 }),
           text({ id: ID.S3_NAME_VALUE, content: form.name }),
         ]),
         row({ gap: 8 }, [
-          text({ content: 'Email:', weight: 'bold', width: 120 }),
+          text({ content: 'Email:', weight: 700, width: 120 }),
           text({ id: ID.S3_EMAIL_VALUE, content: form.email }),
         ]),
         row({ gap: 8 }, [
-          text({ content: 'Role:', weight: 'bold', width: 120 }),
+          text({ content: 'Role:', weight: 700, width: 120 }),
           text({ id: ID.S3_ROLE_VALUE, content: form.role }),
         ]),
         row({ gap: 8 }, [
-          text({ content: 'Theme:', weight: 'bold', width: 120 }),
+          text({ content: 'Theme:', weight: 700, width: 120 }),
           text({ id: ID.S3_THEME_VALUE, content: form.theme }),
         ]),
         row({ gap: 8 }, [
-          text({ content: 'Notifications:', weight: 'bold', width: 120 }),
+          text({ content: 'Notifications:', weight: 700, width: 120 }),
           text({ id: ID.S3_NOTIFY_VALUE, content: form.notifications ? 'Enabled' : 'Disabled' }),
         ]),
       ]);
@@ -215,7 +215,7 @@ export const formWizardApp = defineApp({
         conn.setTree(
           column({ id: ID.ROOT, padding: 24, gap: 16, align: 'center' }, [
             text({ content: '✓', size: 48, color: '#a6e3a1' }),
-            text({ content: 'Registration Complete!', weight: 'bold', size: 20 }),
+            text({ content: 'Registration Complete!', weight: 700, size: 20 }),
             text({ content: `Welcome, ${form.name}!`, color: '#6c7086' }),
           ])
         );
@@ -226,7 +226,7 @@ export const formWizardApp = defineApp({
 
       conn.setTree(
         column({ id: ID.ROOT, padding: 16, gap: 12 }, [
-          text({ id: ID.TITLE, content: 'Registration', weight: 'bold', size: 20 }),
+          text({ id: ID.TITLE, content: 'Registration', weight: 700, size: 20 }),
           stepIndicator(),
           separator(),
           stepContent,
@@ -238,7 +238,7 @@ export const formWizardApp = defineApp({
                 id: ID.BACK_BTN,
                 padding: [8, 20],
                 borderRadius: 4,
-                border: { width: 1, color: '#45475a', style: 'solid' },
+                border: { width: 1, color: '#45475a' },
               }, [
                 text({ id: ID.BACK_LABEL, content: 'Back' }),
               ]),
@@ -249,7 +249,7 @@ export const formWizardApp = defineApp({
               borderRadius: 4,
               background: '#89b4fa',
             }, [
-              text({ id: ID.NEXT_LABEL, content: step === 2 ? 'Submit' : 'Next', color: '#1e1e2e', weight: 'bold' }),
+              text({ id: ID.NEXT_LABEL, content: step === 2 ? 'Submit' : 'Next', color: '#1e1e2e', weight: 700 }),
             ]),
           ]),
         ])

@@ -101,14 +101,14 @@ export const fileBrowserApp = defineApp({
         text({
           id: ID.FILE_ROW_BASE + 1000 + index,
           content: `${namePrefix}${file.name}`,
-          fontFamily: 'monospace',
+          face: 'mono',
           color: file.isDir ? '#89b4fa' : '#cdd6f4',
           width: 200,
         }),
         text({
           id: ID.FILE_ROW_BASE + 2000 + index,
           content: file.isDir ? '' : formatBytes(file.size),
-          fontFamily: 'monospace',
+          face: 'mono',
           color: '#6c7086',
           width: 80,
           textAlign: 'right',
@@ -116,7 +116,7 @@ export const fileBrowserApp = defineApp({
         text({
           id: ID.FILE_ROW_BASE + 3000 + index,
           content: formatDate(file.modified),
-          fontFamily: 'monospace',
+          face: 'mono',
           color: '#6c7086',
         }),
       ]);
@@ -129,8 +129,8 @@ export const fileBrowserApp = defineApp({
         column({ id: ID.ROOT, padding: 8, gap: 0 }, [
           // Header
           column({ id: ID.HEADER, gap: 4, padding: [0, 0, 8, 0] }, [
-            text({ id: ID.TITLE, content: 'File Browser', weight: 'bold', size: 16 }),
-            text({ id: ID.PATH, content: '/home/user/project', color: '#6c7086', fontFamily: 'monospace' }),
+            text({ id: ID.TITLE, content: 'File Browser', weight: 700, size: 16 }),
+            text({ id: ID.PATH, content: '/home/user/project', color: '#6c7086', face: 'mono' }),
           ]),
 
           // Column headers
@@ -138,16 +138,16 @@ export const fileBrowserApp = defineApp({
             id: ID.COLUMN_HEADERS,
             gap: 16,
             padding: [4, 8],
-            border: { width: 1, color: '#45475a', style: 'solid' },
+            border: { width: 1, color: '#45475a' },
           }, [
             clickable({ id: ID.COL_NAME }, [
-              text({ content: `Name ${sortColumn === 'name' ? (sortAsc ? '▲' : '▼') : ' '}`, weight: 'bold', width: 200 }),
+              text({ content: `Name ${sortColumn === 'name' ? (sortAsc ? '▲' : '▼') : ' '}`, weight: 700, width: 200 }),
             ]),
             clickable({ id: ID.COL_SIZE }, [
-              text({ content: `Size ${sortColumn === 'size' ? (sortAsc ? '▲' : '▼') : ' '}`, weight: 'bold', width: 80, textAlign: 'right' }),
+              text({ content: `Size ${sortColumn === 'size' ? (sortAsc ? '▲' : '▼') : ' '}`, weight: 700, width: 80, textAlign: 'right' }),
             ]),
             clickable({ id: ID.COL_DATE }, [
-              text({ content: `Modified ${sortColumn === 'modified' ? (sortAsc ? '▲' : '▼') : ' '}`, weight: 'bold' }),
+              text({ content: `Modified ${sortColumn === 'modified' ? (sortAsc ? '▲' : '▼') : ' '}`, weight: 700 }),
             ]),
           ]),
 
@@ -155,7 +155,7 @@ export const fileBrowserApp = defineApp({
           scroll({
             id: ID.FILE_LIST,
             flex: 1,
-            virtualHeight: files.length * 24,
+            contentSize: [0, files.length * 24],
             schema: SCHEMA_SLOT,
           }, files.map((file, i) => buildFileRow(file, i))),
 
@@ -164,7 +164,7 @@ export const fileBrowserApp = defineApp({
             id: ID.STATUS_BAR,
             gap: 16,
             padding: [8, 8, 0, 8],
-            border: { width: 1, color: '#45475a', style: 'solid' },
+            border: { width: 1, color: '#45475a' },
           }, [
             text({ id: ID.FILE_COUNT, content: `${files.length} items`, color: '#6c7086' }),
             text({ id: ID.SELECTED, content: `Selected: ${files[selectedIndex]?.name ?? 'none'}`, color: '#6c7086' }),

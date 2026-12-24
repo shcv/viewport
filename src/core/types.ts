@@ -9,7 +9,7 @@
 // ── Wire format constants ──────────────────────────────────────────
 
 export const MAGIC = 0x5650; // ASCII 'VP'
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export enum MessageType {
   DEFINE = 0x01,
@@ -81,16 +81,60 @@ export type NodeType =
   | 'separator';
 
 export interface BorderStyle {
-  width?: number;
+  /** One width, or one for each side as in `padding`. 0 means no line. */
+  width?: Spacing;
   color?: string | number; // color string or slot ref
-  style?: 'solid' | 'dashed' | 'dotted' | 'none';
 }
 
 export interface ShadowStyle {
   x: number;
   y: number;
   blur: number;
-  color: string;
+  color: string | number; // color string or slot ref
+}
+
+/** Every side; or vertical, horizontal; or top, right, bottom, left. */
+export type Spacing = number | [number, number] | [number, number, number, number];
+
+/**
+ * One directed rule: this element's size on `axis` follows `source`,
+ * times `scale`, plus `add`. Earlier rules win if they cannot all hold.
+ */
+export interface SizeRule {
+  axis: 'width' | 'height';
+  bound: 'at-least' | 'at-most' | 'equal';
+  source:
+    | { units: number }
+    | { naturalOf: number } // what that element's content needs
+    | { widthOf: number }
+    | { heightOf: number };
+  scale: number;
+  add: number;
+}
+
+/** The value of a slider or a divider. */
+export interface ValueRange {
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  /** For a divider: the element whose size is 100, and its direction. */
+  split?: { track: number; stacked: boolean };
+}
+
+/** Place in a list, table or outline. Counted from one; absent if unknown. */
+export interface CollectionInfo {
+  rows?: number;
+  columns?: number;
+  row?: number;
+  column?: number;
+  level?: number;
+  position?: number;
+  size?: number;
+  sort?: 'ascending' | 'descending';
+  branch?: boolean;
+  active?: number;
+  controls?: number;
 }
 
 // ── Text runs (inline styled spans) ─────────────────────────────────
@@ -108,7 +152,7 @@ export interface TextRun {
   text: string;
   /** Color literal or slot ref, same grammar as NodeProps.color. */
   color?: string | number;
-  weight?: 'normal' | 'bold' | 'light';
+  weight?: number;
   italic?: boolean;
   decoration?: 'none' | 'underline' | 'strikethrough';
 }
@@ -170,14 +214,12 @@ export interface NodeProps {
   gap?: number;
 
   // Spacing
-  padding?: number | [number, number] | [number, number, number, number];
-  margin?: number | [number, number] | [number, number, number, number];
+  padding?: Spacing;
 
   // Visual
   border?: BorderStyle;
   borderRadius?: number;
   background?: string | number;
-  opacity?: number;
   shadow?: ShadowStyle;
 
   // Sizing
@@ -188,6 +230,8 @@ export interface NodeProps {
   minHeight?: number;
   maxWidth?: number;
   maxHeight?: number;
+  /** Sizes that follow other elements. */
+  rules?: SizeRule[];
 
   // Text
   content?: string;
@@ -199,38 +243,62 @@ export interface NodeProps {
    * styling not set falls back to this node's own text props.
    */
   runs?: TextRun[];
-  fontFamily?: 'proportional' | 'monospace';
   size?: number;
-  weight?: 'normal' | 'bold' | 'light';
+  /** A named face, such as 'mono'. `size` and `weight` win over its own. */
+  face?: string;
+  /** 100 (thin) to 900 (black); 400 is normal and 700 bold. */
+  weight?: number;
   color?: string | number;
   decoration?: 'none' | 'underline' | 'strikethrough';
   textAlign?: 'left' | 'center' | 'right';
   italic?: boolean;
+  textOverflow?: 'wrap' | 'clip' | 'ellipsis' | 'shrink' | 'scroll';
+  /** Where `shrink` stops. */
+  minTextSize?: number;
+  /** A multiple of the text size. */
+  lineHeight?: number;
 
   // Scroll
-  virtualHeight?: number;
-  virtualWidth?: number;
   scrollTop?: number;
   scrollLeft?: number;
+  /** Width and height of everything, when only a part is built. */
+  contentSize?: [number, number];
   schema?: number; // slot ref for data schema (display hints for data rows)
 
   // Input
   value?: string;
   placeholder?: string;
   multiline?: boolean;
-  disabled?: boolean;
+  inputMode?: 'text' | 'decimal' | 'numeric' | 'tel' | 'search' | 'email' | 'url';
+  /** The most characters (Unicode code points) a person can enter. */
+  maxLength?: number;
+  /** A password: shown as dots. */
+  secret?: boolean;
+  /** Pressing this leaves the active input and its selection in place. */
+  preserveFocus?: boolean;
 
   // Image
-  data?: Uint8Array;
-  format?: 'png' | 'jpeg' | 'svg';
-  altText?: string;
+  /** The name of a built-in icon, or the slot of a picture the app supplied. */
+  picture?: string | number;
+  fit?: 'contain' | 'cover' | 'fill';
 
-  // Canvas
-  mode?: 'vector2d' | 'webgpu' | 'remote_stream';
+  // Accessibility and actions
+  role?: string;
+  /** What this is called. For an image, what it shows. */
+  name?: string;
+  description?: string;
+  /** A named command, shared with menus, shortcuts and agents. */
+  action?: string;
+  toggle?: boolean;
+  collection?: CollectionInfo;
+  range?: ValueRange;
 
   // Interactive behaviors
   interactive?: 'clickable' | 'focusable';
+  /** 0, or -1 to leave it out of the Tab order. */
   tabIndex?: number;
+  /** Pointer shape, named as in CSS. */
+  cursor?: string;
 
   /**
    * App-set state keys active on this node (e.g. 'selected', 'disabled',
@@ -242,9 +310,6 @@ export interface NodeProps {
 
   // Style slot reference
   style?: number; // slot ref
-
-  // Transition reference
-  transition?: number; // slot ref
 
   // Any additional properties
   [key: string]: unknown;

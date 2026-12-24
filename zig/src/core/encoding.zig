@@ -27,6 +27,9 @@ const Entry = cbor.Entry;
 const MapKey = cbor.MapKey;
 const CellValue = expr_mod.CellValue;
 
+const props_mod = @import("props.zig");
+const narrow = props_mod.integer;
+
 pub const EncodingError = Allocator.Error || cbor.CborError || error{
     UnknownOpcode,
     UnsupportedMessage,
@@ -59,66 +62,11 @@ pub const OP_SUBSCRIBE: i64 = 10; // SUBSCRIBE([subscriptions[], unsubscribe[]])
 // Mirrors ../../../src/core/prop-keys.ts's enums exactly (same integer
 // values — this is the authoritative cross-language mapping).
 
+/// The node's own fields. Its properties are in props.zig.
 pub const NodeKey = struct {
     pub const ID: i64 = 0;
     pub const TYPE: i64 = 1;
     pub const CHILDREN: i64 = 2;
-    pub const TEXT_ALT: i64 = 3;
-
-    pub const DIRECTION: i64 = 10;
-    pub const WRAP: i64 = 11;
-    pub const JUSTIFY: i64 = 12;
-    pub const ALIGN: i64 = 13;
-    pub const GAP: i64 = 14;
-
-    pub const PADDING: i64 = 20;
-    pub const MARGIN: i64 = 21;
-
-    pub const BORDER: i64 = 25;
-    pub const BORDER_RADIUS: i64 = 26;
-    pub const BACKGROUND: i64 = 27;
-    pub const OPACITY: i64 = 28;
-    pub const SHADOW: i64 = 29;
-
-    pub const WIDTH: i64 = 35;
-    pub const HEIGHT: i64 = 36;
-    pub const FLEX: i64 = 37;
-    pub const MIN_WIDTH: i64 = 38;
-    pub const MIN_HEIGHT: i64 = 39;
-    pub const MAX_WIDTH: i64 = 40;
-    pub const MAX_HEIGHT: i64 = 41;
-
-    pub const CONTENT: i64 = 45;
-    pub const FONT_FAMILY: i64 = 46;
-    pub const SIZE: i64 = 47;
-    pub const WEIGHT: i64 = 48;
-    pub const COLOR: i64 = 49;
-    pub const DECORATION: i64 = 50;
-    pub const TEXT_ALIGN: i64 = 51;
-    pub const ITALIC: i64 = 52;
-    pub const RUNS: i64 = 53;
-
-    pub const VIRTUAL_HEIGHT: i64 = 60;
-    pub const VIRTUAL_WIDTH: i64 = 61;
-    pub const SCROLL_TOP: i64 = 62;
-    pub const SCROLL_LEFT: i64 = 63;
-    pub const SCHEMA: i64 = 64;
-
-    pub const VALUE: i64 = 70;
-    pub const PLACEHOLDER: i64 = 71;
-    pub const MULTILINE: i64 = 72;
-    pub const DISABLED: i64 = 73;
-
-    pub const DATA: i64 = 80;
-    pub const FORMAT: i64 = 81;
-    pub const ALT_TEXT: i64 = 82;
-    pub const MODE: i64 = 83;
-
-    pub const INTERACTIVE: i64 = 90;
-    pub const TAB_INDEX: i64 = 91;
-    pub const STYLE: i64 = 92;
-    pub const TRANSITION: i64 = 93;
-    pub const STATES: i64 = 94;
 };
 
 pub const PatchKey = struct {
@@ -164,18 +112,6 @@ pub const EnvKey = struct {
     pub const LATENCY_MS: i64 = 12;
     pub const TEXT_METRICS: i64 = 13;
 };
-
-/// Structural VNode keys — never reachable as NodeProps entries (mirrors
-/// prop-keys.ts's STRUCTURAL_PROP_NAMES / NODE_KEY_TO_PROP exclusion). Not
-/// applicable the same way in Zig (NodeProps is a closed struct, so there's
-/// no risk of a prop literally named "id" colliding with the structural
-/// slot) but kept as a named set for parity/documentation.
-pub const STRUCTURAL_NODE_KEYS = [_]i64{ NodeKey.ID, NodeKey.TYPE, NodeKey.CHILDREN, NodeKey.TEXT_ALT };
-
-fn isStructuralNodeKey(key: i64) bool {
-    for (STRUCTURAL_NODE_KEYS) |k| if (k == key) return true;
-    return false;
-}
 
 // ── WireMessage: this module's message superset ─────────────────────
 
@@ -457,157 +393,15 @@ fn encodeNode(a: Allocator, node: types.VNode) EncodingError!Value {
     try entries.append(a, .{ .key = .{ .int = NodeKey.ID }, .value = Value.int(node.id) });
     try entries.append(a, .{ .key = .{ .int = NodeKey.TYPE }, .value = .{ .string = node.node_type.toString() } });
 
-    try encodeNodePropsInto(a, &entries, node.props);
+    try props_mod.encode(a, &node.props, &entries);
 
     if (node.children.len > 0) {
         const kids = try a.alloc(Value, node.children.len);
         for (node.children, 0..) |c, i| kids[i] = try encodeNode(a, c);
         try entries.append(a, .{ .key = .{ .int = NodeKey.CHILDREN }, .value = .{ .array = kids } });
     }
-    if (node.text_alt) |ta| {
-        try entries.append(a, .{ .key = .{ .int = NodeKey.TEXT_ALT }, .value = .{ .string = ta } });
-    }
 
     return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-fn encodeDimension(d: types.Dimension) Value {
-    return switch (d) {
-        .number => |n| Value.num(n),
-        .string => |s| Value{ .string = s },
-    };
-}
-
-fn encodeSpacing(a: Allocator, s: types.Spacing) Allocator.Error!Value {
-    return switch (s) {
-        .uniform => |v| Value.num(v),
-        .axis => |arr| blk: {
-            const items = try a.alloc(Value, 2);
-            items[0] = Value.num(arr[0]);
-            items[1] = Value.num(arr[1]);
-            break :blk .{ .array = items };
-        },
-        .sides => |arr| blk: {
-            const items = try a.alloc(Value, 4);
-            for (arr, 0..) |v, i| items[i] = Value.num(v);
-            break :blk .{ .array = items };
-        },
-    };
-}
-
-fn encodeBorder(a: Allocator, b: types.BorderStyle) Allocator.Error!Value {
-    var entries: std.ArrayList(Entry) = .empty;
-    if (b.color) |c| try entries.append(a, .{ .key = .{ .str = "color" }, .value = encodeColor(c) });
-    if (b.style) |st| try entries.append(a, .{ .key = .{ .str = "style" }, .value = .{ .string = borderStyleToString(st) } });
-    if (b.width) |w| try entries.append(a, .{ .key = .{ .str = "width" }, .value = Value.num(w) });
-    return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-fn encodeShadow(a: Allocator, s: types.ShadowStyle) Allocator.Error!Value {
-    const entries = try a.alloc(Entry, 4);
-    entries[0] = .{ .key = .{ .str = "x" }, .value = Value.num(s.x) };
-    entries[1] = .{ .key = .{ .str = "y" }, .value = Value.num(s.y) };
-    entries[2] = .{ .key = .{ .str = "blur" }, .value = Value.num(s.blur) };
-    entries[3] = .{ .key = .{ .str = "color" }, .value = .{ .string = s.color } };
-    return .{ .map = entries };
-}
-
-fn encodeColor(c: types.ColorRef) Value {
-    return switch (c) {
-        .literal => |s| .{ .string = s },
-        .slot => |slot| Value.int(slot),
-    };
-}
-
-fn encodeTextRun(a: Allocator, r: types.TextRun) Allocator.Error!Value {
-    var entries: std.ArrayList(Entry) = .empty;
-    try entries.append(a, .{ .key = .{ .str = "text" }, .value = .{ .string = r.text } });
-    if (r.color) |c| {
-        try entries.append(a, .{ .key = .{ .str = "color" }, .value = encodeColor(c) });
-    }
-    if (r.weight) |w| try entries.append(a, .{ .key = .{ .str = "weight" }, .value = .{ .string = fontWeightToString(w) } });
-    if (r.italic) |it| try entries.append(a, .{ .key = .{ .str = "italic" }, .value = .{ .boolean = it } });
-    if (r.decoration) |d| try entries.append(a, .{ .key = .{ .str = "decoration" }, .value = .{ .string = textDecorationToString(d) } });
-    return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-fn encodeNodePropsInto(a: Allocator, entries: *std.ArrayList(Entry), p: types.NodeProps) EncodingError!void {
-    if (p.direction) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.DIRECTION }, .value = .{ .string = directionToString(v) } });
-    if (p.wrap) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.WRAP }, .value = .{ .boolean = v } });
-    if (p.justify) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.JUSTIFY }, .value = .{ .string = justifyToString(v) } });
-    if (p.@"align") |v| try entries.append(a, .{ .key = .{ .int = NodeKey.ALIGN }, .value = .{ .string = alignToString(v) } });
-    if (p.gap) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.GAP }, .value = Value.num(v) });
-
-    if (p.padding) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.PADDING }, .value = try encodeSpacing(a, v) });
-    if (p.margin) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.MARGIN }, .value = try encodeSpacing(a, v) });
-
-    if (p.border) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.BORDER }, .value = try encodeBorder(a, v) });
-    if (p.border_radius) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.BORDER_RADIUS }, .value = Value.num(v) });
-    if (p.background) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.BACKGROUND }, .value = encodeColor(v) });
-    if (p.opacity) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.OPACITY }, .value = Value.num(v) });
-    if (p.shadow) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.SHADOW }, .value = try encodeShadow(a, v) });
-
-    if (p.width) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.WIDTH }, .value = encodeDimension(v) });
-    if (p.height) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.HEIGHT }, .value = encodeDimension(v) });
-    if (p.flex) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.FLEX }, .value = Value.num(v) });
-    if (p.min_width) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.MIN_WIDTH }, .value = Value.num(v) });
-    if (p.min_height) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.MIN_HEIGHT }, .value = Value.num(v) });
-    if (p.max_width) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.MAX_WIDTH }, .value = Value.num(v) });
-    if (p.max_height) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.MAX_HEIGHT }, .value = Value.num(v) });
-
-    if (p.content) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.CONTENT }, .value = .{ .string = v } });
-    if (p.runs) |runs| {
-        const items = try a.alloc(Value, runs.len);
-        for (runs, 0..) |r, i| items[i] = try encodeTextRun(a, r);
-        try entries.append(a, .{ .key = .{ .int = NodeKey.RUNS }, .value = .{ .array = items } });
-    }
-    if (p.font_family) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.FONT_FAMILY }, .value = .{ .string = fontFamilyToString(v) } });
-    if (p.size) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.SIZE }, .value = Value.num(v) });
-    if (p.weight) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.WEIGHT }, .value = .{ .string = fontWeightToString(v) } });
-    if (p.color) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.COLOR }, .value = encodeColor(v) });
-    if (p.decoration) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.DECORATION }, .value = .{ .string = textDecorationToString(v) } });
-    if (p.text_align) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.TEXT_ALIGN }, .value = .{ .string = textAlignToString(v) } });
-    if (p.italic) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.ITALIC }, .value = .{ .boolean = v } });
-
-    if (p.virtual_height) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.VIRTUAL_HEIGHT }, .value = Value.num(v) });
-    if (p.virtual_width) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.VIRTUAL_WIDTH }, .value = Value.num(v) });
-    if (p.scroll_top) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.SCROLL_TOP }, .value = Value.num(v) });
-    if (p.scroll_left) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.SCROLL_LEFT }, .value = Value.num(v) });
-    if (p.template) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.SCHEMA }, .value = Value.int(v) });
-
-    if (p.value) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.VALUE }, .value = .{ .string = v } });
-    if (p.placeholder) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.PLACEHOLDER }, .value = .{ .string = v } });
-    if (p.multiline) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.MULTILINE }, .value = .{ .boolean = v } });
-    if (p.disabled) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.DISABLED }, .value = .{ .boolean = v } });
-
-    if (p.data) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.DATA }, .value = .{ .bytes = v } });
-    if (p.format) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.FORMAT }, .value = .{ .string = imageFormatToString(v) } });
-    if (p.alt_text) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.ALT_TEXT }, .value = .{ .string = v } });
-    if (p.mode) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.MODE }, .value = .{ .string = canvasModeToString(v) } });
-
-    if (p.interactive) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.INTERACTIVE }, .value = .{ .string = interactiveToString(v) } });
-    if (p.tab_index) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.TAB_INDEX }, .value = Value.int(v) });
-    if (p.style) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.STYLE }, .value = Value.int(v) });
-    if (p.transition) |v| try entries.append(a, .{ .key = .{ .int = NodeKey.TRANSITION }, .value = Value.int(v) });
-    if (p.states) |states| {
-        const items = try a.alloc(Value, states.len);
-        for (states, 0..) |s, i| items[i] = .{ .string = s };
-        try entries.append(a, .{ .key = .{ .int = NodeKey.STATES }, .value = .{ .array = items } });
-    }
-
-    // Unknown-integer-key passthrough (specs/protocol.md §1.4): re-emit
-    // whatever raw CBOR bytes were captured for an unrecognized key at
-    // its original integer key. This requires re-decoding the stashed
-    // bytes into a Value so it can be spliced back into this map (rather
-    // than storing already-parsed Values, which would need NodeProps to
-    // hold a recursive cbor.Value — an unwanted core/ <-> cbor/ coupling
-    // in a struct meant to be otherwise codec-agnostic).
-    if (p.unknown_props) |unknowns| {
-        for (unknowns) |u| {
-            const v = try cbor.decodeValue(a, u.raw);
-            try entries.append(a, .{ .key = .{ .int = @intCast(u.key) }, .value = v });
-        }
-    }
 }
 
 fn encodePatchOp(a: Allocator, op: types.PatchOp) EncodingError!Value {
@@ -616,7 +410,7 @@ fn encodePatchOp(a: Allocator, op: types.PatchOp) EncodingError!Value {
 
     if (op.set) |set_props| {
         var set_entries: std.ArrayList(Entry) = .empty;
-        try encodeNodePropsInto(a, &set_entries, set_props);
+        try props_mod.encode(a, &set_props, &set_entries);
         try entries.append(a, .{ .key = .{ .int = PatchKey.SET }, .value = .{ .map = try set_entries.toOwnedSlice(a) } });
     }
     if (op.remove) try entries.append(a, .{ .key = .{ .int = PatchKey.REMOVE }, .value = .{ .boolean = true } });
@@ -724,179 +518,22 @@ fn encodeEnv(a: Allocator, env: types.EnvInfo) Allocator.Error!Value {
 
 // ── String <-> enum tables (local to this codec) ────────────────────
 
-fn directionToString(d: types.Direction) []const u8 {
-    return switch (d) {
-        .row => "row",
-        .column => "column",
-    };
-}
-fn directionFromString(s: []const u8) ?types.Direction {
-    if (std.mem.eql(u8, s, "row")) return .row;
-    if (std.mem.eql(u8, s, "column")) return .column;
-    return null;
-}
-
-fn justifyToString(j: types.Justify) []const u8 {
-    return switch (j) {
-        .start => "start",
-        .end => "end",
-        .center => "center",
-        .between => "between",
-        .around => "around",
-        .evenly => "evenly",
-    };
-}
-fn justifyFromString(s: []const u8) ?types.Justify {
-    const map = std.StaticStringMap(types.Justify).initComptime(.{
-        .{ "start", .start }, .{ "end", .end }, .{ "center", .center },
-        .{ "between", .between }, .{ "around", .around }, .{ "evenly", .evenly },
-    });
-    return map.get(s);
-}
-
-fn alignToString(v: types.Align) []const u8 {
-    return switch (v) {
-        .start => "start",
-        .end => "end",
-        .center => "center",
-        .stretch => "stretch",
-        .baseline => "baseline",
-    };
-}
-fn alignFromString(s: []const u8) ?types.Align {
-    const map = std.StaticStringMap(types.Align).initComptime(.{
-        .{ "start", .start }, .{ "end", .end }, .{ "center", .center },
-        .{ "stretch", .stretch }, .{ "baseline", .baseline },
-    });
-    return map.get(s);
-}
-
-fn fontFamilyToString(v: types.FontFamily) []const u8 {
-    return switch (v) {
-        .proportional => "proportional",
-        .monospace => "monospace",
-    };
-}
-fn fontFamilyFromString(s: []const u8) ?types.FontFamily {
-    if (std.mem.eql(u8, s, "proportional")) return .proportional;
-    if (std.mem.eql(u8, s, "monospace")) return .monospace;
-    return null;
-}
-
-fn fontWeightToString(v: types.FontWeight) []const u8 {
-    return switch (v) {
-        .normal => "normal",
-        .bold => "bold",
-        .light => "light",
-    };
-}
-fn fontWeightFromString(s: []const u8) ?types.FontWeight {
-    if (std.mem.eql(u8, s, "normal")) return .normal;
-    if (std.mem.eql(u8, s, "bold")) return .bold;
-    if (std.mem.eql(u8, s, "light")) return .light;
-    return null;
-}
-
-fn textDecorationToString(v: types.TextDecoration) []const u8 {
-    return switch (v) {
-        .none => "none",
-        .underline => "underline",
-        .strikethrough => "strikethrough",
-    };
-}
-fn textDecorationFromString(s: []const u8) ?types.TextDecoration {
-    if (std.mem.eql(u8, s, "none")) return .none;
-    if (std.mem.eql(u8, s, "underline")) return .underline;
-    if (std.mem.eql(u8, s, "strikethrough")) return .strikethrough;
-    return null;
-}
-
-fn textAlignToString(v: types.TextAlign) []const u8 {
-    return switch (v) {
-        .left => "left",
-        .center => "center",
-        .right => "right",
-    };
-}
-fn textAlignFromString(s: []const u8) ?types.TextAlign {
-    if (std.mem.eql(u8, s, "left")) return .left;
-    if (std.mem.eql(u8, s, "center")) return .center;
-    if (std.mem.eql(u8, s, "right")) return .right;
-    return null;
-}
-
-fn borderStyleToString(v: types.BorderStyleType) []const u8 {
-    return switch (v) {
-        .solid => "solid",
-        .dashed => "dashed",
-        .dotted => "dotted",
-        .none => "none",
-    };
-}
-fn borderStyleFromString(s: []const u8) ?types.BorderStyleType {
-    if (std.mem.eql(u8, s, "solid")) return .solid;
-    if (std.mem.eql(u8, s, "dashed")) return .dashed;
-    if (std.mem.eql(u8, s, "dotted")) return .dotted;
-    if (std.mem.eql(u8, s, "none")) return .none;
-    return null;
-}
-
-fn imageFormatToString(v: types.ImageFormat) []const u8 {
-    return switch (v) {
-        .png => "png",
-        .jpeg => "jpeg",
-        .svg => "svg",
-    };
-}
-fn imageFormatFromString(s: []const u8) ?types.ImageFormat {
-    if (std.mem.eql(u8, s, "png")) return .png;
-    if (std.mem.eql(u8, s, "jpeg")) return .jpeg;
-    if (std.mem.eql(u8, s, "svg")) return .svg;
-    return null;
-}
-
-fn canvasModeToString(v: types.CanvasMode) []const u8 {
-    return switch (v) {
-        .vector2d => "vector2d",
-        .webgpu => "webgpu",
-        .remote_stream => "remote_stream",
-    };
-}
-fn canvasModeFromString(s: []const u8) ?types.CanvasMode {
-    if (std.mem.eql(u8, s, "vector2d")) return .vector2d;
-    if (std.mem.eql(u8, s, "webgpu")) return .webgpu;
-    if (std.mem.eql(u8, s, "remote_stream")) return .remote_stream;
-    return null;
-}
-
-fn interactiveToString(v: types.Interactive) []const u8 {
-    return switch (v) {
-        .clickable => "clickable",
-        .focusable => "focusable",
-    };
-}
-fn interactiveFromString(s: []const u8) ?types.Interactive {
-    if (std.mem.eql(u8, s, "clickable")) return .clickable;
-    if (std.mem.eql(u8, s, "focusable")) return .focusable;
-    return null;
-}
-
 fn columnTypeFromString(s: []const u8) ?types.ColumnType {
     const map = std.StaticStringMap(types.ColumnType).initComptime(.{
-        .{ "string", .string }, .{ "uint64", .uint64 }, .{ "int64", .int64 },
-        .{ "float64", .float64 }, .{ "bool", .bool }, .{ "timestamp", .timestamp },
+        .{ "string", .string },   .{ "uint64", .uint64 }, .{ "int64", .int64 },
+        .{ "float64", .float64 }, .{ "bool", .bool },     .{ "timestamp", .timestamp },
     });
     return map.get(s);
 }
 
 fn inputKindFromString(s: []const u8) ?types.InputKind {
     const map = std.StaticStringMap(types.InputKind).initComptime(.{
-        .{ "click", .click },        .{ "hover", .hover },
-        .{ "focus", .focus },        .{ "blur", .blur },
-        .{ "key", .key },            .{ "value_change", .value_change },
+        .{ "click", .click },                   .{ "hover", .hover },
+        .{ "focus", .focus },                   .{ "blur", .blur },
+        .{ "key", .key },                       .{ "value_change", .value_change },
         .{ "canvas_pointer", .canvas_pointer }, .{ "canvas_key", .canvas_key },
-        .{ "scroll", .scroll },      .{ "pointer_down", .pointer_down },
-        .{ "pointer_up", .pointer_up }, .{ "pointer_move", .pointer_move },
+        .{ "scroll", .scroll },                 .{ "pointer_down", .pointer_down },
+        .{ "pointer_up", .pointer_up },         .{ "pointer_move", .pointer_move },
     });
     return map.get(s);
 }
@@ -912,9 +549,15 @@ pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
     if (tuple.len == 0) return error.InvalidVector;
     const op = tuple[0].asI64() catch return error.InvalidVector;
 
+    const least: usize = switch (op) {
+        OP_TREE, OP_PATCH, OP_INPUT, OP_ENV, OP_UPDATE => 2,
+        else => 3,
+    };
+    if (tuple.len < least) return error.InvalidVector;
+
     return switch (op) {
         OP_SET => .{ .define = .{
-            .slot = @intCast(try tuple[1].asU64()),
+            .slot = try narrow(u32, tuple[1]),
             .value = try decodeSlotValue(a, tuple[2]),
         } },
         OP_TREE => .{ .tree = .{ .root = try decodeNode(a, tuple[1]) } },
@@ -927,7 +570,7 @@ pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
         OP_DATA => blk: {
             const row_decoded = try decodeDataRow(a, tuple[2]);
             break :blk .{ .data = .{
-                .schema_ref = if (tuple[1].isNull()) null else @intCast(try tuple[1].asU64()),
+                .schema_ref = if (tuple[1].isNull()) null else try narrow(u32, tuple[1]),
                 .row = row_decoded.row,
                 .row_keys = row_decoded.keys,
             } };
@@ -936,21 +579,22 @@ pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
             const cols_arr = try expectArr(tuple[2]);
             const cols = try a.alloc(types.SchemaColumn, cols_arr.len);
             for (cols_arr, 0..) |cv, i| cols[i] = try decodeSchemaColumn(cv);
-            break :blk .{ .schema = .{ .slot = @intCast(try tuple[1].asU64()), .columns = cols } };
+            break :blk .{ .schema = .{ .slot = try narrow(u32, tuple[1]), .columns = cols } };
         },
         OP_INPUT => .{ .input_msg = .{ .event = try decodeInputEvent(tuple[1]) } },
         OP_ENV => .{ .env = .{ .env_info = try decodeEnv(a, tuple[1]) } },
         OP_ERROR => .{ .error_msg = .{
             .code = try tuple[1].asString(),
             .message = try tuple[2].asString(),
-            .slot = if (tuple.len > 3 and !tuple[3].isNull()) @intCast(try tuple[3].asU64()) else null,
-            .node = if (tuple.len > 4 and !tuple[4].isNull()) @intCast(try tuple[4].asU64()) else null,
+            .slot = if (tuple.len > 3 and !tuple[3].isNull()) try narrow(u32, tuple[3]) else null,
+            .node = if (tuple.len > 4 and !tuple[4].isNull()) try narrow(u32, tuple[4]) else null,
         } },
         OP_UPDATE => blk: {
             const updates_arr = try expectArr(tuple[1]);
             const updates = try a.alloc(types.CellUpdateWire, updates_arr.len);
             for (updates_arr, 0..) |uv, i| {
                 const ut = try expectArr(uv);
+                if (ut.len < 3) return error.InvalidVector;
                 const attach: []const types.AttachEntryWire = if (ut.len > 3 and !ut[3].isNull()) attach_blk: {
                     const attach_map = try ut[3].asMap();
                     const items = try a.alloc(types.AttachEntryWire, attach_map.len);
@@ -965,9 +609,9 @@ pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
                     break :attach_blk items;
                 } else &.{};
                 updates[i] = .{
-                    .slot = @intCast(try ut[0].asU64()),
+                    .slot = try narrow(u32, ut[0]),
                     .value = try decodeCellValue(a, ut[1]),
-                    .seq = @intCast(try ut[2].asU64()),
+                    .seq = try narrow(u32, ut[2]),
                     .attach = attach,
                 };
             }
@@ -978,8 +622,9 @@ pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
             const subs = try a.alloc(types.CellSubscription, subs_arr.len);
             for (subs_arr, 0..) |sv, i| {
                 const st = try expectArr(sv);
+                if (st.len < 1) return error.InvalidVector;
                 const max_rate: ?f64 = if (st.len > 1 and !st[1].isNull()) try st[1].asF64() else null;
-                const debounce: ?u32 = if (st.len > 2 and !st[2].isNull()) @intCast(try st[2].asU64()) else null;
+                const debounce: ?u32 = if (st.len > 2 and !st[2].isNull()) try narrow(u32, st[2]) else null;
                 const coalesce: types.CoalesceMode = if (st.len > 3 and !st[3].isNull()) blk2: {
                     const s = try st[3].asString();
                     break :blk2 if (std.mem.eql(u8, s, "batch")) .batch else .latest;
@@ -987,11 +632,11 @@ pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
                 const attach: []const u32 = if (st.len > 4 and !st[4].isNull()) attach_blk: {
                     const attach_arr = try expectArr(st[4]);
                     const items = try a.alloc(u32, attach_arr.len);
-                    for (attach_arr, 0..) |av, j| items[j] = @intCast(try av.asU64());
+                    for (attach_arr, 0..) |av, j| items[j] = try narrow(u32, av);
                     break :attach_blk items;
                 } else &.{};
                 subs[i] = .{
-                    .slot = @intCast(try st[0].asU64()),
+                    .slot = try narrow(u32, st[0]),
                     .max_rate_hz = max_rate,
                     .debounce_ms = debounce,
                     .coalesce = coalesce,
@@ -1000,7 +645,7 @@ pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
             }
             const unsub_arr = try expectArr(tuple[2]);
             const unsub = try a.alloc(u32, unsub_arr.len);
-            for (unsub_arr, 0..) |uv, i| unsub[i] = @intCast(try uv.asU64());
+            for (unsub_arr, 0..) |uv, i| unsub[i] = try narrow(u32, uv);
             break :blk .{ .subscribe = .{ .subscriptions = subs, .unsubscribe = unsub } };
         },
         else => error.UnknownOpcode,
@@ -1059,9 +704,7 @@ fn decodeNode(a: Allocator, v: Value) EncodingError!types.VNode {
     const type_str = try type_val.asString();
     const node_type = types.NodeType.fromString(type_str) orelse return error.InvalidVector;
 
-    var props = types.NodeProps{};
-    var unknowns: std.ArrayList(types.UnknownProp) = .empty;
-    try decodeNodePropsFrom(a, entries, &props, &unknowns);
+    const props = try props_mod.decode(a, entries, &.{ NodeKey.ID, NodeKey.TYPE, NodeKey.CHILDREN });
 
     var children: []types.VNode = &.{};
     if (v.mapGetInt(NodeKey.CHILDREN)) |cv| {
@@ -1071,167 +714,20 @@ fn decodeNode(a: Allocator, v: Value) EncodingError!types.VNode {
         children = kids;
     }
 
-    var text_alt: ?[]const u8 = null;
-    if (v.mapGetInt(NodeKey.TEXT_ALT)) |tv| text_alt = try tv.asString();
-
-    if (unknowns.items.len > 0) props.unknown_props = try unknowns.toOwnedSlice(a);
-
     return .{
-        .id = @intCast(try id_val.asU64()),
+        .id = try narrow(u32, id_val),
         .node_type = node_type,
         .props = props,
         .children = children,
-        .text_alt = text_alt,
     };
-}
-
-fn decodeSpacing(v: Value) EncodingError!types.Spacing {
-    return switch (v) {
-        .float, .uint, .negint => .{ .uniform = @floatCast(try v.asF64()) },
-        .array => |arr| blk: {
-            if (arr.len == 2) {
-                break :blk .{ .axis = .{ @floatCast(try arr[0].asF64()), @floatCast(try arr[1].asF64()) } };
-            } else if (arr.len == 4) {
-                break :blk .{ .sides = .{ @floatCast(try arr[0].asF64()), @floatCast(try arr[1].asF64()), @floatCast(try arr[2].asF64()), @floatCast(try arr[3].asF64()) } };
-            }
-            return error.InvalidVector;
-        },
-        else => error.InvalidVector,
-    };
-}
-
-fn decodeDimension(v: Value) EncodingError!types.Dimension {
-    return switch (v) {
-        .string => |s| .{ .string = s },
-        .float, .uint, .negint => .{ .number = @floatCast(try v.asF64()) },
-        else => error.InvalidVector,
-    };
-}
-
-/// A color string, or the number of the slot that holds it.
-fn decodeColor(v: Value) EncodingError!types.ColorRef {
-    if (v == .string) return .{ .literal = v.string };
-    return .{ .slot = std.math.cast(u32, try v.asU64()) orelse return error.UnexpectedType };
-}
-
-fn decodeBorder(v: Value) EncodingError!types.BorderStyle {
-    var b = types.BorderStyle{};
-    if (v.mapGetStr("width")) |wv| b.width = @floatCast(try wv.asF64());
-    if (v.mapGetStr("color")) |cv| b.color = try decodeColor(cv);
-    if (v.mapGetStr("style")) |sv| b.style = borderStyleFromString(try sv.asString());
-    return b;
-}
-
-fn decodeShadow(v: Value) EncodingError!types.ShadowStyle {
-    var s = types.ShadowStyle{};
-    if (v.mapGetStr("x")) |xv| s.x = @floatCast(try xv.asF64());
-    if (v.mapGetStr("y")) |yv| s.y = @floatCast(try yv.asF64());
-    if (v.mapGetStr("blur")) |bv| s.blur = @floatCast(try bv.asF64());
-    if (v.mapGetStr("color")) |cv| s.color = try cv.asString();
-    return s;
-}
-
-fn decodeTextRun(v: Value) EncodingError!types.TextRun {
-    var r = types.TextRun{ .text = "" };
-    if (v.mapGetStr("text")) |tv| r.text = try tv.asString();
-    if (v.mapGetStr("color")) |cv| {
-        r.color = try decodeColor(cv);
-    }
-    if (v.mapGetStr("weight")) |wv| r.weight = fontWeightFromString(try wv.asString());
-    if (v.mapGetStr("italic")) |iv| r.italic = try iv.asBool();
-    if (v.mapGetStr("decoration")) |dv| r.decoration = textDecorationFromString(try dv.asString());
-    return r;
-}
-
-fn decodeNodePropsFrom(a: Allocator, entries: []const Entry, props: *types.NodeProps, unknowns: *std.ArrayList(types.UnknownProp)) EncodingError!void {
-    for (entries) |e| {
-        const key = switch (e.key) {
-            .int => |k| k,
-            .str => continue, // NodeProps has no open string-keyed extension point in Zig; unrecognized string keys are dropped (mirrors the TS "unknown string key" policy)
-        };
-        if (isStructuralNodeKey(key)) continue;
-        const v = e.value;
-        switch (key) {
-            NodeKey.DIRECTION => props.direction = directionFromString(try v.asString()),
-            NodeKey.WRAP => props.wrap = try v.asBool(),
-            NodeKey.JUSTIFY => props.justify = justifyFromString(try v.asString()),
-            NodeKey.ALIGN => props.@"align" = alignFromString(try v.asString()),
-            NodeKey.GAP => props.gap = @floatCast(try v.asF64()),
-            NodeKey.PADDING => props.padding = try decodeSpacing(v),
-            NodeKey.MARGIN => props.margin = try decodeSpacing(v),
-            NodeKey.BORDER => props.border = try decodeBorder(v),
-            NodeKey.BORDER_RADIUS => props.border_radius = @floatCast(try v.asF64()),
-            NodeKey.BACKGROUND => props.background = try decodeColor(v),
-            NodeKey.OPACITY => props.opacity = @floatCast(try v.asF64()),
-            NodeKey.SHADOW => props.shadow = try decodeShadow(v),
-            NodeKey.WIDTH => props.width = try decodeDimension(v),
-            NodeKey.HEIGHT => props.height = try decodeDimension(v),
-            NodeKey.FLEX => props.flex = @floatCast(try v.asF64()),
-            NodeKey.MIN_WIDTH => props.min_width = @floatCast(try v.asF64()),
-            NodeKey.MIN_HEIGHT => props.min_height = @floatCast(try v.asF64()),
-            NodeKey.MAX_WIDTH => props.max_width = @floatCast(try v.asF64()),
-            NodeKey.MAX_HEIGHT => props.max_height = @floatCast(try v.asF64()),
-            NodeKey.CONTENT => props.content = try v.asString(),
-            NodeKey.FONT_FAMILY => props.font_family = fontFamilyFromString(try v.asString()),
-            NodeKey.SIZE => props.size = @floatCast(try v.asF64()),
-            NodeKey.WEIGHT => props.weight = fontWeightFromString(try v.asString()),
-            NodeKey.COLOR => props.color = try decodeColor(v),
-            NodeKey.DECORATION => props.decoration = textDecorationFromString(try v.asString()),
-            NodeKey.TEXT_ALIGN => props.text_align = textAlignFromString(try v.asString()),
-            NodeKey.ITALIC => props.italic = try v.asBool(),
-            NodeKey.RUNS => {
-                const arr = try expectArr(v);
-                const runs = try a.alloc(types.TextRun, arr.len);
-                for (arr, 0..) |rv, i| runs[i] = try decodeTextRun(rv);
-                props.runs = runs;
-            },
-            NodeKey.VIRTUAL_HEIGHT => props.virtual_height = @floatCast(try v.asF64()),
-            NodeKey.VIRTUAL_WIDTH => props.virtual_width = @floatCast(try v.asF64()),
-            NodeKey.SCROLL_TOP => props.scroll_top = @floatCast(try v.asF64()),
-            NodeKey.SCROLL_LEFT => props.scroll_left = @floatCast(try v.asF64()),
-            NodeKey.SCHEMA => props.template = @intCast(try v.asU64()),
-            NodeKey.VALUE => props.value = try v.asString(),
-            NodeKey.PLACEHOLDER => props.placeholder = try v.asString(),
-            NodeKey.MULTILINE => props.multiline = try v.asBool(),
-            NodeKey.DISABLED => props.disabled = try v.asBool(),
-            NodeKey.DATA => props.data = try v.asBytes(),
-            NodeKey.FORMAT => props.format = imageFormatFromString(try v.asString()),
-            NodeKey.ALT_TEXT => props.alt_text = try v.asString(),
-            NodeKey.MODE => props.mode = canvasModeFromString(try v.asString()),
-            NodeKey.INTERACTIVE => props.interactive = interactiveFromString(try v.asString()),
-            NodeKey.TAB_INDEX => props.tab_index = @intCast(try v.asI64()),
-            NodeKey.STYLE => props.style = @intCast(try v.asU64()),
-            NodeKey.TRANSITION => props.transition = @intCast(try v.asU64()),
-            NodeKey.STATES => {
-                const arr = try expectArr(v);
-                const states = try a.alloc([]const u8, arr.len);
-                for (arr, 0..) |sv, i| states[i] = try sv.asString();
-                props.states = states;
-            },
-            else => {
-                // Unknown-integer-key passthrough: stash the still-raw
-                // re-encoded bytes of this single value so a later
-                // re-encode can splice it back verbatim (see
-                // encodeNodePropsInto's unknown_props handling and
-                // specs/protocol.md §1.4).
-                const raw = try cbor.encodeValue(a, v);
-                try unknowns.append(a, .{ .key = @intCast(key), .raw = raw });
-            },
-        }
-    }
 }
 
 fn decodePatchOp(a: Allocator, v: Value) EncodingError!types.PatchOp {
     const target_val = v.mapGetInt(PatchKey.TARGET) orelse return error.InvalidVector;
-    var op = types.PatchOp{ .target = @intCast(try target_val.asU64()) };
+    var op = types.PatchOp{ .target = try narrow(u32, target_val) };
 
     if (v.mapGetInt(PatchKey.SET)) |set_val| {
-        const set_map = try set_val.asMap();
-        var props = types.NodeProps{};
-        var unknowns: std.ArrayList(types.UnknownProp) = .empty;
-        try decodeNodePropsFrom(a, set_map, &props, &unknowns);
-        if (unknowns.items.len > 0) props.unknown_props = try unknowns.toOwnedSlice(a);
-        op.set = props;
+        op.set = try props_mod.decode(a, try set_val.asMap(), &.{});
     }
     if (v.mapGetInt(PatchKey.REMOVE)) |rv| op.remove = try rv.asBool();
     if (v.mapGetInt(PatchKey.REPLACE)) |rv| op.replace = try decodeNode(a, rv);
@@ -1239,18 +735,18 @@ fn decodePatchOp(a: Allocator, v: Value) EncodingError!types.PatchOp {
     if (v.mapGetInt(PatchKey.CHILDREN_INSERT)) |ci| {
         const index_val = ci.mapGetInt(PatchKey.INDEX) orelse return error.InvalidVector;
         const node_val = ci.mapGetInt(PatchKey.NODE) orelse return error.InvalidVector;
-        op.children_insert = .{ .index = @intCast(try index_val.asU64()), .node = try decodeNode(a, node_val) };
+        op.children_insert = .{ .index = try narrow(u32, index_val), .node = try decodeNode(a, node_val) };
     }
     if (v.mapGetInt(PatchKey.CHILDREN_REMOVE)) |cr| {
         const index_val = cr.mapGetInt(PatchKey.INDEX) orelse return error.InvalidVector;
-        op.children_remove = .{ .index = @intCast(try index_val.asU64()) };
+        op.children_remove = .{ .index = try narrow(u32, index_val) };
     }
     if (v.mapGetInt(PatchKey.CHILDREN_MOVE)) |cm| {
         const from_val = cm.mapGetInt(PatchKey.FROM) orelse return error.InvalidVector;
         const to_val = cm.mapGetInt(PatchKey.TO) orelse return error.InvalidVector;
-        op.children_move = .{ .from = @intCast(try from_val.asU64()), .to = @intCast(try to_val.asU64()) };
+        op.children_move = .{ .from = try narrow(u32, from_val), .to = try narrow(u32, to_val) };
     }
-    if (v.mapGetInt(PatchKey.TRANSITION)) |tv| op.transition_ref = @intCast(try tv.asU64());
+    if (v.mapGetInt(PatchKey.TRANSITION)) |tv| op.transition_ref = try narrow(u32, tv);
 
     return op;
 }
@@ -1259,12 +755,12 @@ fn decodeInputEvent(v: Value) EncodingError!types.InputEvent {
     const kind_val = v.mapGetInt(1) orelse return error.InvalidVector;
     const kind = inputKindFromString(try kind_val.asString()) orelse return error.InvalidVector;
     var e = types.InputEvent{ .kind = kind };
-    if (v.mapGetInt(0)) |tv| e.target = @intCast(try tv.asU64());
+    if (v.mapGetInt(0)) |tv| e.target = try narrow(u32, tv);
     if (v.mapGetInt(2)) |kv| e.key_name = try kv.asString();
     if (v.mapGetInt(3)) |vv| e.value = try vv.asString();
     if (v.mapGetInt(4)) |xv| e.x = @floatCast(try xv.asF64());
     if (v.mapGetInt(5)) |yv| e.y = @floatCast(try yv.asF64());
-    if (v.mapGetInt(6)) |bv| e.button = @intCast(try bv.asU64());
+    if (v.mapGetInt(6)) |bv| e.button = try narrow(u32, bv);
     if (v.mapGetInt(7)) |av| e.action = try av.asString();
     if (v.mapGetInt(8)) |stv| e.scroll_top = @floatCast(try stv.asF64());
     if (v.mapGetInt(9)) |slv| e.scroll_left = @floatCast(try slv.asF64());
@@ -1277,7 +773,7 @@ fn decodeSchemaColumn(v: Value) EncodingError!types.SchemaColumn {
     const type_val = v.mapGetInt(SchemaKey.TYPE) orelse return error.InvalidVector;
     const col_type = columnTypeFromString(try type_val.asString()) orelse return error.InvalidVector;
     var c = types.SchemaColumn{
-        .id = @intCast(try id_val.asU64()),
+        .id = try narrow(u32, id_val),
         .name = try name_val.asString(),
         .col_type = col_type,
     };
@@ -1332,16 +828,16 @@ fn decodeDataRow(a: Allocator, v: Value) EncodingError!DecodedDataRow {
 
 fn decodeEnv(a: Allocator, v: Value) EncodingError!types.EnvInfo {
     var env = types.EnvInfo{};
-    if (v.mapGetInt(EnvKey.VIEWPORT_VERSION)) |vv| env.viewport_version = @intCast(try vv.asU64());
+    if (v.mapGetInt(EnvKey.VIEWPORT_VERSION)) |vv| env.viewport_version = try narrow(u32, vv);
     if (v.mapGetInt(EnvKey.SIZE_UNIT)) |vv| env.size_unit = try vv.asString();
-    if (v.mapGetInt(EnvKey.DISPLAY_WIDTH)) |vv| env.display_width = @intCast(try vv.asU64());
-    if (v.mapGetInt(EnvKey.DISPLAY_HEIGHT)) |vv| env.display_height = @intCast(try vv.asU64());
+    if (v.mapGetInt(EnvKey.DISPLAY_WIDTH)) |vv| env.display_width = try narrow(u32, vv);
+    if (v.mapGetInt(EnvKey.DISPLAY_HEIGHT)) |vv| env.display_height = try narrow(u32, vv);
     if (v.mapGetInt(EnvKey.PIXEL_DENSITY)) |vv| env.pixel_density = @floatCast(try vv.asF64());
     if (v.mapGetInt(EnvKey.PHYSICAL_WIDTH_MM)) |vv| env.physical_width_mm = @floatCast(try vv.asF64());
     if (v.mapGetInt(EnvKey.PHYSICAL_HEIGHT_MM)) |vv| env.physical_height_mm = @floatCast(try vv.asF64());
     if (v.mapGetInt(EnvKey.GPU)) |vv| env.gpu = try vv.asBool();
     if (v.mapGetInt(EnvKey.GPU_API)) |vv| env.gpu_api = try vv.asString();
-    if (v.mapGetInt(EnvKey.COLOR_DEPTH)) |vv| env.color_depth = @intCast(try vv.asU64());
+    if (v.mapGetInt(EnvKey.COLOR_DEPTH)) |vv| env.color_depth = try narrow(u32, vv);
     if (v.mapGetInt(EnvKey.VIDEO_DECODE)) |vv| {
         const arr = try expectArr(vv);
         const items = try a.alloc([]const u8, arr.len);
@@ -1416,21 +912,40 @@ test "WireMessage.asProtocolMessage / fromProtocolMessage" {
     try std.testing.expect(err_msg.asProtocolMessage() == null);
 }
 
-test "theme colors on boxes, borders and text survive the trip" {
+test "damaged frames are refused without a crash" {
+    var random = std.Random.DefaultPrng.init(7);
+    const r = random.random();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const props: types.NodeProps = .{
-        .background = .{ .slot = 1 },
-        .border = .{ .width = 1, .color = .{ .slot = 4 } },
-        .color = .{ .slot = 4096 },
-    };
-    var entries: std.ArrayList(Entry) = .empty;
-    try encodeNodePropsInto(a, &entries, props);
-    var back: types.NodeProps = .{};
-    var unknowns: std.ArrayList(types.UnknownProp) = .empty;
-    try decodeNodePropsFrom(a, entries.items, &back, &unknowns);
-    try std.testing.expectEqual(props.background, back.background);
-    try std.testing.expectEqual(props.border, back.border);
-    try std.testing.expectEqual(props.color, back.color);
+    var kids = [_]types.VNode{.{ .id = 2, .node_type = .text, .props = .{
+        .runs = &.{.{ .text = "a", .weight = .semibold }},
+        .rules = &.{.{ .axis = .height, .source = .{ .height_of = 1 } }},
+        .range = .{ .value = 3, .split = .{ .track = 1, .stacked = true } },
+        .collection = .{ .rows = 9, .sort = .ascending },
+    }, .children = &.{} }};
+    const good = try a.dupe(u8, try encodeMessage(a, .{ .tree = .{ .root = .{ .id = 1, .node_type = .box, .props = .{
+        .padding = .{ .axis = .{ 1, 2 } },
+        .border = .{ .width = .{ .sides = .{ 0, 0, 1, 0 } }, .color = .{ .slot = 4 } },
+        .picture = .{ .icon = .check },
+    }, .children = &kids } } }));
+    _ = try decodeMessage(a, good);
+    var one = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer one.deinit();
+    for (0..20_000) |_| {
+        _ = one.reset(.retain_capacity);
+        const bytes = try one.allocator().dupe(u8, good);
+        for (0..r.intRangeAtMost(usize, 1, 4)) |_| bytes[r.uintLessThan(usize, bytes.len)] = r.int(u8);
+        const end = if (r.boolean()) bytes.len else r.uintLessThan(usize, bytes.len);
+        const got = decodeMessage(one.allocator(), bytes[0..end]) catch continue;
+        // What is accepted can be sent on.
+        _ = encodeMessage(one.allocator(), got) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {},
+        };
+    }
+    const deep = [_]u8{0x81} ** 100_000;
+    try std.testing.expectError(error.TooDeep, decodeMessage(one.allocator(), &deep));
+    const long = [_]u8{ 0x82, 0x03, 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    try std.testing.expectError(error.Truncated, decodeMessage(one.allocator(), &long));
 }

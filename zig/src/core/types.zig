@@ -11,7 +11,7 @@ const expr_mod = @import("expr.zig");
 // ── Wire format constants ──────────────────────────────────────────
 
 pub const MAGIC: u16 = 0x5650; // ASCII 'VP'
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// Session ID for messages outside any session (e.g. viewer-initiated).
 pub const SESSION_NONE: u64 = 0;
@@ -109,15 +109,19 @@ pub const Align = enum {
     baseline,
 };
 
-pub const FontFamily = enum {
-    proportional,
-    monospace,
-};
+/// From 100 (thin) to 900 (black). Any number between is allowed.
+pub const FontWeight = enum(u16) {
+    light = 300,
+    normal = 400,
+    medium = 500,
+    semibold = 600,
+    bold = 700,
+    _,
 
-pub const FontWeight = enum {
-    normal,
-    bold,
-    light,
+    /// For faces that only come in two weights.
+    pub fn heavy(w: FontWeight) bool {
+        return @intFromEnum(w) >= 600;
+    }
 };
 
 pub const TextDecoration = enum {
@@ -132,25 +136,6 @@ pub const TextAlign = enum {
     left,
     center,
     right,
-};
-
-pub const BorderStyleType = enum {
-    solid,
-    dashed,
-    dotted,
-    none,
-};
-
-pub const ImageFormat = enum {
-    png,
-    jpeg,
-    svg,
-};
-
-pub const CanvasMode = enum {
-    vector2d,
-    webgpu,
-    remote_stream,
 };
 
 /// Embedded controls expose meaning even when built from plain boxes.
@@ -204,6 +189,26 @@ pub const CollectionInfo = struct {
 };
 pub const Icon = enum { check, chevron_down, chevron_right, plus, minus, undo, redo, save, fit, plan, cube, split, close, grid, home, arrow_left, arrow_right, settings, menu, edit, folder, typography };
 
+/// What an image element shows.
+pub const Picture = union(enum) {
+    /// One that every viewer has.
+    icon: Icon,
+    /// A slot with a picture that the app supplied.
+    slot: u32,
+
+    pub fn builtin(p: ?Picture) ?Icon {
+        const set = p orelse return null;
+        return if (set == .icon) set.icon else null;
+    }
+};
+
+/// How a picture fills its box without changing its proportions, except
+/// `fill`, which stretches it.
+pub const Fit = enum { contain, cover, fill };
+
+/// Names as in CSS.
+pub const Cursor = enum { default, pointer, text, crosshair, grab, grabbing, move, ew_resize, ns_resize, nwse_resize, nesw_resize, not_allowed, wait, none };
+
 pub const Interactive = enum {
     clickable,
     focusable,
@@ -228,9 +233,8 @@ pub const Dimension = union(enum) {
 
 /// One source for an element's width or height (viewer/constraints.zig). An element may
 /// have several; earlier ones win if they cannot all hold.
-///
-/// Not part of the wire format yet: only embedding apps can set these.
 pub const SizeRule = struct {
+    axis: enum { width, height } = .width,
     bound: Bound = .at_least,
     source: Source,
     scale: f32 = 1,
@@ -253,9 +257,43 @@ pub const SizeRule = struct {
 // ── Border style ───────────────────────────────────────────────────
 
 pub const BorderStyle = struct {
-    width: ?f32 = null,
+    /// One width, or one for each side. A side of zero has no line.
+    width: ?Spacing = null,
     color: ?ColorRef = null,
-    style: ?BorderStyleType = null,
+
+    /// The width when all sides have the same one.
+    pub fn even(b: BorderStyle) ?f32 {
+        const s = b.sides();
+        return if (s[0] == s[1] and s[0] == s[2] and s[0] == s[3]) s[0] else null;
+    }
+
+    /// The lines of a border whose sides differ, as x, y, width, height.
+    /// Corners belong to the top and bottom, and stay square.
+    pub fn lines(b: BorderStyle, x: f32, y: f32, w: f32, h: f32) [4][4]f32 {
+        const s = b.sides();
+        const top = @min(s[0], h);
+        const bottom = @min(s[2], h - top);
+        const right = @min(s[1], w);
+        const left = @min(s[3], w - right);
+        const inner = h - top - bottom;
+        return .{
+            .{ x, y, w, top },
+            .{ x + w - right, y + top, right, inner },
+            .{ x, y + h - bottom, w, bottom },
+            .{ x, y + top, left, inner },
+        };
+    }
+
+    /// Top, right, bottom, left.
+    pub fn sides(b: BorderStyle) [4]f32 {
+        var out: [4]f32 = switch (b.width orelse Spacing{ .uniform = 1 }) {
+            .uniform => |v| @splat(v),
+            .axis => |v| .{ v[0], v[1], v[0], v[1] },
+            .sides => |v| v,
+        };
+        for (&out) |*v| v.* = if (std.math.isFinite(v.*)) @max(0, v.*) else 0;
+        return out;
+    }
 };
 
 // ── Shadow style ───────────────────────────────────────────────────
@@ -264,7 +302,7 @@ pub const ShadowStyle = struct {
     x: f32 = 0,
     y: f32 = 0,
     blur: f32 = 0,
-    color: []const u8 = "",
+    color: ColorRef = .{ .literal = "#00000040" },
 };
 
 // ── Text runs: inline styled spans within a text node ──────────────
@@ -310,13 +348,11 @@ pub const NodeProps = struct {
 
     // Spacing
     padding: ?Spacing = null,
-    margin: ?Spacing = null,
 
     // Visual
     border: ?BorderStyle = null,
     border_radius: ?f32 = null,
     background: ?ColorRef = null,
-    opacity: ?f32 = null,
     shadow: ?ShadowStyle = null,
 
     // Sizing
@@ -327,15 +363,13 @@ pub const NodeProps = struct {
     min_height: ?f32 = null,
     max_width: ?f32 = null,
     max_height: ?f32 = null,
-    /// Horizontal rules. Retain this name for existing embedding apps.
-    size_rules: ?[]const SizeRule = null,
-    height_rules: ?[]const SizeRule = null,
+    /// Sizes that follow other elements. See viewer/constraints.zig.
+    rules: ?[]const SizeRule = null,
 
     // Text
     content: ?[]const u8 = null,
-    font_family: ?FontFamily = null,
-    /// A named face (viewer/faces.zig). `size` and `weight` on the node win
-    /// over the face's. Not part of the wire format yet.
+    /// A named face (viewer/faces.zig), such as "mono". `size` and `weight`
+    /// on the node win over the face's.
     face: ?[]const u8 = null,
     size: ?f32 = null,
     weight: ?FontWeight = null,
@@ -355,11 +389,13 @@ pub const NodeProps = struct {
     runs: ?[]const TextRun = null,
 
     // Scroll
-    virtual_height: ?f32 = null,
-    virtual_width: ?f32 = null,
     scroll_top: ?f32 = null,
     scroll_left: ?f32 = null,
-    template: ?u32 = null, // slot ref for row template
+    /// Width and height of everything a scroll area could show, when the app
+    /// builds only the part on screen. For the scroll bars.
+    content_size: ?[2]f32 = null,
+    /// The slot of a data schema. Rows sent for it belong to this area's text.
+    schema: ?u32 = null,
 
     // Input
     input_mode: ?InputMode = null,
@@ -369,22 +405,16 @@ pub const NodeProps = struct {
     value: ?[]const u8 = null,
     placeholder: ?[]const u8 = null,
     multiline: ?bool = null,
-    disabled: ?bool = null,
+    /// The most characters (Unicode code points) a person can enter.
+    max_length: ?u32 = null,
+    /// A password. Shown as dots, and kept out of accessibility data.
+    secret: ?bool = null,
 
     // Image
-    data: ?[]const u8 = null,
-    format: ?ImageFormat = null,
-    alt_text: ?[]const u8 = null,
+    picture: ?Picture = null,
+    fit: ?Fit = null,
 
-    // Canvas
-    mode: ?CanvasMode = null,
-
-    // Embedded drawing slots and vector icons. Hosts draw a surface behind
-    // the interface, falling back to alt_text on other targets.
-    surface: ?bool = null,
-    icon: ?Icon = null,
-
-    // Embedded accessibility and action metadata.
+    // Accessibility and actions
     toggle: ?bool = null,
     role: ?Role = null,
     collection: ?CollectionInfo = null,
@@ -395,13 +425,14 @@ pub const NodeProps = struct {
 
     // Interactive behaviors
     interactive: ?Interactive = null,
+    /// Zero follows the order of the elements. Minus one leaves it out of
+    /// the Tab order.
     tab_index: ?i32 = null,
+    /// Pointer shape. By default it follows what the element does.
+    cursor: ?Cursor = null,
 
     // Style slot reference
     style: ?u32 = null,
-
-    // Transition reference
-    transition: ?u32 = null,
 
     // Text projection override
     text_alt: ?[]const u8 = null,
@@ -431,26 +462,24 @@ pub const NodeProps = struct {
 /// like a prototype. There is only one level: a look has no parent. To change
 /// it for one element, take a private copy with `RenderNode.editLook`.
 pub const Look = Part(&.{
-    "direction",  "wrap",       "justify",       "align",         "gap",       "padding",
-    "margin",     "border",     "border_radius", "background",    "opacity",   "shadow",
-    "width",      "height",     "flex",          "min_width",     "min_height", "max_width",
-    "max_height", "font_family", "face",         "size",          "weight",    "color",
-    "decoration", "text_align", "text_overflow", "min_text_size", "line_height", "italic",
+    "direction",     "wrap",          "justify",    "align",      "gap",        "padding",
+    "border",        "border_radius", "background", "shadow",     "width",      "height",
+    "flex",          "min_width",     "min_height", "max_width",  "max_height", "face",
+    "size",          "weight",        "color",      "decoration", "text_align", "text_overflow",
+    "min_text_size", "line_height",   "italic",     "fit",        "cursor",
 });
 
 /// What belongs to one element.
 pub const Own = Part(&.{
-    "content",     "name",     "value",    "placeholder", "description", "action",
-    "states",      "role",     "icon",     "interactive", "tab_index",   "scroll_top",
-    "scroll_left", "disabled", "toggle",   "multiline",   "surface",     "input_mode",
-    "preserve_focus",
+    "content",     "name",   "value",     "placeholder", "description",    "action",
+    "states",      "role",   "picture",   "interactive", "tab_index",      "scroll_top",
+    "scroll_left", "toggle", "multiline", "input_mode",  "preserve_focus", "secret",
+    "max_length",
 });
 
 /// What few elements have. Takes space only in those that do.
 pub const Extra = Part(&.{
-    "collection", "range",    "runs",           "size_rules",    "height_rules", "alt_text",
-    "text_alt",   "data",     "format",         "mode",          "template",     "virtual_height",
-    "virtual_width", "style", "transition",     "unknown_props",
+    "collection", "range", "runs", "rules", "text_alt", "content_size", "schema", "style", "unknown_props",
 });
 
 pub const no_look: Look = .{};
@@ -505,7 +534,6 @@ pub const VNode = struct {
     node_type: NodeType,
     props: NodeProps,
     children: []VNode,
-    text_alt: ?[]const u8 = null,
 };
 
 // ── Computed layout ────────────────────────────────────────────────
@@ -1201,7 +1229,7 @@ test "FrameHeader size" {
     // The wire header is 24 bytes:
     // 2 magic + 1 version + 1 type + 4 length + 8 session + 8 seq
     try std.testing.expectEqual(@as(u16, 0x5650), MAGIC);
-    try std.testing.expectEqual(@as(u8, 2), PROTOCOL_VERSION);
+    try std.testing.expectEqual(@as(u8, 3), PROTOCOL_VERSION);
 }
 
 test "default NodeProps" {

@@ -138,7 +138,7 @@ pub const Controls = struct {
             .gap = 6,
             .padding = .{ .axis = .{ 0, if (compact) 0 else 12 } },
             .background = fill,
-            .border = .{ .width = 1, .color = if (o.primary) fill else self.color(.button_border) },
+            .border = .{ .width = .{ .uniform = 1 }, .color = if (o.primary) fill else self.color(.button_border) },
             .border_radius = RADIUS,
         });
         if (o.icon) |kind| {
@@ -158,7 +158,7 @@ pub const Controls = struct {
         return .{ .id = id, .node_type = .image, .props = .{
             .width = .{ .number = size },
             .height = .{ .number = size },
-            .icon = kind,
+            .picture = .{ .icon = kind },
             .color = tint,
             .states = states,
         }, .children = &.{} };
@@ -203,7 +203,7 @@ pub const Controls = struct {
                 .border_radius = 4,
                 .background = fill,
                 .states = states,
-                .border = .{ .width = 1, .color = if (o.checked) fill else self.color(.button_border) },
+                .border = .{ .width = .{ .uniform = 1 }, .color = if (o.checked) fill else self.color(.button_border) },
             },
             .children = if (o.checked) try self.arena.dupe(VNode, &.{tick}) else &.{},
         };
@@ -251,7 +251,7 @@ pub const Controls = struct {
             .height = .{ .number = 18 },
             .border_radius = 9,
             .background = .token(Token.surface_raised),
-            .border = .{ .width = 3, .color = tint },
+            .border = .{ .width = .{ .uniform = 3 }, .color = tint },
         } };
         return .{ .id = id, .node_type = .box, .children = kids, .props = .{
             .direction = .row,
@@ -264,7 +264,7 @@ pub const Controls = struct {
             .name = o.name,
             .role = .slider,
             .interactive = .focusable,
-            .disabled = o.disabled,
+            .states = if (o.disabled) &.{"disabled"} else &.{},
             .action = o.action,
         } };
     }
@@ -303,7 +303,7 @@ pub const Controls = struct {
             .@"align" = .center,
             .justify = .center,
             .background = self.color(.button),
-            .border = .{ .width = 1, .color = self.color(.field_border) },
+            .border = .{ .width = .{ .uniform = 1 }, .color = self.color(.field_border) },
         } };
     }
 
@@ -346,7 +346,7 @@ pub const Controls = struct {
             .border_radius = RADIUS,
             .padding = .{ .axis = .{ 0, 8 } },
             .background = self.color(.button),
-            .border = .{ .width = 1, .color = self.color(.field_border) },
+            .border = .{ .width = .{ .uniform = 1 }, .color = self.color(.field_border) },
         });
         result.children = try self.arena.dupe(VNode, &.{ result.children[0], icon(id + 2, .chevron_down, 16, tint, states) });
         return result;
@@ -387,7 +387,7 @@ pub const Controls = struct {
             .min_height = HEIGHT,
             .padding = .{ .axis = .{ 4, 8 } },
             .background = self.color(.field),
-            .border = .{ .width = 1, .color = self.color(.field_border) },
+            .border = .{ .width = .{ .uniform = 1 }, .color = self.color(.field_border) },
             .border_radius = RADIUS,
             .color = self.color(.field_text),
             .states = o.states,

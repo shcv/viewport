@@ -13,7 +13,7 @@ pub const Surface = struct {
 
     pub fn get(tree: *types.RenderTree, id: u32) ?Surface {
         const node = tree.node_index.get(id) orelse return null;
-        if (node.node_type != .canvas or !(node.props.surface orelse false)) return null;
+        if (node.node_type != .canvas) return null;
         return .{ .tree = tree, .node = node, .bounds = node.computed_layout orelse return null };
     }
 

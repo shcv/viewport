@@ -165,9 +165,13 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
             }
         }
     }
-    if (node.look.border) |b| {
+    if (node.look.border) |b| border: {
         const bc = if (b.color) |c| (ctx.resolveColorRef(c, states) orelse FALLBACK_BORDER) else FALLBACK_BORDER;
-        const bw = b.width orelse 1;
+        const bw = b.even() orelse {
+            for (b.lines(rect.x, rect.y, rect.width, rect.height)) |l| if (l[2] > 0 and l[3] > 0) fb.fillRect(l[0], l[1], l[2], l[3], bc);
+            break :border;
+        };
+        if (bw == 0) break :border;
         if (radius > 0) {
             fb.strokeRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bw, bc);
         } else {
@@ -183,7 +187,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
         },
         .input => try paintInput(ctx, node, fb, rect),
         .image, .canvas => image: {
-            if (node.props.icon) |icon| {
+            if (types.Picture.builtin(node.props.picture)) |icon| {
                 const icons = @import("icons.zig");
                 const side = icons.pixels(@min(rect.width, rect.height));
                 const size: f32 = @floatFromInt(side);
@@ -191,8 +195,8 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
                 fb.drawGlyphBitmap(rect.x + @floor((rect.width - size) / 2), rect.y + @floor((rect.height - size) / 2), side, side, try icons.draw(ctx.arena, icon, side), tint orelse FALLBACK_TEXT);
                 break :image;
             }
-            if ((node.props.surface orelse false) and node.children.items.len != 0) break :image;
-            const alt = node.extra.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
+            if (node.node_type == .canvas and node.children.items.len != 0) break :image;
+            const alt = node.props.name orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
             fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, FALLBACK_BORDER);
             fb.pushClip(rect.x, rect.y, rect.width, rect.height);
             _ = fb.drawText(rect.x + 3, rect.y + 3, alt, node.look.size, FALLBACK_MUTED, .{});
@@ -201,7 +205,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
         .box, .scroll => {},
     }
 
-    if (node.node_type == .scroll or (node.props.surface orelse false)) {
+    if (node.node_type == .scroll or node.node_type == .canvas) {
         fb.pushClip(rect.x, rect.y, rect.width, rect.height);
         for (node.children.items) |child| try paintNode(ctx, child, fb);
         fb.popClip();
@@ -235,7 +239,7 @@ pub fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
     const decoration = run.decoration orelse node.look.decoration;
     return .{
         .color = color orelse FALLBACK_TEXT,
-        .bold = weight == .bold,
+        .bold = if (weight) |w| w.heavy() else false,
         .underline = decoration == .underline,
         .strikethrough = decoration == .strikethrough,
     };
@@ -440,7 +444,7 @@ test "explicit border literal overrides the fallback border color" {
     var root = try makeNode(a, 1, .box, .{
         .width = .{ .number = 10 },
         .height = .{ .number = 10 },
-        .border = .{ .width = 1, .color = .{ .literal = "#ff0000" } },
+        .border = .{ .width = .{ .uniform = 1 }, .color = .{ .literal = "#ff0000" } },
     });
     defer {
         root.deinit();

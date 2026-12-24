@@ -55,7 +55,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
           direction: 'column',
           gap: 4,
           padding: [1, 2, 3, 4],
-          border: { width: 1, color: '#333333', style: 'solid' },
+          border: { width: 1, color: '#333333' },
           background: '#ffffff',
           states: ['selected', 'hover'],
         },
@@ -66,7 +66,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
             props: {
               content: 'plain fallback',
               runs: [
-                { text: 'added ', color: '#22c55e', weight: 'bold' },
+                { text: 'added ', color: '#22c55e', weight: 700 },
                 { text: 'removed', color: '#ef4444', decoration: 'strikethrough' },
               ],
             },
@@ -77,10 +77,64 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
             props: {
               shadow: { x: 0, y: 2, blur: 8, color: '#00000055' },
               borderRadius: 6,
-              opacity: 0.9,
             },
             textAlt: 'a decorative box',
           },
+        ],
+      },
+    },
+  },
+
+  // ── TREE: size rules, controls, pictures and accessibility data ───
+  {
+    name: 'tree-controls',
+    message: {
+      type: MessageType.TREE,
+      root: {
+        id: 1,
+        type: 'box',
+        props: {
+          direction: 'row',
+          border: { width: [0, 0, 1, 0], color: 4 },
+          role: 'grid',
+          collection: { rows: 40, columns: 2, sort: 'ascending' },
+        },
+        children: [
+          {
+            id: 2,
+            type: 'text',
+            props: {
+              content: 'Width',
+              face: 'mono',
+              weight: 650,
+              textOverflow: 'ellipsis',
+              lineHeight: 1.5,
+              rules: [
+                { axis: 'width', bound: 'equal', source: { naturalOf: 3 }, scale: 1, add: 0 },
+                { axis: 'height', bound: 'at-least', source: { units: 20.5 }, scale: 0.5, add: -4 },
+              ],
+            },
+          },
+          {
+            id: 3,
+            type: 'input',
+            props: { value: '3.25', inputMode: 'decimal', maxLength: 12, secret: false, preserveFocus: true, tabIndex: -1 },
+          },
+          { id: 4, type: 'image', props: { picture: 'chevron-down', fit: 'cover', name: 'Open' } },
+          { id: 5, type: 'image', props: { picture: 300 } },
+          {
+            id: 6,
+            type: 'box',
+            props: {
+              role: 'slider',
+              description: 'Ceiling height',
+              action: 'set-height',
+              toggle: true,
+              cursor: 'ew-resize',
+              range: { min: 0, max: 4, step: 0.25, value: 2.5, split: { track: 1, stacked: false } },
+            },
+          },
+          { id: 7, type: 'scroll', props: { contentSize: [200, 9000], scrollTop: 120, schema: 256 } },
         ],
       },
     },

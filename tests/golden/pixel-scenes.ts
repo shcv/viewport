@@ -59,7 +59,7 @@ export const SCENES: SceneSpec[] = [
           props: {
             runs: [
               { text: 'Hello ', color: '#cc2222' },
-              { text: 'World', color: '#2255cc', weight: 'bold' },
+              { text: 'World', color: '#2255cc', weight: 700 },
             ],
           },
         },

@@ -38,7 +38,8 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
-import { textOf, sliceRuns } from '../../core/text-runs.js';
+import { borderSides, borderLines, evenBorder } from '../../core/layout.js';
+import { textOf, sliceRuns, isBold } from '../../core/text-runs.js';
 import { ViewerCore } from '../viewer-core.js';
 import { TokenSlot } from '../../core/slots.js';
 import { Framebuffer, toRGBA, type RGBA } from './raster.js';
@@ -330,8 +331,13 @@ export class NativeViewer implements ViewerBackend {
         this.color(
           this.core.slots.resolveProp(node.props.border.color, this.core.statesFor(node)),
         ) ?? FALLBACK_BORDER;
-      const bw = node.props.border.width ?? 1;
-      if (radius > 0) {
+      const sides = borderSides(node.props.border);
+      const bw = evenBorder(sides);
+      if (bw === null) {
+        for (const [x, y, w, h] of borderLines(sides, rect)) fb.fillRect(x, y, w, h, bc);
+      } else if (bw === 0) {
+        // No line
+      } else if (radius > 0) {
         fb.strokeRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bw, bc);
       } else {
         fb.strokeRect(rect.x, rect.y, rect.width, rect.height, bw, bc);
@@ -352,7 +358,7 @@ export class NativeViewer implements ViewerBackend {
         break;
       case 'image':
       case 'canvas': {
-        const alt = node.props.altText ?? (node.type === 'canvas' ? '[canvas]' : '[image]');
+        const alt = node.props.name ?? (node.type === 'canvas' ? '[canvas]' : '[image]');
         fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, FALLBACK_BORDER);
         fb.pushClip(rect.x, rect.y, rect.width, rect.height);
         fb.drawText(rect.x + 3, rect.y + 3, alt, node.props.size, FALLBACK_MUTED);
@@ -380,7 +386,7 @@ export class NativeViewer implements ViewerBackend {
       : this.core.resolveProp(node, 'color');
     return {
       color: this.color(colorValue) ?? FALLBACK_TEXT,
-      bold: (run.weight ?? node.props.weight) === 'bold',
+      bold: isBold(run.weight ?? node.props.weight),
       underline: (run.decoration ?? node.props.decoration) === 'underline',
       strikethrough: (run.decoration ?? node.props.decoration) === 'strikethrough',
     };

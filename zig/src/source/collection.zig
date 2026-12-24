@@ -109,13 +109,13 @@ pub fn grid(arena: Allocator, rows: []VNode, tracks: []const Track, gap: f32) !v
             const p = &cell.props;
             p.width = null;
             p.flex = null;
-            p.size_rules = null;
+            p.rules = null;
             switch (track) {
                 .fixed => |width| p.width = .{ .number = width },
                 .fraction => |weight| p.flex = weight,
                 .fit => {
                     refs.?[i] = .{ .source = .{ .natural_of = cell.id } };
-                    p.size_rules = if (i == 0) refs.? else try arena.dupe(Rule, &.{.{ .bound = .equal, .source = .{ .width_of = rows[0].children[col].id } }});
+                    p.rules = if (i == 0) refs.? else try arena.dupe(Rule, &.{.{ .bound = .equal, .source = .{ .width_of = rows[0].children[col].id } }});
                 },
             }
         }

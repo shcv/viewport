@@ -19,29 +19,37 @@ function autoId(): number {
   return nextId++;
 }
 
-type BoxProps = Pick<
+/** What any element can say about itself. */
+type Meaning = Pick<
   NodeProps,
-  | 'direction' | 'wrap' | 'justify' | 'align' | 'gap'
-  | 'padding' | 'margin' | 'border' | 'borderRadius'
-  | 'background' | 'opacity' | 'shadow'
-  | 'width' | 'height' | 'flex' | 'minWidth' | 'minHeight' | 'maxWidth' | 'maxHeight'
-  | 'interactive' | 'tabIndex' | 'style' | 'transition' | 'states'
+  'role' | 'name' | 'description' | 'action' | 'toggle' | 'collection' | 'range' | 'cursor' | 'preserveFocus'
 >;
 
-type TextProps = Pick<
+type BoxProps = Meaning & Pick<
   NodeProps,
-  | 'content' | 'runs' | 'fontFamily' | 'size' | 'weight' | 'color'
+  | 'direction' | 'wrap' | 'justify' | 'align' | 'gap'
+  | 'padding' | 'border' | 'borderRadius'
+  | 'background' | 'shadow'
+  | 'width' | 'height' | 'flex' | 'minWidth' | 'minHeight' | 'maxWidth' | 'maxHeight' | 'rules'
+  | 'interactive' | 'tabIndex' | 'style' | 'states'
+>;
+
+type TextProps = Meaning & Pick<
+  NodeProps,
+  | 'content' | 'runs' | 'face' | 'size' | 'weight' | 'color'
+  | 'textOverflow' | 'minTextSize' | 'lineHeight'
+  | 'width' | 'height' | 'flex' | 'minWidth' | 'maxWidth' | 'padding' | 'rules'
   | 'decoration' | 'textAlign' | 'italic' | 'style' | 'states'
 >;
 
 type ScrollProps = BoxProps & Pick<
   NodeProps,
-  'virtualHeight' | 'virtualWidth' | 'scrollTop' | 'scrollLeft' | 'schema'
+  'contentSize' | 'scrollTop' | 'scrollLeft' | 'schema'
 >;
 
-type InputFieldProps = Pick<
+type InputFieldProps = Meaning & Pick<
   NodeProps,
-  'value' | 'placeholder' | 'multiline' | 'disabled' | 'width' | 'style'
+  'value' | 'placeholder' | 'multiline' | 'inputMode' | 'maxLength' | 'secret' | 'states' | 'width' | 'style'
 >;
 
 /** Create a box layout node. */
@@ -107,7 +115,7 @@ export function separator(id?: number): VNode {
 
 /** Create an image node. */
 export function image(
-  props: Pick<NodeProps, 'altText' | 'width' | 'height' | 'format'> & { id?: number }
+  props: Pick<NodeProps, 'picture' | 'fit' | 'name' | 'width' | 'height'> & { id?: number }
 ): VNode {
   const { id, ...rest } = props;
   return {
@@ -119,7 +127,7 @@ export function image(
 
 /** Create a canvas node. */
 export function canvas(
-  props: Pick<NodeProps, 'width' | 'height' | 'altText' | 'mode'> & { id?: number }
+  props: Pick<NodeProps, 'name' | 'width' | 'height'> & { id?: number }
 ): VNode {
   const { id, ...rest } = props;
   return {
@@ -160,7 +168,7 @@ export function heading(
   content: string,
   id?: number
 ): VNode {
-  return text({ id, content, weight: 'bold', size: 20 });
+  return text({ id, content, weight: 700, size: 20 });
 }
 
 /** A styled label text. */
@@ -168,7 +176,7 @@ export function label(
   content: string,
   id?: number
 ): VNode {
-  return text({ id, content, weight: 'bold' });
+  return text({ id, content, weight: 700 });
 }
 
 /** A dim/muted text (references the standard text-secondary token). */

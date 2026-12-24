@@ -1,7 +1,12 @@
 #+TITLE: Review of the element properties
 #+DATE: 2026-12-24
 
-Status: recommendations, not yet adopted. The set was generated early and never reviewed.
+Status: adopted 2026-12-24 with one correction; the result is in =specs/protocol.md= §4.2a. The set was generated early
+and never reviewed before.
+
+Correction: =template= stays, under its wire name =schema=. The review said nothing could set it. That was true only in
+Zig, where it needed a second slot that nothing filled. In TypeScript a scroll area uses it to include the data rows
+sent for a schema in its text, and the file browser example does. Zig now does the same.
 
 * The rule
 A property belongs on an element only if both hold:
@@ -64,7 +69,7 @@ It should also apply to at least one real screen, and there should be one way to
 | scroll_top | works | keep |
 | scroll_left | moves long text only; a scroll area cannot move sideways, which wide tables need | fix |
 | virtual_height, virtual_width | no effect here. But the viewer needs the full size to draw a scroll bar when only visible rows exist | merge into one, build |
-| template | nothing can set it any more. Lists that build visible rows replaced it | remove |
+| template | (as =schema=) adds data rows to the text of a scroll area; see the correction above | keep as =schema= |
 
 ** Input
 | Property | Finding | Verdict |
@@ -129,8 +134,8 @@ It should also apply to at least one real screen, and there should be one way to
 | right-to-left layout | A setting for the window. Not needed by the application |
 
 * Result
-65 properties become 57:
-- 13 go: margin, opacity, font_family, template, disabled, format, alt_text, mode, surface, transition, and one each
+65 properties become 58:
+- 12 go: margin, opacity, font_family, disabled, format, alt_text, mode, surface, transition, and one each
   from merging the size rules, the full scroll size, and icons with pictures.
 - 5 are new: cursor, max_length, secret, fit, anchor.
 - 5 that did nothing get built: wrap, shadow, full scroll size, style, pictures.
