@@ -14,13 +14,18 @@ TypeScript and Zig, at Isoform commit =eb2d6fa=. Measurements are in =specs/desi
 1. *A variable-length integer kind.* Element IDs, counts and slot numbers are mostly small, but must allow 32 bits. In
    our table they take 4 bytes where 1 or 2 would do. Minimal varints are already in the format for headers and
    lengths, so there would still be one encoding for each value. They have no fixed size, so the positioned form would
-   store them at full width.
+   store them at full width. A *list of varints* matters most: with elements stored as columns, it and item 2
+   take the 1,000-row table from 135 KB to 76 KB, where the same content is 107 KB in CBOR. Columns with fixed widths
+   reach only 126 KB.
 2. *Variable-length size prefixes for list items.* Our elements need the 4-byte prefix because a text may be long, and
-   nearly all are under 100 bytes. That is 3 wasted bytes for each element. Together these two are 21% of the table's bytes.
+   nearly all are under 100 bytes. That is 3 wasted bytes for each element. Together these two are 25% of the table's bytes.
 3. *Writing nested messages in place.* =TaggedWriter= needs a finished inner message, so each level is built in its own
    buffer and copied. A =begin(id)= and =end()= pair could close up the length afterwards.
+   Being added on 2026-12-24 for fields. Messages in a list need the same: open the list, then open and close each item
+   with its size prefix. Ours are nearly all in lists.
 4. *Generated Zig:*
    - It drops unknown fields in messages with the =skip= policy. =docs/bindings.md= §3 says they are kept.
+     Being fixed on 2026-12-24.
    - It copies every string. A choice to point into the input would suit viewers, which keep the message anyway.
    - 4,158 lines for this schema. A small generic decoder with a table for each message would be shorter.
 5. *TypeScript has no typed layer yet.* The runtime gives bytes for each field, and does not read the binding profile,

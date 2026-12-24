@@ -1062,16 +1062,40 @@ those bytes unchanged. Its shape differs from the CBOR messages:
 | Counter example app | 320 | 268 | 417 |
 
 - The savings come from the shape. The format itself costs 27 to 56% more than CBOR here, because every number and
-  every list item's size has a fixed width. With variable-length integers for these the table would be about 107 KB,
-  the same as CBOR.
+  every list item's size has a fixed width. With variable-length integers for these the table would be about 102 KB,
+  5% less than CBOR.
 - Deflated, the table is 24.4 KB in CBOR now and 19.7 KB in Isoform. The example apps come out 11 to 19% larger.
 - Zig, 5,001 elements, to and from the viewer's own types: encoding 0.42 ms against 1.53, decoding 0.23 against 1.37.
   Most of this is the shape, and our CBOR decoder building a generic value first. With the same shape, small messages
   differed by about 1.4 times (above).
 - TypeScript is slower than `cborg`: 26 ms against 16 to encode, 7.5 against 5.7 to decode, for the same table.
 
-Recommended: keep this shape whatever the format, and adopt Isoform if it gains a variable-length integer. Not
-decided. Not covered yet: the other messages, and passing on fields that a build does not know.
+**Columns instead of one message for each element (2026-12-24, measured, not built).** Suggested from the Isoform
+side: IDs, types, look numbers and child counts each in a list of their own, one bit for each element that has data
+of its own, and a list of only that data. Sizes were worked out by rearranging the encoded messages above:
+
+| Bytes | CBOR, new shape | Isoform now | Columns, fixed widths | Rows, varints | Columns, varints |
+|---|---|---|---|---|---|
+| Table, 1,000 rows | 106,619 | 134,939 | 125,579 | 101,813 | 75,568 |
+| Same, deflated | 24,814 | 19,728 | 20,395 | 18,736 | 8,174 |
+| One more row | 119 | 156 | 156 | 127 | 108 |
+| Table example app | 2,493 | 3,260 | 3,052 | 2,510 | 2,080 |
+| Counter example app | 268 | 417 | 388 | 325 | 284 |
+
+- With varints, IDs are stored as the difference from the one expected, look numbers and counts as they are, and each
+  list item's size as a varint. Isoform has none of these list kinds yet.
+- Sending IDs as runs of consecutive numbers and counts only for parents takes the table to 93,592 bytes with fixed
+  widths. That is mostly the test: its IDs are in order. In the table example app 109 elements make 103 runs, and it
+  costs 5% more.
+- Columns were at most 11% larger than CBOR (the status board), and otherwise 17% smaller to 6% larger on pages.
+- Not measured: speed. Encoding needs the columns gathered first. Decoding should gain, with no record to parse for
+  each element.
+
+Recommended: columns with varints, if Isoform gains lists of varints and varint sizes for list items. Without them,
+keep rows. Not decided. Not covered yet: the other messages, and passing on fields that a build does not know.
+
+The positioned form is not worth a second encoding for now. A tagged list of fixed or varint numbers is already one
+block to read in place, and text already points into the message.
 
 ### Extensibility & forward-compatibility
 
