@@ -26,8 +26,6 @@ cost Viewport its thinness. App-drawn areas are now in scope, but the content dr
 
 Rules:
 
-1. No CAD or 3D concepts enter the protocol. If only the application could use a feature, it belongs there.
-2. The application's core depends on neither Viewport nor Qt. An adapter connects them.
 3. Pointer movement inside an app-drawn area goes straight to the embedded app, without the
    subscription layer's rate limits.
 4. A drawing must supply text, and may supply a list of named objects with roles, bounds and actions.
@@ -244,3 +242,57 @@ direction. Record cases that are not, and change the model only when a real one 
 Rejected: a general solver such as Apple's Auto Layout. Conflicts are harder to trace, and text height
 depends on width in a way its equations do not fit. One could be added later inside a single container.
 
+## 13. Components (adopted 2026-12-23; core built)
+
+**The library supplies primitives, and every standard control is built from the public API that apps use.** If
+a control needs private access, a primitive is missing. Viewport should help people build applications, not
+offer a fixed set of widgets.
+
+**A component is a plain function** that adds elements and asks what happened to them:
+
+```c
+while (vp_next(ui) > 0) {
+    if (vp_button(ui, "add", "Add")) app->count++;
+}
+```
+
+- **One place per control.** Its elements, events and private state are together. There are no callbacks or
+  component objects, so any language that can call C can define components, not just use them.
+- **The loop runs again if a component used the event.** Every element then shows the new data. Only the last
+  tree is laid out, and building is a small part of a frame. Rejected: showing the change one frame late, as
+  Dear ImGui does; messages and an update function, which split each control in two.
+- **Keys, not numbers.** A key is unique within the nearest keyed element, and rows use their own ID. An element
+  keeps its ID, focus and state when others appear or lists change order. Rejected: numbering by position, which
+  loses focus when something is inserted, and by source line, which other languages do not have.
+- **State lasts as long as its component is built.** Lasting data belongs to the app.
+- **Mistakes are collected.** Building continues with a spare element, and `next` reports the first problem. The
+  last good frame stays.
+- **Draw on surfaces after the loop, then finish the frame.** Finishing drops focus and presses for elements
+  that are gone, so it must know the objects on surfaces.
+
+**One base library.** The core and controls are Zig behind the C interface. Other languages call them instead of
+writing their own. In Zig the same functions inline, and the fixed part of a look is a constant made by the
+compiler.
+
+**Speed.** Measured on one desktop with the built-in bitmap font, 851 elements, before and after:
+
+| Step | Before | After |
+|---|---|---|
+| Build the tree | 102 µs | 27 µs |
+| Layout | 447 µs | 117 µs |
+| Colors, accessibility and draw list | 613 µs | 181 µs |
+
+- Helper calls were not the main cost. Colors were worked out again for every element, and layout measured each
+  child several times per level. That grew exponentially with nesting: 53 elements 12 deep took 4.2 ms, now
+  about 0.02 ms. A separator in the innermost box still makes that case slow (0.7 ms), because its size depends
+  on the space offered.
+- A test compares 1,500 random layouts with and without the remembered sizes.
+- Next, if needed: elements are 960 bytes each, mostly unset properties.
+
+**State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field),
+`include/viewport.h` (C). `examples/c` uses it, with a control of its own.
+
+**Not done, in order:**
+1. Primitives: general popups, right-click, images, app-supplied icons, and shadows, opacity, margins and wrapping
+   rows, which are accepted but not drawn. Shortcuts and scrolling inside components.
+4. A markup layer in the style of QML, producing the same calls.

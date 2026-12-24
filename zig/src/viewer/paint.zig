@@ -65,9 +65,7 @@ pub const Ctx = struct {
     }
 
     pub fn resolveToken(self: *Ctx, token: TokenSlot, states: []const []const u8) ?RGBA {
-        const resolved = self.core.slots.resolve(self.arena, @intFromEnum(token), states) catch return null;
-        if (resolved != .string) return null;
-        return raster.toRGBA(resolved.string);
+        return self.slotColor(@intFromEnum(token), states);
     }
 
     /// The outline of an element reached by keyboard. The viewer draws it, so
@@ -107,11 +105,25 @@ pub const Ctx = struct {
     pub fn resolveColorRef(self: *Ctx, ref: types.ColorRef, states: []const []const u8) ?RGBA {
         return switch (ref) {
             .literal => |s| raster.toRGBA(s),
-            .slot => |slot| blk: {
-                const resolved = self.core.slots.resolve(self.arena, slot, states) catch break :blk null;
-                break :blk if (resolved == .string) raster.toRGBA(resolved.string) else null;
-            },
+            .slot => |slot| self.slotColor(slot, states),
         };
+    }
+
+    /// Elements share a few looks, so each is worked out once per change to
+    /// the slots. The key ignores the order of the states, as slots do.
+    fn slotColor(self: *Ctx, slot: u32, states: []const []const u8) ?RGBA {
+        const core = self.core;
+        if (core.colors_revision != core.slots.revision) {
+            core.colors.clearRetainingCapacity();
+            core.colors_revision = core.slots.revision;
+        }
+        var key = std.hash.int(@as(u64, slot) << 8 | @intFromEnum(core.slots.contrast_algorithm));
+        for (states) |s| key +%= std.hash.Wyhash.hash(1, s);
+        if (core.colors.get(key)) |known| return known;
+        const resolved = core.slots.resolve(self.arena, slot, states) catch return null;
+        const color = if (resolved == .string) raster.toRGBA(resolved.string) else null;
+        core.colors.put(core.allocator, key, color) catch {};
+        return color;
     }
 };
 

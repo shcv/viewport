@@ -109,7 +109,8 @@ pub const Frame = struct {
         if (modal) self.scope = root.id;
     }
 
-    fn arrange(self: *Frame, root: *types.RenderNode, rect: Rect) !void {
+    /// Lay out a finished tree whose elements are already in the index.
+    pub fn arrange(self: *Frame, root: *types.RenderNode, rect: Rect) !void {
         var engine = layout.LayoutEngine.init(self.arena);
         engine.setTextStack(self.stack);
         _ = try engine.layoutAt(root, rect);

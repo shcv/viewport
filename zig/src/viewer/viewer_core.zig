@@ -211,6 +211,9 @@ pub const ViewerCore = struct {
 
     preferences: std.AutoHashMap(u32, PrefValue),
     theme_is_dark: bool = false,
+    /// Colors of slots by state, valid for `colors_revision`. See paint.zig.
+    colors: std.AutoHashMapUnmanaged(u64, ?@import("raster.zig").RGBA) = .empty,
+    colors_revision: u64 = 0,
 
     pub fn init(allocator: Allocator, emit_fn: EmitFn, emit_ctx: ?*anyopaque) !ViewerCore {
         var self = ViewerCore{
@@ -240,6 +243,7 @@ pub const ViewerCore = struct {
         self.cell_seqs.deinit();
         self.viewer_states.deinit();
         self.preferences.deinit();
+        self.colors.deinit(self.allocator);
         self.slots.deinit();
     }
 

@@ -289,6 +289,8 @@ pub const LayoutEngine = struct {
     height_ranges: Ranges = .empty,
     /// Problems with `size_rules` in the last layout. Valid until the next.
     issues: std.ArrayList(constraints.Issue) = .empty,
+    /// Off only in the test which checks that this changes nothing.
+    remember: bool = true,
 
     pub fn init(allocator: Allocator) LayoutEngine {
         return .{ .allocator = allocator, .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -317,10 +319,14 @@ pub const LayoutEngine = struct {
         // Validate both graphs before consulting the text stack. Width
         // depends only on width. Heights may read line breaks at that
         // width, but no edge runs from height back to width.
+        forget(root);
         const a = self.arena.allocator();
         const widths = try constraints.Plan.buildAxis(a, root, .width);
         const heights = try constraints.Plan.buildAxis(a, root, .height);
-        if (widths) |plan| try self.solve(&plan);
+        if (widths) |plan| {
+            try self.solve(&plan);
+            forget(root);
+        }
         var result = LayoutResult{
             .rects = std.AutoHashMap(u32, ComputedLayout).init(self.allocator),
             .parents = std.AutoHashMap(u32, *RenderNode).init(self.allocator),
@@ -336,6 +342,7 @@ pub const LayoutEngine = struct {
             self.issues.shrinkRetainingCapacity(n);
             result.paint_order.clearRetainingCapacity();
             try self.solve(&plan);
+            forget(root);
         }
         for ([_]Axis{ .width, .height }, [_]f32{ rect.width, rect.height }) |axis, size| {
             if (self.map(axis).get(root.id)) |range| {
@@ -438,6 +445,7 @@ pub const LayoutEngine = struct {
                 var leaf = node.*;
                 leaf.props.width = null;
                 leaf.props.height = null;
+                leaf.measured = @splat(.{});
                 const width = if (axis == .width) 1e9 else if (node.computed_layout) |r| r.width else 0;
                 const m = try self.measure(&leaf, width, 1e9);
                 break :size if (axis == .width) m.w else m.h;
@@ -460,10 +468,34 @@ pub const LayoutEngine = struct {
 
     // ── Measure: intrinsic size within an available width ─────────────
 
-    pub fn measure(self: *LayoutEngine, node: *const RenderNode, avail_w: f32, avail_h: f32) Allocator.Error!struct { w: f32, h: f32 } {
+    const Size = struct { w: f32, h: f32, steady: bool = false };
+
+    /// Parents ask for the same size several times, and each level of nesting
+    /// would multiply that, so remember the last few answers.
+    pub fn measure(self: *LayoutEngine, node: *RenderNode, avail_w: f32, avail_h: f32) Allocator.Error!Size {
+        if (self.remember) for (node.measured) |m| {
+            const same = m.avail[0] == avail_w and m.avail[1] == avail_h;
+            if (same or (m.steady and m.size[0] <= avail_w and avail_w <= m.avail[0])) return .{ .w = m.size[0], .h = m.size[1], .steady = m.steady };
+        };
+        const m = try self.measureNow(node, avail_w, avail_h);
+        const old = node.measured;
+        node.measured = .{ .{ .avail = .{ avail_w, avail_h }, .size = .{ m.w, m.h }, .steady = m.steady }, old[0], old[1], old[2] };
+        return m;
+    }
+
+    fn forget(node: *RenderNode) void {
+        node.measured = @splat(.{});
+        for (node.children.items) |child| forget(child);
+    }
+
+    fn measureNow(self: *LayoutEngine, node: *const RenderNode, avail_w: f32, avail_h: f32) Allocator.Error!Size {
         const ew = explicitSize(node.props.width, avail_w);
         const eh = explicitSize(node.props.height, avail_h);
-        if (ew != null and eh != null) return .{ .w = self.clamp(ew.?, node, .width), .h = self.clamp(eh.?, node, .height) };
+        // Percentages depend on the space offered. So do separators, shares
+        // of free space, and text that shrinks to fit.
+        const p = &node.props;
+        var steady = (p.width == null or p.width.? == .number) and (p.height == null or p.height.? == .number);
+        if (ew != null and eh != null) return .{ .w = self.clamp(ew.?, node, .width), .h = self.clamp(eh.?, node, .height), .steady = steady };
 
         var w: f32 = 0;
         var h: f32 = 0;
@@ -474,10 +506,12 @@ pub const LayoutEngine = struct {
                 const block = try Paragraph.build(self.arena.allocator(), self.text_stack, node.props, allowed);
                 w = block.width;
                 h = block.height;
+                if (p.text_overflow == .shrink) steady = false;
             },
             .separator => {
                 w = avail_w;
                 h = SEPARATOR_HEIGHT;
+                steady = false;
             },
             .input => {
                 const ins = inputInsets(node);
@@ -511,6 +545,7 @@ pub const LayoutEngine = struct {
                     for (node.children.items) |child| {
                         const m = try self.measure(child, inner_w, inner_h);
                         main_sum += m.w;
+                        if (!m.steady or (child.props.flex orelse 0) > 0) steady = false;
                     }
                     const sizes = try self.mainSizes(node.children.items, inner_w - gaps, true, inner_h, null);
                     for (node.children.items, 0..) |child, i| {
@@ -522,6 +557,7 @@ pub const LayoutEngine = struct {
                         const m = try self.measure(child, inner_w, inner_h);
                         main_sum += m.h;
                         cross_max = @max(cross_max, m.w);
+                        steady = steady and m.steady;
                     }
                 }
                 main_sum += gaps;
@@ -532,9 +568,12 @@ pub const LayoutEngine = struct {
 
         if (ew) |v| w = v;
         if (eh) |v| h = v;
+        const width = self.clamp(w, node, .width);
         return .{
-            .w = self.clamp(w, node, .width),
+            .w = width,
             .h = self.clamp(h, node, .height),
+            // Contents cut off by a maximum could still change below it.
+            .steady = steady and width >= w,
         };
     }
 

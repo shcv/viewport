@@ -454,6 +454,13 @@ pub const ComputedLayout = struct {
 
 // ── RenderNode: materialized node in the viewer ────────────────────
 
+pub const Measured = struct {
+    avail: [2]f32 = @splat(std.math.nan(f32)),
+    size: [2]f32 = undefined,
+    /// The size is the same at any width from its own up to `avail`.
+    steady: bool = false,
+};
+
 pub const RenderNode = struct {
     id: u32,
     node_type: NodeType,
@@ -468,6 +475,8 @@ pub const RenderNode = struct {
     /// The app uses precise hit testing for this surface object. Keyboard,
     /// automation and assistive technology can still address it by ID.
     pointer_passthrough: bool = false,
+    /// Sizes found during the current layout, for the last few questions.
+    measured: [4]Measured = @splat(.{}),
     allocator: Allocator,
 
     pub fn init(allocator: Allocator, id: u32, node_type: NodeType, props: NodeProps) RenderNode {

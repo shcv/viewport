@@ -75,7 +75,7 @@ src/                              TypeScript implementation
 zig/                              Zig implementation (primary standalone viewer)
 ├── src/
 │   ├── core/                     Types, wire format, tree ops, text projection
-│   ├── source/                   Source-side local state (stub)
+│   ├── source/                   App side: local state, components (ui.zig) and controls (widgets.zig)
 │   ├── viewer/                   Embeddable viewer
 │   └── main.zig                  Root module
 ├── build.zig

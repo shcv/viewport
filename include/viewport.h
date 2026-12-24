@@ -129,7 +129,12 @@ enum VpTextOverflow {
 typedef struct VpNode {
     uint32_t id, parent, kind, flags;
     const char *label, *value, *placeholder, *action, *description;
-    const char *foreground, *background; /* #rrggbb or #rrggbbaa */
+    /* #rrggbb, #rrggbbaa or "@name". Named ones follow the theme, and the
+     * first row also changes on hover, press and focus:
+     * @button @button_border @button_text @primary @primary_text @item
+     * @item_text @field @field_border @field_text, or
+     * @surface @surface_raised @text_primary @text_secondary @accent @border */
+    const char *foreground, *background;
     /* Logical units. Zero width, height, size or maximum means automatic. */
     float width, height, flex, gap, padding_x, padding_y, size, radius;
     float min_width, min_height, max_width, max_height, scroll_top;
@@ -146,13 +151,15 @@ typedef struct VpNode {
     float range_min, range_max, range_step, range_value;
     uint32_t input_mode; /* VP_FIELD keyboard hint. Never restricts input. */
     const VpCollection *collection;
+    const char *border; /* A color. Draws a line one unit wide around it. */
 } VpNode;
 
 enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
 enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
 /* kind is one of layout, down, move, up, click, cancel, focus, blur,
  * key, repeat, release, text, paste, preedit, ime, select, replace, cut,
- * adjust, blink, scroll, gesture or inactive. Blur ends editing. Inactive
+ * adjust, blink, scroll, gesture, inactive or action (text is its name;
+ * only for vp_begin). Blur ends editing. Inactive
  * means the window lost the keyboard: focus, selection and undo stay. The host reports UTF-8 separately from key names.
  * a/b are anchor/caret in UTF-8 bytes for select/replace, click count
  * and pointer type for pointer events, or preedit caret (UINT32_MAX
@@ -207,6 +214,60 @@ int32_t vp_ui_line(VpUi *ui, uint32_t surface, float x0, float y0,
  * before the first event. Scroll and named app actions are app policy. */
 int32_t vp_ui_event(VpUi *ui, const VpEvent *event, VpResult *out);
 int32_t vp_ui_frame(VpUi *ui, VpFrame *out);
+
+/* ── Components ───────────────────────────────────────────────────────
+ * The recommended way to build an interface. A component is a function that
+ * adds elements and asks what happened to them, so everything about a
+ * control is in one place. The library makes the IDs.
+ *
+ *     vp_begin(ui, event, width, height, scale, dark);
+ *     while (vp_next(ui) > 0) {
+ *         if (vp_button(ui, "add", "Add")) app->count++;
+ *     }
+ *     vp_ui_frame(ui, &frame); // after drawing on surfaces
+ *
+ * The loop body runs again if a component used the event, so every element
+ * shows the new data. It must do nothing else that should happen only once.
+ * Calls made in the loop report no errors: vp_next returns -1 instead.
+ * Do not mix this with vp_ui_layout and vp_ui_event on one instance.
+ *
+ * Keys identify an element between frames. Each is unique within the
+ * nearest keyed element around it. Elements that take no input may use
+ * NULL. VpNode.id and VpNode.parent are ignored here. */
+int32_t vp_begin(VpUi *ui, const VpEvent *event, float width, float height, float scale, uint32_t dark);
+int32_t vp_next(VpUi *ui); /* 1: build, 0: the frame is ready, -1: error */
+int32_t vp_handled(const VpUi *ui); /* The event was used. */
+
+/* Return the element's ID, for the questions below and VpRule.other_id. */
+uint32_t vp_add(VpUi *ui, const char *key, const VpNode *node);
+uint32_t vp_open(VpUi *ui, const char *key, const VpNode *node); /* What follows goes inside, until vp_close. */
+void vp_close(VpUi *ui);
+/* Separate keys for one row of a list, by the row's own ID. Also closed by vp_close. */
+void vp_group(VpUi *ui, uint64_t key);
+
+int32_t vp_clicked(VpUi *ui, uint32_t id);
+int32_t vp_edited(VpUi *ui, uint32_t id, VpBytes *text); /* Copy the text before vp_next. */
+int32_t vp_submitted(VpUi *ui, uint32_t id);
+int32_t vp_adjusted(VpUi *ui, uint32_t id, float *value);
+/* A key that no control used, while the focus is on or inside this element.
+ * The first to ask gets it. */
+int32_t vp_pressed(VpUi *ui, uint32_t id, const char *key);
+void vp_focus(VpUi *ui, uint32_t id);
+/* Private memory of a component, zero at first and aligned to 16 bytes. It is
+ * freed when a frame is built without asking for it. */
+void *vp_state(VpUi *ui, const char *key, size_t size);
+/* An ID for vp_ui_object, after the loop. vp_clicked accepts it in the loop. */
+uint32_t vp_object_id(VpUi *ui, uint32_t surface, uint64_t number);
+
+/* Ready-made components. These return the new value, or the one passed in. */
+size_t vp_tabs(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected);
+double vp_number(VpUi *ui, const char *key, const char *name, double value, double min, double max, double step, uint32_t decimals);
+static inline int32_t vp_button(VpUi *ui, const char *key, const char *label) {
+    VpNode node = {0};
+    node.kind = VP_BUTTON;
+    node.label = label;
+    return vp_clicked(ui, vp_add(ui, key, &node));
+}
 
 #ifdef __cplusplus
 }

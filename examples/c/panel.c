@@ -16,97 +16,123 @@
 typedef struct {
     VpUi *ui;
     char *title;
-    int bars, show, ready, selected;
+    int bars, show, selected;
+    /* From the last frame, for the check below. */
+    uint32_t field, add, reset, slider, chart;
 } Panel;
 
-static int same(VpBytes b, const char *s) {
-    for (size_t i = 0; i < b.len; ++i)
-        if (!s[i] || b.ptr[i] != (uint8_t)s[i]) return 0;
-    return !s[b.len];
+static const char *const counts[] = { "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12" };
+
+static void set_title(Panel *app, VpBytes text) {
+    char *next = (char *)vp_alloc(text.len + 1);
+    if (!next) return;
+    for (size_t i = 0; i < text.len; ++i) next[i] = (char)text.ptr[i];
+    next[text.len] = '\0';
+    vp_free(app->title);
+    app->title = next;
 }
 
-/* Build from current app data using stable IDs. Layout copies the label.
- * The caller owns the editable string between frames. */
+/* An app's own control, made of basic elements: a color sample to click.
+ * The "@" colors follow the theme and react to the pointer. */
+static int swatch(VpUi *ui, const char *key, const char *name, const char *color, int selected) {
+    uint32_t id = vp_open(ui, key, &(VpNode){ .kind = VP_ROW, .label = name, .width = 32, .height = 32, .padding_x = 6,
+        .padding_y = 6, .radius = 6, .background = "@item", .border = selected ? "@accent" : "@border",
+        .flags = VP_ACTIVATABLE | VP_TOGGLE | (selected ? VP_SELECTED : 0) });
+    vp_add(ui, NULL, &(VpNode){ .kind = VP_ROW, .flex = 1, .radius = 3, .background = color });
+    vp_close(ui);
+    return vp_clicked(ui, id);
+}
+
+/* Components compose like functions. This one keeps its own state. */
+static const char *swatches(VpUi *ui) {
+    static const char *const names[] = { "Blue", "Red", "Purple" }, *const colors[] = { "#3155c9", "#b3402e", "#7a3fb0" };
+    size_t none = 0, *at = (size_t *)vp_state(ui, "color", sizeof(size_t));
+    if (!at) at = &none;
+    vp_open(ui, "colors", &(VpNode){ .kind = VP_ROW, .label = "Bar color", .gap = 4 });
+    for (size_t i = 0; i < COUNT(names); ++i)
+        if (swatch(ui, names[i], names[i], colors[i], *at == i)) *at = i;
+    vp_close(ui);
+    return colors[*at];
+}
+
+/* The whole interface. Runs again if something below used the event. */
+static const char *build(Panel *app) {
+    VpUi *ui = app->ui;
+    VpBytes text;
+    float number;
+    vp_open(ui, "page", &(VpNode){ .kind = VP_COLUMN, .flex = 1, .gap = 14, .padding_x = 18, .padding_y = 18 });
+    vp_add(ui, NULL, &(VpNode){ .kind = VP_HEADING, .label = "Bar chart", .size = 19 });
+
+    vp_open(ui, NULL, &(VpNode){ .kind = VP_ROW, .flags = VP_CENTER, .gap = 10 });
+    app->field = vp_add(ui, "title", &(VpNode){ .kind = VP_FIELD, .label = "Title", .value = app->title, .placeholder = "Chart title", .flex = 1 });
+    if (vp_edited(ui, app->field, &text)) set_title(app, text);
+    /* As tall as the field, whatever its font. */
+    VpRule rule = { .axis = VP_HEIGHT, .source = VP_NATURAL, .bound = VP_AT_LEAST, .other_id = app->field };
+    app->add = vp_add(ui, "add", &(VpNode){ .kind = VP_BUTTON, .flags = VP_PRIMARY | (app->bars >= 12 ? VP_DISABLED : 0),
+        .label = "Add bar", .action = "bars.add", .rules = &rule, .rule_count = 1 });
+    if (vp_clicked(ui, app->add)) app->bars++;
+    app->reset = vp_add(ui, "reset", &(VpNode){ .kind = VP_BUTTON, .label = "Reset", .action = "bars.reset" });
+    if (vp_clicked(ui, app->reset)) {
+        app->bars = 3;
+        app->selected = 0;
+    }
+    vp_close(ui);
+
+    vp_open(ui, NULL, &(VpNode){ .kind = VP_ROW, .flags = VP_CENTER, .gap = 12 });
+    if (vp_clicked(ui, vp_add(ui, "show", &(VpNode){ .kind = VP_CHECKBOX, .label = "Show chart", .flags = app->show ? VP_CHECKED : 0 })))
+        app->show = !app->show;
+    app->slider = vp_add(ui, "bars", &(VpNode){ .kind = VP_SLIDER, .label = "Number of bars", .flex = 1,
+        .range_min = 1, .range_max = 12, .range_value = (float)app->bars });
+    if (vp_adjusted(ui, app->slider, &number)) app->bars = (int)number;
+    vp_add(ui, NULL, &(VpNode){ .kind = VP_STATUS, .label = counts[app->bars], .width = 22, .flags = VP_BOLD | VP_CENTER });
+    const char *color = swatches(ui);
+    vp_close(ui);
+
+    for (int i = 0; i < app->bars; ++i)
+        if (app->chart && vp_clicked(ui, vp_object_id(ui, app->chart, (uint64_t)i)))
+            app->selected = app->selected == i + 1 ? 0 : i + 1;
+    if (app->selected > app->bars) app->selected = 0;
+    app->chart = vp_add(ui, "chart", &(VpNode){ .kind = VP_SURFACE, .label = "Chart", .description = app->title, .flex = 1 });
+    vp_close(ui);
+    return color;
+}
+
 static int32_t update(void *user, const VpView *view, const VpEvent *event, VpFrame *frame) {
     Panel *app = (Panel *)user;
     VpUi *ui = app->ui;
-    VpResult result = {0};
-    if (app->ready) {
-        CHECK(!vp_ui_event(ui, event, &result));
-        if (result.edited == 4) {
-            char *next = (char *)vp_alloc(result.value.len + 1);
-            CHECK(next);
-            for (size_t i = 0; i < result.value.len; ++i) next[i] = (char)result.value.ptr[i];
-            next[result.value.len] = '\0';
-            vp_free(app->title);
-            app->title = next;
-        }
-        if (result.adjusted == 13) app->bars = (int)result.number;
-        if (same(result.action, "bars.add")) app->bars++;
-        if (same(result.action, "bars.show")) app->show = !app->show;
-        if (same(result.action, "bars.reset")) {
-            app->bars = 3;
-            app->selected = 0;
-        }
-        if (same(result.action, "bars.select")) {
-            int which = (int)result.activated - 100;
-            app->selected = which == app->selected ? 0 : which;
-        }
-        if (app->selected > app->bars) app->selected = 0;
-    }
-    VpRule rules[] = {
-        { .axis = VP_HEIGHT, .source = VP_NATURAL, .bound = VP_AT_LEAST, .other_id = 4 },
-    };
-    const char *counts[] = { "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12" };
-    VpNode nodes[] = {
-        { .id = 1, .kind = VP_COLUMN, .gap = 14, .padding_x = 18, .padding_y = 18 },
-        { .id = 2, .parent = 1, .kind = VP_HEADING, .label = "Bar chart", .size = 19 },
-        { .id = 3, .parent = 1, .kind = VP_ROW, .flags = VP_CENTER, .gap = 10 },
-        { .id = 4, .parent = 3, .kind = VP_FIELD, .label = "Title", .value = app->title,
-          .placeholder = "Chart title", .flex = 1 },
-        { .id = 5, .parent = 3, .kind = VP_BUTTON, .flags = VP_PRIMARY | (app->bars >= 12 ? VP_DISABLED : 0),
-          .label = "Add bar", .action = "bars.add", .rules = rules, .rule_count = COUNT(rules) },
-        { .id = 6, .parent = 3, .kind = VP_BUTTON, .label = "Reset", .action = "bars.reset" },
-        { .id = 9, .parent = 1, .kind = VP_ROW, .flags = VP_CENTER, .gap = 12 },
-        { .id = 7, .parent = 9, .kind = VP_CHECKBOX, .label = "Show chart", .action = "bars.show",
-          .flags = app->show ? VP_CHECKED : 0 },
-        { .id = 13, .parent = 9, .kind = VP_SLIDER, .label = "Number of bars", .flex = 1,
-          .range_min = 1, .range_max = 12, .range_value = (float)app->bars },
-        { .id = 14, .parent = 9, .kind = VP_STATUS, .label = counts[app->bars],
-          .width = 22, .flags = VP_BOLD | VP_CENTER },
-        { .id = 8, .parent = 1, .kind = VP_SURFACE, .label = "Chart", .description = app->title, .flex = 1 },
-    };
-    CHECK(!vp_ui_layout(ui, nodes, COUNT(nodes), view->width, view->height, view->scale, 0));
+    const char *color = "";
+    int32_t more;
+    CHECK(!vp_begin(ui, event, view->width, view->height, view->scale, 0));
+    while ((more = vp_next(ui)) > 0) color = build(app);
+    CHECK(!more);
     VpRect box;
-    CHECK(!vp_ui_bounds(ui, 8, &box));
+    CHECK(!vp_ui_bounds(ui, app->chart, &box));
     if (app->show && box.width > 64 && box.height > 70) {
         /* One semantic object per bar. A bar may use many draw calls. */
         const char *names[] = {"Bar 1", "Bar 2", "Bar 3", "Bar 4", "Bar 5", "Bar 6",
                                "Bar 7", "Bar 8", "Bar 9", "Bar 10", "Bar 11", "Bar 12"};
         VpRect paper = { 0, 0, box.width, box.height };
         VpRect text = { 16, 12, box.width - 32, 24 };
-        CHECK(!vp_ui_draw(ui, 8, paper, "#e8eef6", NULL, 8));
-        CHECK(!vp_ui_draw(ui, 8, text, "#1c3650", app->title, 15));
-        CHECK(!vp_ui_line(ui, 8, 14, box.height - 14, box.width - 14, box.height - 14, 1, "#8499b4"));
+        CHECK(!vp_ui_draw(ui, app->chart, paper, "#e8eef6", NULL, 8));
+        CHECK(!vp_ui_draw(ui, app->chart, text, "#1c3650", app->title, 15));
+        CHECK(!vp_ui_line(ui, app->chart, 14, box.height - 14, box.width - 14, box.height - 14, 1, "#8499b4"));
         float step = (box.width - 32) / app->bars;
         for (int i = 0; i < app->bars; ++i) {
             float height = (box.height - 64) * (3 + (i * 7) % 10) / 12;
             VpRect bar = { 16 + i * step, box.height - 16 - height, step * .78f, height };
             int selected = app->selected == i + 1;
-            VpNode object = { .id = (uint32_t)(101 + i), .kind = VP_BUTTON, .label = names[i],
-                              .action = "bars.select", .description = counts[3 + (i * 7) % 10],
-                              .flags = VP_TOGGLE | (selected ? VP_SELECTED : 0) };
-            CHECK(!vp_ui_draw(ui, 8, bar, selected ? "#087865" : "#3155c9", NULL, 3));
+            VpNode object = { .id = vp_object_id(ui, app->chart, (uint64_t)i), .kind = VP_BUTTON, .label = names[i],
+                              .description = counts[3 + (i * 7) % 10], .flags = VP_TOGGLE | (selected ? VP_SELECTED : 0) };
+            CHECK(!vp_ui_draw(ui, app->chart, bar, selected ? "#087865" : color, NULL, 3));
             if (selected) {
                 VpRect tip = { bar.x, bar.y - 21, bar.width, 20 };
-                CHECK(!vp_ui_draw(ui, 8, tip, "#065f52", object.description, 14));
+                CHECK(!vp_ui_draw(ui, app->chart, tip, "#065f52", object.description, 14));
             }
-            CHECK(!vp_ui_object(ui, 8, bar, &object));
+            CHECK(!vp_ui_object(ui, app->chart, bar, &object));
         }
     }
     CHECK(!vp_ui_frame(ui, frame));
-    app->ready = 1;
-    return (int32_t)result.handled;
+    return vp_handled(ui);
 }
 
 static void destroy(void *user) {
@@ -133,6 +159,44 @@ int32_t vp_web_open(const VpTextTable *text, VpClient *out) {
 }
 
 #ifndef __wasm__
+/* The library's own components, reached from C. */
+static int check_library(const VpTextTable *table) {
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    CHECK(ui);
+    const char *pages[] = {"Plan", "Walls"};
+    size_t page = 0;
+    double height = 96;
+    uint32_t tab = 0, box = 0;
+    VpEvent events[] = {
+        {.kind = BYTES("layout")},
+        {.kind = BYTES("key"), .text = BYTES("Tab")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowRight")},
+        {.kind = BYTES("key"), .text = BYTES("Tab")},
+        {.kind = BYTES("replace"), .text = BYTES("101")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowUp")},
+    };
+    for (size_t i = 0; i < COUNT(events); ++i) {
+        CHECK(!vp_begin(ui, &events[i], 300, 200, 1, 0));
+        while (vp_next(ui) > 0) {
+            page = vp_tabs(ui, "pages", "Pages", pages, 2, page);
+            height = vp_number(ui, "height", "Height", height, 0, 200, 1, 0);
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+    }
+    CHECK(page == 1 && height == 102);
+    /* A mistake is an error from vp_next, never a crash. */
+    CHECK(!vp_begin(ui, NULL, 300, 200, 1, 0));
+    while (vp_next(ui) > 0) {
+        tab = vp_add(ui, "same", &(VpNode){.kind = VP_TEXT, .label = "x"});
+        box = vp_add(ui, "same", &(VpNode){.kind = 99});
+    }
+    CHECK(tab && !box && !strcmp(vp_ui_error(ui), "UnknownNodeKind"));
+    CHECK(!vp_clicked(ui, tab) && !vp_state(ui, "late", 4));
+    vp_ui_free(ui);
+    return 0;
+}
+
 /* Drive the same callback without a window manager. */
 static int check_panel(Panel *app) {
     VpView view = {640, 400, 1};
@@ -148,20 +212,20 @@ static int check_panel(Panel *app) {
     CHECK(before && after);
     CHECK(!vp_device_read(device, before, n));
     VpEvent events[] = {
-        {.kind = BYTES("focus"), .target = 4},
+        {.kind = BYTES("focus"), .target = app->field},
         {.kind = BYTES("key"), .text = BYTES("a"), .modifiers = VP_CTRL},
         {.kind = BYTES("paste"), .text = BYTES("Summer totals")},
-        {.kind = BYTES("click"), .target = 5},
+        {.kind = BYTES("click"), .target = app->add},
     };
     for (size_t i = 0; i < COUNT(events); ++i) CHECK(update(app, &view, &events[i], &frame) == 1);
     CHECK(!strcmp(app->title, "Summer totals") && app->bars == 4);
     /* Switching windows keeps the field. Leaving it keeps its history. */
     VpEvent away[] = {
-        {.kind = BYTES("focus"), .target = 4},
+        {.kind = BYTES("focus"), .target = app->field},
         {.kind = BYTES("inactive")},
         {.kind = BYTES("text"), .text = BYTES("!")},
         {.kind = BYTES("blur")},
-        {.kind = BYTES("focus"), .target = 4},
+        {.kind = BYTES("focus"), .target = app->field},
         {.kind = BYTES("key"), .text = BYTES("z"), .modifiers = VP_CTRL},
     };
     for (size_t i = 0; i < COUNT(away); ++i) CHECK(update(app, &view, &away[i], &frame) == 1);
@@ -172,27 +236,29 @@ static int check_panel(Panel *app) {
     free(before);
     free(after);
     VpRect bar;
-    CHECK(!vp_ui_bounds(app->ui, 102, &bar));
+    CHECK(!vp_ui_bounds(app->ui, vp_object_id(app->ui, app->chart, 1), &bar));
     VpEvent click_bar = {.kind = BYTES("click"), .x = bar.x + 2, .y = bar.y + 2};
     CHECK(update(app, &view, &click_bar, &frame) == 1 && app->selected == 2);
-    VpEvent adjust = {.kind = BYTES("adjust"), .target = 13, .x = 12};
+    VpEvent adjust = {.kind = BYTES("adjust"), .target = app->slider, .x = 12};
     CHECK(update(app, &view, &adjust, &frame) == 1 && app->bars == 12);
     CHECK(update(app, &view, &events[3], &frame) == 0 && app->bars == 12);
+    VpEvent named = {.kind = BYTES("action"), .text = BYTES("bars.reset")};
+    CHECK(update(app, &view, &named, &frame) == 1 && app->bars == 3);
     VpRect area = {20, 70, 180, 100};
     VpNode menu[] = {
-        {.id = 10, .kind = VP_LISTBOX, .label = "Series"},
-        {.id = 11, .parent = 10, .kind = VP_OPTION, .label = "Summer"},
+        {.id = 70010, .kind = VP_LISTBOX, .label = "Series"},
+        {.id = 70011, .parent = 70010, .kind = VP_OPTION, .label = "Summer"},
     };
     CHECK(!vp_ui_overlay(app->ui, menu, COUNT(menu), area, 1));
     CHECK(!vp_ui_frame(app->ui, &frame));
     CHECK(frame.scene.layer_count >= 2);
-    VpResult result;
-    VpEvent reset = {.kind = BYTES("click"), .target = 6};
-    CHECK(!vp_ui_event(app->ui, &reset, &result) && !result.activated);
+    VpEvent reset = {.kind = BYTES("click"), .target = app->reset};
+    app->bars = 5;
+    CHECK(!update(app, &view, &reset, &frame) && app->bars == 5);
     CHECK(!vp_device_resize(device, 320, 200));
     CHECK(vp_device_resize(device, 0, 0) < 0);
     vp_device_free(device);
-    puts("PASS  C layout, text, input, modal layer, GPU draw and RGBA readback");
+    puts("PASS  C components, layout, text, input, modal layer, GPU draw and RGBA readback");
     return 0;
 }
 
@@ -206,7 +272,8 @@ int main(int argc, char **argv) {
     Panel *app = (Panel *)client.user;
     int status;
     if (argc == 2 && !strcmp(argv[1], "--check")) {
-        status = check_panel(app);
+        status = check_library(&table);
+        if (!status) status = check_panel(app);
     } else {
         VpWindow options = {.title = "Viewport C example", .width = 640, .height = 400};
         if (argc == 2 && !strcmp(argv[1], "--smoke")) options.frame_limit = 3;

@@ -1,0 +1,519 @@
+//! The component core (specs/app-framework.md §13).
+//!
+//! A component is a plain function which adds elements to a `Ui`, keeps any
+//! private state there, and asks about events on the elements it just made:
+//!
+//!     if (widgets.button(ui, "add", .{ .label = "Add" })) app.count += 1;
+//!
+//! Elements go straight into the frame's tree. There is no second tree to
+//! convert or compare, and no component object. An app drives it with a loop:
+//!
+//!     try host.begin(view, event);
+//!     while (try host.next()) |ui| build(ui, &app);
+//!     // Draw on surfaces here, now that their sizes are known.
+//!     const frame = try host.finish();
+//!
+//! The loop runs once, or twice if a component used the event, so that every
+//! element shows the data after the change. Only the last tree is laid out.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("../core/types.zig");
+const embedded = @import("../viewer/embedded.zig");
+const interaction = @import("../viewer/interaction.zig");
+const TextStack = @import("../viewer/text_stack.zig").TextStack;
+pub const Node = types.RenderNode;
+
+/// Elements without a key are numbered per frame from here. Keyed ones have
+/// lower IDs, which stay the same for as long as the element exists.
+pub const UNKEYED: u32 = 0x4000_0000;
+const MAX_DEPTH = 256;
+
+pub const View = struct {
+    width: f32,
+    height: f32,
+    stack: ?*const TextStack = null,
+};
+
+pub const Event = union(enum) {
+    /// Build again, for example after a resize or new app data.
+    none,
+    input: interaction.Event,
+    /// Run a control by its action name, for a menu, shortcut or agent.
+    action: []const u8,
+};
+
+const Entry = struct {
+    id: u32,
+    /// The last build that used it.
+    pass: u64 = 0,
+    state: ?[]align(16) u8 = null,
+    kind: ?*const anyopaque = null,
+};
+
+const Level = struct { node: *Node, scope: u64, first: usize };
+
+/// What the event did, in terms of the frame that was on screen.
+const Input = struct {
+    result: interaction.Result = .{},
+    value: []const u8 = "",
+    key: ?[]const u8 = null,
+    modifiers: u32 = 0,
+    /// The focused element and everything around it, for `pressed`.
+    path: []const u32 = &.{},
+};
+
+pub const Ui = struct {
+    /// Freed after the next frame. For labels made while building.
+    arena: Allocator,
+    host: *Host,
+    index: std.AutoHashMap(u32, *Node),
+    root: *Node,
+    levels: [MAX_DEPTH]Level = undefined,
+    depth: usize = 0,
+    /// Children of the open elements, innermost last.
+    pending: std.ArrayList(*Node) = .empty,
+    input: Input = .{},
+    used: bool = false,
+    unkeyed: u32 = UNKEYED,
+    /// The first problem. Building goes on with a spare element, so components
+    /// need no error handling, and `Host.next` reports it.
+    problem: ?anyerror = null,
+    spare: Node = undefined,
+
+    // ── Elements ──────────────────────────────────────────────────────
+
+    /// Add an element without children. The key is a string or number that is
+    /// unique within the nearest keyed element. An element needs one, not
+    /// null, to receive events or hold state.
+    ///
+    /// `look` holds the properties that never vary. The compiler makes it a
+    /// constant that is copied once. Set the others on the result.
+    pub fn add(ui: *Ui, key: anytype, kind: types.NodeType, comptime look: types.NodeProps) *Node {
+        return ui.make(ui.hash(key), kind, constant(look));
+    }
+
+    /// Add an element and put what follows inside it, until `end`.
+    pub fn begin(ui: *Ui, key: anytype, kind: types.NodeType, comptime look: types.NodeProps) *Node {
+        return ui.open(key, kind, constant(look));
+    }
+
+    fn open(ui: *Ui, key: anytype, kind: types.NodeType, look: *const types.NodeProps) *Node {
+        const path = ui.hash(key);
+        const node = ui.make(path, kind, look);
+        ui.push(node, path orelse ui.scope());
+        return node;
+    }
+
+    pub fn end(ui: *Ui) void {
+        if (ui.depth <= 1) return ui.fail(error.UnexpectedEnd);
+        ui.pop();
+    }
+
+    /// Give everything until `endGroup` its own keys, without an element. Use
+    /// this around each row of a list, with the row's own ID.
+    pub fn group(ui: *Ui, key: anytype) void {
+        const top = ui.levels[@min(ui.depth, MAX_DEPTH) - 1];
+        ui.push(top.node, ui.hash(key) orelse top.scope);
+        ui.levels[@min(ui.depth, MAX_DEPTH) - 1].first = std.math.maxInt(usize);
+    }
+
+    pub fn endGroup(ui: *Ui) void {
+        ui.end();
+    }
+
+    /// Add a ready-made element with everything inside it.
+    pub fn put(ui: *Ui, key: anytype, tree: types.VNode) *Node {
+        const node = ui.beginWith(key, tree);
+        ui.end();
+        return node;
+    }
+
+    /// The same, but leave it open for more elements.
+    pub fn beginWith(ui: *Ui, key: anytype, tree: types.VNode) *Node {
+        const node = ui.open(key, tree.node_type, &tree.props);
+        for (tree.children) |child| _ = ui.put(null, child);
+        return node;
+    }
+
+    /// The element that is open now.
+    pub fn parent(ui: *const Ui) ?*Node {
+        return if (ui.depth == 0 or ui.depth > MAX_DEPTH) null else ui.levels[ui.depth - 1].node;
+    }
+
+    // ── Events ────────────────────────────────────────────────────────
+
+    /// The element was clicked, or activated by keyboard, screen reader or name.
+    pub fn clicked(ui: *Ui, node: *const Node) bool {
+        return ui.take(ui.input.result.activated == node.id);
+    }
+
+    /// The same for an object on a surface, by its `Host.objectId`.
+    pub fn chosen(ui: *Ui, id: u32) bool {
+        return ui.take(ui.input.result.activated == id);
+    }
+
+    /// The new text of an input. Copy it into app data.
+    pub fn edited(ui: *Ui, node: *const Node) ?[]const u8 {
+        return if (ui.take(ui.input.result.edited == node.id)) ui.input.value else null;
+    }
+
+    /// Enter was pressed in an input.
+    pub fn submitted(ui: *Ui, node: *const Node) bool {
+        return ui.take(ui.input.result.submitted == node.id);
+    }
+
+    /// The new value of a slider or divider.
+    pub fn adjusted(ui: *Ui, node: *const Node) ?f32 {
+        const change = ui.input.result.adjusted orelse return null;
+        return if (ui.take(change.id == node.id)) change.value else null;
+    }
+
+    /// A key that no control used was pressed while the focus was on this
+    /// element or inside it. The first component to ask gets it, so ask
+    /// after building the children.
+    pub fn pressed(ui: *Ui, node: *const Node, name: []const u8) bool {
+        const name_now = ui.input.key orelse return false;
+        if (!std.ascii.eqlIgnoreCase(name_now, name) or std.mem.indexOfScalar(u32, ui.input.path, node.id) == null) return false;
+        ui.input.key = null;
+        return ui.take(true);
+    }
+
+    pub fn focused(ui: *const Ui, node: *const Node) bool {
+        return ui.host.viewer.core.focus_node == node.id;
+    }
+
+    /// Move the keyboard focus once this frame is laid out.
+    pub fn focus(ui: *Ui, node: *const Node) void {
+        ui.host.focus_after = node.id;
+    }
+
+    /// Build once more before showing this frame, because data that is
+    /// already on it has changed.
+    pub fn refresh(ui: *Ui) void {
+        ui.used = true;
+    }
+
+    fn take(ui: *Ui, yes: bool) bool {
+        if (yes) ui.used = true;
+        return yes;
+    }
+
+    // ── State ─────────────────────────────────────────────────────────
+
+    /// Private data of a component, kept between frames until a frame is built
+    /// without asking for it. The key is separate from those of elements.
+    pub fn state(ui: *Ui, name: anytype, comptime T: type, initial: T) *T {
+        comptime std.debug.assert(@alignOf(T) <= 16);
+        const bytes = ui.memory(name, @sizeOf(T), kindOf(T)) catch |err| {
+            ui.fail(err);
+            const spare = ui.arena.create(T) catch return @constCast(&initial);
+            spare.* = initial;
+            return spare;
+        };
+        const value: *T = @ptrCast(@alignCast(bytes.data.ptr));
+        if (bytes.new) value.* = initial;
+        return value;
+    }
+
+    pub const Memory = struct { data: []align(16) u8, new: bool };
+
+    /// Untyped `state`, for other languages. New memory is zero.
+    pub fn memory(ui: *Ui, name: anytype, size: usize, kind: ?*const anyopaque) !Memory {
+        const path = std.hash.int((ui.hash(name) orelse return error.MissingKey) ^ 0x5747_4154_4553);
+        const entry = try ui.host.entry(path);
+        entry.pass = ui.host.pass;
+        if (entry.state) |old| {
+            if (entry.kind != kind or old.len != size) return error.StateTypeChanged;
+            return .{ .data = old, .new = false };
+        }
+        const data = try ui.host.allocator.alignedAlloc(u8, .@"16", size);
+        @memset(data, 0);
+        entry.state = data;
+        entry.kind = kind;
+        return .{ .data = data, .new = true };
+    }
+
+    // ── Internals ─────────────────────────────────────────────────────
+
+    pub fn fail(ui: *Ui, err: anyerror) void {
+        if (ui.problem == null) ui.problem = err;
+    }
+
+    fn scope(ui: *const Ui) u64 {
+        return if (ui.depth == 0) 0 else ui.levels[@min(ui.depth, MAX_DEPTH) - 1].scope;
+    }
+
+    fn hash(ui: *const Ui, name: anytype) ?u64 {
+        const T = @TypeOf(name);
+        const seed = ui.scope();
+        switch (@typeInfo(T)) {
+            .null => return null,
+            .optional => return ui.hash(name orelse return null),
+            .int, .comptime_int => return std.hash.int(std.hash.int(@as(u64, @intCast(name))) +% seed),
+            .@"enum" => return ui.hash(@as([]const u8, @tagName(name))),
+            else => return std.hash.Wyhash.hash(seed, name),
+        }
+    }
+
+    fn make(ui: *Ui, path: ?u64, kind: types.NodeType, look: *const types.NodeProps) *Node {
+        return ui.tryMake(path, kind, look) catch |err| {
+            ui.fail(err);
+            ui.spare = .{ .id = 0, .node_type = kind, .props = look.*, .children = .empty, .computed_layout = null, .allocator = ui.arena };
+            return &ui.spare;
+        };
+    }
+
+    fn tryMake(ui: *Ui, path: ?u64, kind: types.NodeType, look: *const types.NodeProps) !*Node {
+        var id = ui.unkeyed;
+        if (path) |p| {
+            const entry = try ui.host.entry(p);
+            if (entry.pass == ui.host.pass) return error.DuplicateKey;
+            entry.pass = ui.host.pass;
+            id = entry.id;
+        } else ui.unkeyed += 1;
+        const node = try ui.arena.create(Node);
+        node.* = .{ .id = id, .node_type = kind, .props = look.*, .children = .empty, .computed_layout = null, .allocator = ui.arena };
+        try ui.index.put(id, node);
+        try ui.pending.append(ui.arena, node);
+        return node;
+    }
+
+    fn push(ui: *Ui, node: *Node, path: u64) void {
+        if (ui.depth < MAX_DEPTH) {
+            ui.levels[ui.depth] = .{ .node = node, .scope = path, .first = ui.pending.items.len };
+        } else ui.fail(error.TreeTooDeep);
+        ui.depth += 1;
+    }
+
+    fn pop(ui: *Ui) void {
+        ui.depth -= 1;
+        if (ui.depth >= MAX_DEPTH) return;
+        const level = ui.levels[ui.depth];
+        if (level.first == std.math.maxInt(usize)) return;
+        level.node.children = .fromOwnedSlice(ui.arena.dupe(*Node, ui.pending.items[level.first..]) catch |err| return ui.fail(err));
+        ui.pending.shrinkRetainingCapacity(level.first);
+    }
+};
+
+fn constant(comptime look: types.NodeProps) *const types.NodeProps {
+    return &struct {
+        const props = look;
+    }.props;
+}
+
+fn kindOf(comptime T: type) *const anyopaque {
+    return @ptrCast(&struct {
+        const name: [:0]const u8 = @typeName(T);
+    }.name);
+}
+
+pub const Host = struct {
+    allocator: Allocator,
+    viewer: embedded.Viewer,
+    /// One holds the frame on screen, and the other the one being built.
+    arenas: [2]std.heap.ArenaAllocator,
+    current: u1 = 0,
+    /// Null until the first frame. Valid until the next `begin`.
+    frame: ?embedded.Frame = null,
+    /// The event was used by the viewer or a component.
+    handled: bool = false,
+    known: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
+    next_id: u32 = 1,
+    pass: u64 = 0,
+    /// The build now on screen.
+    shown: u64 = 0,
+    focus_after: ?u32 = null,
+    ui: Ui = undefined,
+    view: View = undefined,
+    phase: enum { idle, ready, first, again } = .idle,
+
+    pub fn init(allocator: Allocator) !Host {
+        return .{
+            .allocator = allocator,
+            .viewer = try embedded.Viewer.init(allocator),
+            .arenas = .{ .init(allocator), .init(allocator) },
+        };
+    }
+
+    pub fn deinit(self: *Host) void {
+        var it = self.known.valueIterator();
+        while (it.next()) |e| if (e.state) |s| self.allocator.free(s);
+        self.known.deinit(self.allocator);
+        for (&self.arenas) |*a| a.deinit();
+        self.viewer.deinit();
+    }
+
+    /// Give an event to the frame on screen and get ready to build the next.
+    pub fn begin(self: *Host, view: View, event: Event) !void {
+        self.phase = .idle;
+        self.view = view;
+        self.focus_after = null;
+        self.handled = false;
+        const input: Input = if (self.frame) |*f| try self.dispatch(f, event) else .{};
+        self.ui.input = input;
+        self.phase = .ready;
+    }
+
+    fn dispatch(self: *Host, f: *embedded.Frame, event: Event) !Input {
+        f.stack = self.view.stack;
+        const core = &self.viewer.core;
+        var in: Input = .{};
+        switch (event) {
+            .none => return in,
+            .action => |name| {
+                const node = if (f.scope) |id| f.tree.node_index.get(id) else f.tree.root;
+                if (named(node, name)) |n| in.result = .{ .handled = true, .activated = n.id };
+            },
+            .input => |e| {
+                in.result = try f.router(0).dispatch(e);
+                if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
+                    in.key = e.input.key_name;
+                    in.modifiers = core.modifiers;
+                    var path: std.ArrayList(u32) = .empty;
+                    if (core.focus_node) |id| _ = try trace(f.arena, f.tree.root, id, &path);
+                    in.path = path.items;
+                }
+            },
+        }
+        if (in.result.edited) |id| in.value = f.tree.node_index.get(id).?.props.value orelse "";
+        self.handled = in.result.handled;
+        return in;
+    }
+
+    /// The `Ui` to build with, or null once the frame is ready.
+    pub fn next(self: *Host) !?*Ui {
+        switch (self.phase) {
+            .idle => return null,
+            .ready => return try self.start(.first),
+            .first, .again => {},
+        }
+        const ui = &self.ui;
+        const again = self.phase == .first and ui.used;
+        self.phase = .idle;
+        ui.pop();
+        if (ui.problem) |err| return err;
+        if (ui.depth != 0) return error.MissingEnd;
+        if (again) {
+            self.handled = true;
+            ui.input = .{};
+            return try self.start(.again);
+        }
+        try self.show();
+        return null;
+    }
+
+    fn start(self: *Host, phase: @TypeOf(@as(Host, undefined).phase)) !*Ui {
+        const arena = &self.arenas[self.current +% 1];
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const expected = if (self.frame) |f| f.tree.node_index.count() else 0;
+        if (phase == .first) self.sweep();
+        self.pass += 1;
+        const ui = &self.ui;
+        ui.* = .{ .arena = a, .host = self, .index = .init(a), .root = undefined, .input = ui.input };
+        try ui.index.ensureTotalCapacity(expected + 16);
+        ui.root = try ui.tryMake(ui.hash("root"), .box, constant(.{}));
+        ui.pending.clearRetainingCapacity();
+        ui.push(ui.root, 1);
+        self.phase = phase;
+        return ui;
+    }
+
+    fn show(self: *Host) !void {
+        self.current +%= 1;
+        self.frame = self.viewer.begin(self.ui.arena, self.view.stack, self.view.width, self.view.height);
+        const f = &self.frame.?;
+        f.tree.root = self.ui.root;
+        f.tree.node_index = self.ui.index;
+        errdefer self.frame = null;
+        try f.arrange(self.ui.root, f.size);
+        self.shown = self.pass;
+    }
+
+    /// Bring focus, presses and text editing in line with the new frame. This
+    /// drops them for elements that are gone, so call it after drawing on
+    /// surfaces: objects there can have the focus too.
+    pub fn finish(self: *Host) !*embedded.Frame {
+        if (self.phase != .idle or self.frame == null) return error.NotReady;
+        const f = &self.frame.?;
+        const router = f.router(0);
+        try router.reconcile();
+        if (self.focus_after) |id| {
+            self.focus_after = null;
+            try router.focus(id, self.viewer.core.modality == .keyboard);
+            if (self.viewer.core.editorFor(id)) |ed| ed.selectAll();
+        }
+        return f;
+    }
+
+    /// The ID for something drawn on a surface after the frame is ready. It
+    /// lasts for as long as each frame asks for it. Give it to
+    /// `Surface.object`, and to `Ui.chosen` while building the next frame.
+    pub fn objectId(self: *Host, surface: u32, number: u64) !u32 {
+        const e = try self.entry(std.hash.int(std.hash.int(number) +% surface));
+        e.pass = @max(e.pass, self.shown);
+        return e.id;
+    }
+
+    /// Forget what the frame on screen no longer has.
+    fn sweep(self: *Host) void {
+        var it = self.known.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.pass >= self.shown) continue;
+            if (e.value_ptr.state) |s| self.allocator.free(s);
+            self.known.removeByPtr(e.key_ptr);
+        }
+    }
+
+    fn entry(self: *Host, path: u64) !*Entry {
+        const slot = try self.known.getOrPut(self.allocator, path);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = .{ .id = self.next_id };
+            self.next_id += 1;
+            if (self.next_id == UNKEYED) self.next_id = 1;
+        }
+        return slot.value_ptr;
+    }
+};
+
+fn named(maybe: ?*Node, name: []const u8) ?*Node {
+    const node = maybe orelse return null;
+    if (interaction.disabled(node)) return null;
+    if (node.props.action) |a| if (node.props.interactive == .clickable and std.mem.eql(u8, a, name)) return node;
+    for (node.children.items) |child| if (named(child, name)) |n| return n;
+    return null;
+}
+
+fn trace(a: Allocator, maybe: ?*Node, id: u32, out: *std.ArrayList(u32)) !bool {
+    const node = maybe orelse return false;
+    if (node.id == id) {
+        try out.append(a, id);
+        return true;
+    }
+    for (node.children.items) |child| if (try trace(a, child, id, out)) {
+        try out.append(a, node.id);
+        return true;
+    };
+    return false;
+}
+
+/// State names for the flags that are set. Every combination is made by the
+/// compiler, so this costs nothing at run time:
+///     states(.{ .selected = i == at, .disabled = false })
+pub fn states(flags: anytype) []const []const u8 {
+    const fields = std.meta.fields(@TypeOf(flags));
+    const table = comptime build: {
+        var all: [1 << fields.len][]const []const u8 = undefined;
+        for (&all, 0..) |*list, bits| {
+            var names: []const []const u8 = &.{};
+            for (fields, 0..) |f, i| if (bits >> i & 1 != 0) {
+                names = names ++ [_][]const u8{f.name};
+            };
+            list.* = names;
+        }
+        break :build all;
+    };
+    var bits: usize = 0;
+    inline for (fields, 0..) |f, i| bits |= @as(usize, @intFromBool(@field(flags, f.name))) << i;
+    return table[bits];
+}

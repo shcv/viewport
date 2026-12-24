@@ -88,6 +88,9 @@ pub const SlotTable = struct {
     last_good: std.StringHashMap(ExprValue),
 
     contrast_algorithm: color_mod.ContrastAlgorithm = .wcag2,
+    /// Increases when a value that something may display changes. Resolved
+    /// values can be kept until then.
+    revision: u64 = 0,
 
     pub fn init(allocator: Allocator) SlotTable {
         return .{
@@ -161,6 +164,7 @@ pub const SlotTable = struct {
         }
 
         const cloned = try value.clone(self.allocator);
+        self.revision += 1;
         const target = if (origin == .user) &self.overrides else &self.values;
         if (target.fetchRemove(slot)) |kv| {
             var old = kv.value;
@@ -178,6 +182,7 @@ pub const SlotTable = struct {
     /// `null` to clear the override.
     pub fn override(self: *SlotTable, slot: u32, value: ?SlotValue) !DefineResult {
         if (value == null) {
+            self.revision += 1;
             if (self.overrides.fetchRemove(slot)) |kv| {
                 var old = kv.value;
                 old.deinit(self.allocator);
@@ -198,6 +203,10 @@ pub const SlotTable = struct {
     /// the changed-slot set (caller owns; deinit()).
     pub fn setCell(self: *SlotTable, slot: u32, value: expr_mod.RawObject) !std.AutoHashMap(u32, void) {
         const cloned = try value.clone(self.allocator);
+        // Input cells change on every pointer move. That matters only to an
+        // expression that reads the cell.
+        const shown = if (self.values.get(slot)) |old| old != .cell or old.cell != .raw else false;
+        if (shown or self.dependents.contains(slot)) self.revision += 1;
         if (self.values.fetchRemove(slot)) |kv| {
             var old = kv.value;
             old.deinit(self.allocator);

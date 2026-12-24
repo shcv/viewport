@@ -60,6 +60,15 @@ try {
   await page.keyboard.press("Control+z");
   assert.equal(await title(next).inputValue(), "Weekly totals");
   assert.equal(await title(first).inputValue(), "Monday");
+  // The app's own control: a named toggle that Enter works too.
+  const red = first.getByRole("button", { name: "Red" });
+  const blue = await chart.screenshot();
+  await red.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await red.getAttribute("aria-pressed"), "true");
+  assert.equal(await next.getByRole("button", { name: "Red" }).getAttribute("aria-pressed"), "false");
+  await stable();
+  assert(!(await chart.screenshot()).equals(blue));
   const check = first.getByRole("checkbox", { name: "Show chart" });
   await check.click();
   assert.equal(await check.getAttribute("aria-checked"), "false");
