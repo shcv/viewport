@@ -22,7 +22,7 @@ pub const Surface = struct {
     pub fn draw(self: Surface, kind: enum { box, text, image }, rect: Rect, props: types.NodeProps) !void {
         const a = self.node.allocator;
         const child = try a.create(types.RenderNode);
-        child.* = .init(a, 0, switch (kind) {
+        child.* = try .init(a, 0, switch (kind) {
             .box => .box,
             .text => .text,
             .image => .image,
@@ -61,7 +61,7 @@ pub const Surface = struct {
         const child = try a.create(types.RenderNode);
         errdefer a.destroy(child);
         const interactive = o.role != .img and o.role != .heading;
-        child.* = .init(a, id, .box, .{
+        child.* = try .init(a, id, .box, .{
             .name = o.name,
             .description = o.description,
             .role = switch (o.role) {

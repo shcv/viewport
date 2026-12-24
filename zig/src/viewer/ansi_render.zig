@@ -274,11 +274,11 @@ pub fn renderTree(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, c
 
 fn nodeStyle(ctx: *Ctx, node: *const RenderNode) []const u8 {
     var style: std.ArrayList(u8) = .empty;
-    style.appendSlice(ctx.arena, if ((node.props.weight orelse .normal) == .bold) BOLD else if ((node.props.weight orelse .normal) == .light) DIM else "") catch {};
-    if (node.props.italic orelse false) style.appendSlice(ctx.arena, ITALIC) catch {};
-    const decoration = node.props.decoration orelse .none;
+    style.appendSlice(ctx.arena, if ((node.look.weight orelse .normal) == .bold) BOLD else if ((node.look.weight orelse .normal) == .light) DIM else "") catch {};
+    if (node.look.italic orelse false) style.appendSlice(ctx.arena, ITALIC) catch {};
+    const decoration = node.look.decoration orelse .none;
     if (decoration == .underline) style.appendSlice(ctx.arena, UNDERLINE) catch {} else if (decoration == .strikethrough) style.appendSlice(ctx.arena, STRIKETHROUGH) catch {};
-    if (node.props.color) |ref| if (ctx.resolveColorRef(ref, ctx.statesFor(node))) |c| style.appendSlice(ctx.arena, fg(ctx.arena, c)) catch {};
+    if (node.look.color) |ref| if (ctx.resolveColorRef(ref, ctx.statesFor(node))) |c| style.appendSlice(ctx.arena, fg(ctx.arena, c)) catch {};
     return style.toOwnedSlice(ctx.arena) catch "";
 }
 
@@ -286,16 +286,16 @@ fn nodeStyle(ctx: *Ctx, node: *const RenderNode) []const u8 {
 /// the run doesn't override.
 fn runStyle(ctx: *Ctx, node: *const RenderNode, run: TextRun) []const u8 {
     var style: std.ArrayList(u8) = .empty;
-    const weight = run.weight orelse node.props.weight orelse .normal;
-    const italic = if (run.italic) |i| i else (node.props.italic orelse false);
-    const decoration = run.decoration orelse node.props.decoration orelse .none;
+    const weight = run.weight orelse node.look.weight orelse .normal;
+    const italic = if (run.italic) |i| i else (node.look.italic orelse false);
+    const decoration = run.decoration orelse node.look.decoration orelse .none;
 
     if (weight == .bold) style.appendSlice(ctx.arena, BOLD) catch {} else if (weight == .light) style.appendSlice(ctx.arena, DIM) catch {};
     if (italic) style.appendSlice(ctx.arena, ITALIC) catch {};
     if (decoration == .underline) style.appendSlice(ctx.arena, UNDERLINE) catch {} else if (decoration == .strikethrough) style.appendSlice(ctx.arena, STRIKETHROUGH) catch {};
 
     const states = ctx.statesFor(node);
-    const color = if (run.color orelse node.props.color) |ref| ctx.resolveColorRef(ref, states) else null;
+    const color = if (run.color orelse node.look.color) |ref| ctx.resolveColorRef(ref, states) else null;
     if (color) |c| style.appendSlice(ctx.arena, fg(ctx.arena, c)) catch {};
 
     return style.toOwnedSlice(ctx.arena) catch "";
@@ -306,7 +306,7 @@ fn renderNode(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, in
 
     var bg_style: []const u8 = inherited_bg;
     var bg_color: ?[]const u8 = backdrop;
-    if (if (node.props.background) |ref| ctx.resolveColorRef(ref, ctx.statesFor(node)) else null) |background| {
+    if (if (node.look.background) |ref| ctx.resolveColorRef(ref, ctx.statesFor(node)) else null) |background| {
         bg_color = flattenAlpha(ctx.arena, background, backdrop);
         bg_style = bg(ctx.arena, bg_color.?);
         buf.fillRect(rect.x, rect.y, rect.w, rect.h, bg_style);
@@ -321,7 +321,7 @@ fn renderNode(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, in
         .input => renderInput(node, buf, rect, style),
         .separator => buf.drawHLine(rect.x, rect.y, rect.w, "\u{2500}", style),
         .canvas, .image => {
-            const alt = node.props.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
+            const alt = node.extra.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
             const clipped = truncateChars(alt, @intCast(@max(0, rect.w)));
             _ = buf.writeString(rect.x, rect.y, clipped, try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ bg_style, DIM }));
         },
@@ -329,8 +329,8 @@ fn renderNode(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, in
 }
 
 fn renderText(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, style: []const u8, bg_style: []const u8) void {
-    const text = text_runs.textOf(ctx.arena, node.props) catch return;
-    const runs = node.props.runs;
+    const text = text_runs.textOf(ctx.arena, node) catch return;
+    const runs = node.extra.runs;
     const lines = text_runs.hardLineOffsets(ctx.arena, text) catch return;
 
     var i: usize = 0;
@@ -356,16 +356,16 @@ fn renderText(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, st
 }
 
 fn renderBox(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, bg_style: []const u8, bg_color: ?[]const u8) Allocator.Error!void {
-    const has_border = node.props.border != null;
+    const has_border = node.look.border != null;
     var inner = rect;
 
     if (has_border) {
-        const border_style: []const u8 = if (node.props.border.?.color) |ref| (if (ctx.resolveColorRef(ref, ctx.statesFor(node))) |c| fg(ctx.arena, c) else "") else "";
+        const border_style: []const u8 = if (node.look.border.?.color) |ref| (if (ctx.resolveColorRef(ref, ctx.statesFor(node))) |c| fg(ctx.arena, c) else "") else "";
         buf.drawBox(rect.x, rect.y, rect.w, rect.h, border_style);
         inner = .{ .x = rect.x + 1, .y = rect.y + 1, .w = @max(0, rect.w - 2), .h = @max(0, rect.h - 2) };
     }
 
-    const pad = getPadding(node.props);
+    const pad = getPadding(node);
     inner.x += pad.left;
     inner.y += pad.top;
     inner.w = @max(0, inner.w - pad.left - pad.right);
@@ -373,8 +373,8 @@ fn renderBox(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, bg_
 
     if (node.children.items.len == 0) return;
 
-    const is_row = (node.props.direction orelse .column) == .row;
-    const gap: i32 = @intFromFloat(node.props.gap orelse 0);
+    const is_row = (node.look.direction orelse .column) == .row;
+    const gap = toCells(@trunc(node.look.gap orelse 0));
     const child_count: i32 = @intCast(node.children.items.len);
 
     if (is_row) {
@@ -423,26 +423,31 @@ fn renderInput(node: *RenderNode, buf: *TerminalBuffer, rect: Rect, style: []con
 
 const Padding = struct { top: i32, right: i32, bottom: i32, left: i32 };
 
-fn getPadding(props: NodeProps) Padding {
-    const p = props.padding orelse return .{ .top = 0, .right = 0, .bottom = 0, .left = 0 };
+/// A length from an app, which may be any number at all.
+fn toCells(v: f32) i32 {
+    return if (std.math.isNan(v)) 0 else @intFromFloat(@round(std.math.clamp(v, -10_000, 10_000)));
+}
+
+fn getPadding(node: *const RenderNode) Padding {
+    const p = node.look.padding orelse return .{ .top = 0, .right = 0, .bottom = 0, .left = 0 };
     // Scale down for terminal (1 unit ≈ 1/8 char), matching the TS ANSI
     // reference exactly (including its asymmetric treatment of `gap`,
     // which is *not* scaled — see renderBox above).
     return switch (p) {
         .uniform => |v| blk: {
-            const s: i32 = @intFromFloat(@round(v / 8));
+            const s = toCells(v / 8);
             break :blk .{ .top = @max(0, s), .right = @max(0, s), .bottom = @max(0, s), .left = @max(0, s) };
         },
         .axis => |a| blk: {
-            const py: i32 = @intFromFloat(@round(a[0] / 8));
-            const px: i32 = @intFromFloat(@round(a[1] / 8));
+            const py = toCells(a[0] / 8);
+            const px = toCells(a[1] / 8);
             break :blk .{ .top = py, .right = px, .bottom = py, .left = px };
         },
         .sides => |s| .{
-            .top = @intFromFloat(@round(s[0] / 8)),
-            .right = @intFromFloat(@round(s[1] / 8)),
-            .bottom = @intFromFloat(@round(s[2] / 8)),
-            .left = @intFromFloat(@round(s[3] / 8)),
+            .top = toCells(s[0] / 8),
+            .right = toCells(s[1] / 8),
+            .bottom = toCells(s[2] / 8),
+            .left = toCells(s[3] / 8),
         },
     };
 }
@@ -452,7 +457,7 @@ fn estimateNodeHeight(node: *const RenderNode, width: i32) i32 {
         .text => blk: {
             var arena_buf: [256]u8 = undefined;
             var fba = std.heap.FixedBufferAllocator.init(&arena_buf);
-            const text = text_runs.textOf(fba.allocator(), node.props) catch (node.props.content orelse "");
+            const text = text_runs.textOf(fba.allocator(), node) catch (node.props.content orelse "");
             var lines: i32 = 1;
             for (text) |c| {
                 if (c == '\n') lines += 1;
@@ -462,12 +467,12 @@ fn estimateNodeHeight(node: *const RenderNode, width: i32) i32 {
         .separator => 1,
         .input => if (node.props.multiline orelse false) 3 else 1,
         .box => blk: {
-            if ((node.props.direction orelse .column) == .row) {
+            if ((node.look.direction orelse .column) == .row) {
                 var m: i32 = 1;
                 for (node.children.items) |c| m = @max(m, estimateNodeHeight(c, width));
                 break :blk m;
             }
-            const gap: i32 = @intFromFloat(node.props.gap orelse 0);
+            const gap = toCells(@trunc(node.look.gap orelse 0));
             var sum: i32 = 0;
             for (node.children.items) |c| sum += estimateNodeHeight(c, width) + gap;
             if (node.children.items.len > 0) sum -= gap;
@@ -494,8 +499,23 @@ fn noopEmit(ctx: ?*anyopaque, msg: viewer_core_mod.OutMessage) void {
 
 fn makeNode(allocator: Allocator, id: u32, node_type: types.NodeType, props: NodeProps) !*RenderNode {
     const node = try allocator.create(RenderNode);
-    node.* = RenderNode.init(allocator, id, node_type, props);
+    node.* = try RenderNode.init(allocator, id, node_type, props);
     return node;
+}
+
+test "no number from an app can stop the terminal viewer" {
+    const a = std.testing.allocator;
+    var core = try ViewerCore.init(a, noopEmit, null);
+    defer core.deinit();
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1e30, -1e30, -50 }) |v| {
+        const node = try makeNode(a, 1, .box, .{ .gap = v, .padding = .{ .sides = .{ v, 1, v, 2 } } });
+        defer {
+            node.deinit();
+            a.destroy(node);
+        }
+        for (2..4) |id| try node.addChild(try makeNode(a, @intCast(id), .text, .{ .content = "x" }));
+        a.free(try renderTree(a, &core, node, 20, 5));
+    }
 }
 
 test "renderTree writes plain text into the grid" {

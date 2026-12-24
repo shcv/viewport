@@ -21,27 +21,36 @@ const types = @import("../core/types.zig");
 const RenderNode = types.RenderNode;
 const SizeRule = types.SizeRule;
 
+/// The rules of an element in the viewer, or of one the compiler still has as
+/// an app wrote it (see `checked`).
+inline fn places(n: anytype) switch (@TypeOf(n)) {
+    types.VNode => struct { look: *const types.NodeProps, extra: *const types.NodeProps },
+    else => struct { look: *const types.Look, extra: *const types.Extra },
+} {
+    return if (@TypeOf(n) == types.VNode) .{ .look = &n.props, .extra = &n.props } else .{ .look = n.look, .extra = n.extra };
+}
+
 pub const Axis = enum {
     width,
     height,
 
-    pub fn rules(axis: Axis, p: types.NodeProps) []const SizeRule {
-        return (if (axis == .width) p.size_rules else p.height_rules) orelse &.{};
+    pub fn rules(axis: Axis, n: anytype) []const SizeRule {
+        return (if (axis == .width) places(n).extra.size_rules else places(n).extra.height_rules) orelse &.{};
     }
 
-    pub fn fixed(axis: Axis, p: types.NodeProps) ?f32 {
-        return switch ((if (axis == .width) p.width else p.height) orelse return null) {
-            .number => |n| n,
+    pub fn fixed(axis: Axis, n: anytype) ?f32 {
+        return switch ((if (axis == .width) places(n).look.width else places(n).look.height) orelse return null) {
+            .number => |v| v,
             .string => null,
         };
     }
 
-    pub fn min(axis: Axis, p: types.NodeProps) ?f32 {
-        return if (axis == .width) p.min_width else p.min_height;
+    pub fn min(axis: Axis, n: anytype) ?f32 {
+        return if (axis == .width) places(n).look.min_width else places(n).look.min_height;
     }
 
-    pub fn max(axis: Axis, p: types.NodeProps) ?f32 {
-        return if (axis == .width) p.max_width else p.max_height;
+    pub fn max(axis: Axis, n: anytype) ?f32 {
+        return if (axis == .width) places(n).look.max_width else places(n).look.max_height;
     }
 
     pub fn valid(axis: Axis, rule: SizeRule) bool {
@@ -150,7 +159,7 @@ fn dropKey(node: usize, rule: usize) u64 {
 }
 
 fn hasRules(node: *const RenderNode, axis: Axis) bool {
-    if (axis.rules(node.props).len > 0) return true;
+    if (axis.rules(node).len > 0) return true;
     for (node.children.items) |child| if (hasRules(child, axis)) return true;
     return false;
 }
@@ -161,7 +170,7 @@ fn collect(arena: Allocator, node: *const RenderNode, out: *std.ArrayList(*const
 }
 
 pub fn fixedWidth(node: *const RenderNode) ?f32 {
-    return Axis.width.fixed(node.props);
+    return Axis.width.fixed(node);
 }
 
 pub fn sourceCell(index: *const std.AutoHashMapUnmanaged(u32, usize), source: SizeRule.Source) ?usize {
@@ -202,7 +211,7 @@ const Walk = struct {
         const n = cell / 2;
         const node = self.nodes[n];
         if (@as(Cell, @enumFromInt(cell % 2)) == .natural) {
-            if (self.axis.fixed(node.props) == null) {
+            if (self.axis.fixed(node) == null) {
                 for (node.children.items) |child| {
                     if (try self.visit(self.index.get(child.id).? * 2 + 1)) |to| {
                         if (to < depth) return self.abandon(depth, to);
@@ -215,7 +224,7 @@ const Walk = struct {
                 if (to < depth) return self.abandon(depth, to);
                 unreachable; // the step to its own content is not a rule
             }
-            for (self.axis.rules(node.props), 0..) |rule, r| {
+            for (self.axis.rules(node), 0..) |rule, r| {
                 if (self.dropped.contains(dropKey(n, r))) continue;
                 if (!self.axis.valid(rule)) {
                     try self.dropped.put(self.arena, dropKey(n, r), {});
@@ -367,14 +376,14 @@ fn StaticGraph(comptime n: usize) type {
             g.state[cell] = .open;
             g.stack[depth] = cell;
             if (cell % 2 == 0) {
-                if (axis.fixed(node.props) == null) {
+                if (axis.fixed(node) == null) {
                     for (node.children) |child| {
                         if (g.visit(axis, g.find(child.id).? * 2 + 1, depth + 1)) |problem| return problem;
                     }
                 }
             } else {
                 if (g.visit(axis, cell - 1, depth + 1)) |problem| return problem;
-                for (axis.rules(node.props), 0..) |rule, i| {
+                for (axis.rules(node), 0..) |rule, i| {
                     if (!axis.valid(rule)) return format("Invalid {s} rule {d} on element {d}", .{ @tagName(axis), i, node.id });
                     const target = switch (rule.source) {
                         .units => continue,
@@ -581,7 +590,7 @@ test "random rules: every cell once, after everything it reads" {
             for (node.children.items) |child| {
                 try testing.expect(at[plan.index.get(child.id).? * 2 + 1].? < at[n * 2].?);
             }
-            for (node.props.size_rules orelse &.{}, 0..) |rule, r| {
+            for (node.extra.size_rules orelse &.{}, 0..) |rule, r| {
                 if (plan.isDropped(n, r)) continue;
                 if (sourceCell(&plan.index, rule.source)) |source| try testing.expect(at[source].? < own);
             }

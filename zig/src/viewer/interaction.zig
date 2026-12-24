@@ -135,7 +135,7 @@ pub const Router = struct {
 
     fn adjust(self: Router, id: u32, value: f32) Result {
         const n = self.lookup(id) orelse return .{};
-        const range = n.props.range orelse return .{};
+        const range = n.extra.range orelse return .{};
         if (!range.valid() or !std.math.isFinite(value) or hasState(n, "read-only")) return .{};
         const next = range.snap(value);
         if (next == range.value) return handled;
@@ -295,7 +295,7 @@ pub const Router = struct {
                 const down = ev.kind == .pointer_down or ev.kind == .click;
                 if (down and (node == null or !(node.?.props.preserve_focus orelse false))) try self.focus(ev.target, false);
                 if (self.lookup(if (down) ev.target else press)) |drag| {
-                    if (drag.props.range) |range| if (ev.x) |x| {
+                    if (drag.extra.range) |range| if (ev.x) |x| {
                         const bounds = drag.computed_layout orelse return handled;
                         if (range.split) |split| {
                             const parent = self.lookup(split.track) orelse return handled;
@@ -354,7 +354,7 @@ pub const Router = struct {
             return handled;
         }
         const n = self.lookup(self.core.focus_node) orelse return .{};
-        if (n.props.range) |r| {
+        if (n.extra.range) |r| {
             if (phase == .release or ctrl or flags & Mod.alt != 0) return .{};
             const step = r.step * @as(f32, if (shift) 10 else 1);
             if (eq(name, "Home")) return self.adjust(n.id, r.min);
@@ -415,7 +415,7 @@ pub const Router = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         if (left or right or del or back) {
-            const spans = try field.caretSpans(a, self.stack, value, layout.baseOptions(self.stack, n.props));
+            const spans = try field.caretSpans(a, self.stack, value, layout.baseOptions(self.stack, n));
             const dest = editing.adjacent(value, spans, sel.caret, right or del, ctrl);
             if (back or del) {
                 if (read_only) return handled;

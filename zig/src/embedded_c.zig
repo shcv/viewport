@@ -12,6 +12,7 @@ const VNode = vp.VNode;
 const Frame = vp.embedded.Frame;
 const Controls = vp.controls.Controls;
 const Rule = vp.types.SizeRule;
+const Look = vp.types.Look;
 const Token = vp.slots.TokenSlot;
 const SPECIAL: u32 = 0x8000_0000;
 
@@ -26,8 +27,61 @@ comptime {
     }
 }
 
+/// The fields of a `VpNode` that decide its look.
+const Style = struct {
+    from: ?*const Look,
+    bits: [4]u32,
+    numbers: [14]f32,
+    colors: [3]?[]const u8,
+
+    fn of(n: *const c.VpNode, node_type: ?vp.types.NodeType, from: ?*const Look) Style {
+        const simple = node_type != null;
+        return .{
+            .from = from,
+            .bits = .{
+                if (simple) n.kind else 0,
+                n.flags & @as(u32, if (simple) c.VP_BOLD | c.VP_CENTER else c.VP_BOLD),
+                n.text_overflow,
+                @intFromBool(simple and n.parent == 0),
+            },
+            .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size },
+            .colors = .{ text(n.foreground), text(n.background), text(n.border) },
+        };
+    }
+
+    fn text(ptr: [*c]const u8) ?[]const u8 {
+        return if (ptr == null) null else std.mem.span(ptr);
+    }
+
+    /// It asks for nothing.
+    fn plain(self: *const Style) bool {
+        for (self.bits) |v| if (v != 0) return false;
+        for (self.numbers) |v| if (v != 0) return false;
+        for (self.colors) |v| if (v != null) return false;
+        return true;
+    }
+
+    fn hash(self: *const Style) u64 {
+        var h = std.hash.Wyhash.init(@intFromPtr(self.from));
+        h.update(std.mem.asBytes(&self.bits));
+        h.update(std.mem.asBytes(&self.numbers));
+        for (self.colors) |v| h.update(v orelse "-");
+        return h.final();
+    }
+
+    fn eql(self: *const Style, other: *const Style) bool {
+        if (self.from != other.from or !std.meta.eql(self.bits, other.bits) or !std.meta.eql(self.numbers, other.numbers)) return false;
+        for (self.colors, other.colors) |x, y| {
+            if ((x == null) != (y == null) or !std.mem.eql(u8, x orelse "", y orelse "")) return false;
+        }
+        return true;
+    }
+};
+
 const App = struct {
     host: vp.ui.Host,
+    /// Looks made so far in this frame. One that loses its place is made again.
+    looks: [64]?struct { style: Style, look: *const Look } = @splat(null),
     table: ?vp.shared_text.Table = null,
     stack: ?vp.text_stack.TextStack = null,
     arena: Arena = .init(alloc),
@@ -93,7 +147,10 @@ const App = struct {
         const ctrl = Controls{ .arena = a };
         if (simple(n.kind)) |node_type| {
             var v: VNode = .{ .id = n.id, .node_type = node_type, .children = &.{}, .props = .{} };
-            try fill(a, n, node_type, &v.props);
+            baseStyle(n, node_type, &v.props);
+            try own(a, n, node_type, &v.props);
+            try style(a, n, &v.props);
+            try rare(a, n, &v.props);
             return v;
         }
         const label = try copy(a, n.label) orelse "";
@@ -127,6 +184,8 @@ const App = struct {
         // Reserve private child IDs independently of the app's numbering.
         try self.numberChildren(v.children);
         try adjust(a, n, &v.props);
+        try style(a, n, &v.props);
+        try rare(a, n, &v.props);
         return v;
     }
 
@@ -143,13 +202,13 @@ const App = struct {
         };
     }
 
-    /// Write the properties of a simple kind in place. They start empty.
-    fn fill(a: Allocator, n: *const c.VpNode, node_type: vp.types.NodeType, p: *vp.types.NodeProps) !void {
+    /// An element without parts of its own: what belongs to it, then what any
+    /// kind can have. `p` is a `types.Own`, or the full property set, which has
+    /// the same names. So are the arguments of `style` and `rare`.
+    fn own(a: Allocator, n: *const c.VpNode, node_type: vp.types.NodeType, p: anytype) !void {
         const label = try copy(a, n.label) orelse "";
         switch (node_type) {
             .box, .scroll => {
-                p.direction = if (n.kind == c.VP_ROW) .row else .column;
-                p.@"align" = if (n.flags & c.VP_CENTER != 0) .center else .stretch;
                 p.scroll_top = n.scroll_top;
                 p.role = switch (n.kind) {
                     c.VP_DIALOG => .dialog,
@@ -157,7 +216,6 @@ const App = struct {
                     else => if (label.len > 0) .group else null,
                 };
                 p.name = label;
-                if (n.parent == 0) p.background = .token(Token.surface);
                 p.states = statesOf(n.flags);
             },
             .text => {
@@ -167,13 +225,10 @@ const App = struct {
                     c.VP_STATUS => .status,
                     else => null,
                 };
-                p.color = .token(Token.text_primary);
-                if (n.kind == c.VP_HEADING) p.weight = .bold;
-                p.text_align = if (n.flags & c.VP_CENTER != 0) .center else .left;
                 p.states = statesOf(n.flags);
             },
             .input => {
-                p.* = vp.widgets.field_look;
+                p.role = .textbox;
                 p.name = label;
                 p.value = try copy(a, n.value) orelse "";
                 p.placeholder = try copy(a, n.placeholder) orelse "";
@@ -190,11 +245,7 @@ const App = struct {
         try adjust(a, n, p);
     }
 
-    /// Apply what any kind can have.
-    fn adjust(a: Allocator, n: *const c.VpNode, p: *vp.types.NodeProps) !void {
-        for ([_]f32{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.scroll_top, n.line_height, n.min_text_size, n.scroll_left }) |v| {
-            if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
-        }
+    fn adjust(a: Allocator, n: *const c.VpNode, p: anytype) !void {
         p.action = try copy(a, n.action);
         p.description = try copy(a, n.description);
         p.disabled = n.flags & c.VP_DISABLED != 0;
@@ -210,22 +261,28 @@ const App = struct {
         }
         if (n.flags & c.VP_FOCUSABLE != 0 and p.interactive == null) p.interactive = .focusable;
         if (n.flags & c.VP_SKIP_TAB != 0) p.tab_index = -1;
+        if (n.collection != null) p.role = switch (n.collection[0].role) {
+            c.VP_ROLE_AUTO => p.role,
+            c.VP_ROLE_GRID => .grid,
+            c.VP_ROLE_ROWGROUP => .rowgroup,
+            c.VP_ROLE_ROW => .row,
+            c.VP_ROLE_COLUMNHEADER => .columnheader,
+            c.VP_ROLE_ROWHEADER => .rowheader,
+            c.VP_ROLE_GRIDCELL => .gridcell,
+            c.VP_ROLE_TREE => .tree,
+            c.VP_ROLE_TREEITEM => .treeitem,
+            c.VP_ROLE_LIST => .list,
+            c.VP_ROLE_LISTITEM => .listitem,
+            else => return error.InvalidRole,
+        };
+        if (n.input_mode > c.VP_KEYS_URL) return error.InvalidInputMode;
+        if (n.input_mode != 0) p.input_mode = @enumFromInt(n.input_mode);
+        if (n.scroll_left > 0) p.scroll_left = n.scroll_left;
+    }
+
+    fn rare(a: Allocator, n: *const c.VpNode, p: anytype) !void {
         if (n.collection != null) {
             const info = n.collection[0];
-            p.role = switch (info.role) {
-                c.VP_ROLE_AUTO => p.role,
-                c.VP_ROLE_GRID => .grid,
-                c.VP_ROLE_ROWGROUP => .rowgroup,
-                c.VP_ROLE_ROW => .row,
-                c.VP_ROLE_COLUMNHEADER => .columnheader,
-                c.VP_ROLE_ROWHEADER => .rowheader,
-                c.VP_ROLE_GRIDCELL => .gridcell,
-                c.VP_ROLE_TREE => .tree,
-                c.VP_ROLE_TREEITEM => .treeitem,
-                c.VP_ROLE_LIST => .list,
-                c.VP_ROLE_LISTITEM => .listitem,
-                else => return error.InvalidRole,
-            };
             p.collection = .{
                 .rows = info.rows,
                 .columns = info.columns,
@@ -245,28 +302,6 @@ const App = struct {
                 },
             };
         }
-        if (n.input_mode > c.VP_KEYS_URL) return error.InvalidInputMode;
-        if (n.input_mode != 0) p.input_mode = @enumFromInt(n.input_mode);
-        if (n.flags & c.VP_BOLD != 0) p.weight = .bold;
-        if (n.width > 0) p.width = .{ .number = n.width };
-        if (n.height > 0) p.height = .{ .number = n.height };
-        if (n.min_width > 0) p.min_width = n.min_width;
-        if (n.max_width > 0) p.max_width = n.max_width;
-        if (n.min_height > 0) p.min_height = n.min_height;
-        if (n.max_height > 0) p.max_height = n.max_height;
-        if (n.flex > 0) p.flex = n.flex;
-        if (n.gap > 0) p.gap = n.gap;
-        if (n.padding_x > 0 or n.padding_y > 0) p.padding = .{ .axis = .{ n.padding_y, n.padding_x } };
-        if (n.size > 0) p.size = n.size;
-        if (n.min_text_size > 0) p.min_text_size = n.min_text_size;
-        if (n.line_height > 0) p.line_height = n.line_height;
-        if (n.scroll_left > 0) p.scroll_left = n.scroll_left;
-        if (n.text_overflow > c.VP_SCROLL_TEXT) return error.InvalidTextOverflow;
-        if (n.text_overflow != 0) p.text_overflow = @enumFromInt(n.text_overflow);
-        if (n.radius > 0) p.border_radius = n.radius;
-        if (try paintColor(a, n.foreground)) |color| p.color = color;
-        if (try paintColor(a, n.background)) |color| p.background = color;
-        if (try paintColor(a, n.border)) |color| p.border = .{ .width = 1, .color = color };
         if (n.rule_count != 0) {
             if (n.rules == null or n.rule_count > 65535) return error.InvalidRules;
             var lists: [2]std.ArrayList(Rule) = .{ .empty, .empty };
@@ -287,6 +322,74 @@ const App = struct {
             p.size_rules = lists[0].items;
             p.height_rules = lists[1].items;
         }
+    }
+
+    /// The look of a simple kind, before what the app asks for.
+    fn baseStyle(n: *const c.VpNode, node_type: vp.types.NodeType, p: anytype) void {
+        switch (node_type) {
+            .box, .scroll => {
+                p.direction = if (n.kind == c.VP_ROW) .row else .column;
+                p.@"align" = if (n.flags & c.VP_CENTER != 0) .center else .stretch;
+                if (n.parent == 0) p.background = .token(Token.surface);
+            },
+            .text => {
+                p.color = .token(Token.text_primary);
+                if (n.kind == c.VP_HEADING) p.weight = .bold;
+                p.text_align = if (n.flags & c.VP_CENTER != 0) .center else .left;
+            },
+            .input => inline for (std.meta.fields(vp.types.Look)) |f| {
+                @field(p, f.name) = @field(vp.widgets.field_look, f.name);
+            },
+            else => {},
+        }
+    }
+
+    fn style(a: Allocator, n: *const c.VpNode, p: anytype) !void {
+        for (Style.of(n, null, null).numbers) |v| if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
+        if (n.flags & c.VP_BOLD != 0) p.weight = .bold;
+        if (n.width > 0) p.width = .{ .number = n.width };
+        if (n.height > 0) p.height = .{ .number = n.height };
+        if (n.min_width > 0) p.min_width = n.min_width;
+        if (n.max_width > 0) p.max_width = n.max_width;
+        if (n.min_height > 0) p.min_height = n.min_height;
+        if (n.max_height > 0) p.max_height = n.max_height;
+        if (n.flex > 0) p.flex = n.flex;
+        if (n.gap > 0) p.gap = n.gap;
+        if (n.padding_x > 0 or n.padding_y > 0) p.padding = .{ .axis = .{ n.padding_y, n.padding_x } };
+        if (n.size > 0) p.size = n.size;
+        if (n.min_text_size > 0) p.min_text_size = n.min_text_size;
+        if (n.line_height > 0) p.line_height = n.line_height;
+        if (n.text_overflow > c.VP_SCROLL_TEXT) return error.InvalidTextOverflow;
+        if (n.text_overflow != 0) p.text_overflow = @enumFromInt(n.text_overflow);
+        if (n.radius > 0) p.border_radius = n.radius;
+        if (try paintColor(a, n.foreground)) |color| p.color = color;
+        if (try paintColor(a, n.background)) |color| p.background = color;
+        if (try paintColor(a, n.border)) |color| p.border = .{ .width = 1, .color = color };
+    }
+
+    /// The look for `n`, shared with the frame's earlier elements that asked
+    /// for the same one. `node_type` is null for a standard control, which
+    /// starts from its own look.
+    fn look(self: *App, a: Allocator, n: *const c.VpNode, node_type: ?vp.types.NodeType, from: *const Look) !*const Look {
+        for ([_]f32{ n.scroll_top, n.scroll_left }) |v| if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
+        const key = Style.of(n, node_type, from);
+        if (node_type == null and key.plain()) return from;
+        const slot = &self.looks[@intCast(key.hash() % self.looks.len)];
+        if (slot.*) |known| if (known.style.eql(&key)) return known.look;
+        const made = try a.create(Look);
+        made.* = from.*;
+        if (node_type) |t| baseStyle(n, t, made);
+        try style(a, n, made);
+        var kept = key;
+        for (&kept.colors) |*color| color.* = if (color.*) |v| try a.dupe(u8, v) else null;
+        slot.* = .{ .style = kept, .look = made };
+        return made;
+    }
+
+    fn dress(self: *App, a: Allocator, n: *const c.VpNode, node_type: ?vp.types.NodeType, node: *vp.types.RenderNode) !void {
+        if (node_type) |t| try own(a, n, t, &node.props) else try adjust(a, n, &node.props);
+        node.look = try self.look(a, n, node_type, node.look);
+        if (n.collection != null or n.rule_count != 0) try rare(a, n, try node.editExtra());
     }
 
     fn numberChildren(self: *App, children: []VNode) !void {
@@ -310,7 +413,7 @@ const App = struct {
         const hover = f.tree.node_index.get(snapshot.hover orelse 0);
         const cursor: []const u8 = if (hover) |n| switch (n.node_type) {
             .input => "text",
-            else => if (n.props.range) |r| r.cursor() else if (n.props.interactive == .clickable) "pointer" else "default",
+            else => if (n.extra.range) |r| r.cursor() else if (n.props.interactive == .clickable) "pointer" else "default",
         } else "default";
         const state = try std.json.Stringify.valueAlloc(f.arena, .{ .ui = snapshot, .cursor = cursor, .issues = f.issues.items }, .{});
         out.* = .{ .scene = try f.drawList(self.scale), .state = bytes(state) };
@@ -601,7 +704,9 @@ export fn vp_next(app: *App) i32 {
     app.building = null;
     const ui = app.host.next() catch |err| return app.fail(err);
     app.building = ui;
-    if (ui) |u| u.root.props.background = .token(Token.surface) else app.frame = app.host.frame;
+    // They are in the frame's memory, which starts afresh.
+    app.looks = @splat(null);
+    if (ui) |u| u.look(u.root).background = .token(Token.surface) else app.frame = app.host.frame;
     return @intFromBool(ui != null);
 }
 
@@ -635,7 +740,7 @@ fn place(app: *App, key: [*c]const u8, n: ?*const c.VpNode, open: bool) u32 {
     spec.parent = if (ui.parent()) |p| p.id else 0;
     if (App.simple(spec.kind)) |node_type| {
         const node = if (open) ui.begin(keyOf(key), node_type, .{}) else ui.add(keyOf(key), node_type, .{});
-        App.fill(ui.arena, &spec, node_type, &node.props) catch |err| ui.fail(err);
+        app.dress(ui.arena, &spec, node_type, node) catch |err| ui.fail(err);
         return node.id;
     }
     if (!open and (spec.kind == c.VP_BUTTON or spec.kind == c.VP_CHECKBOX)) {
@@ -651,7 +756,7 @@ fn place(app: *App, key: [*c]const u8, n: ?*const c.VpNode, open: bool) u32 {
             .disabled = disabled,
         });
         node.props.states = statesOf(spec.flags);
-        App.adjust(ui.arena, &spec, &node.props) catch |err| ui.fail(err);
+        app.dress(ui.arena, &spec, null, node) catch |err| ui.fail(err);
         return node.id;
     }
     const v = app.makeNode(ui.arena, &spec) catch |err| blk: {

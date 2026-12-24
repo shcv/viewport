@@ -111,7 +111,7 @@ pub const View = struct {
     pub fn build(a: Allocator, node: *const types.RenderNode, stack: ?*const text.TextStack, editor: ?*Editor) !View {
         const rect = node.computed_layout orelse Rect{};
         const ins = layout.inputInsets(node);
-        const opts = layout.baseOptions(stack, node.props);
+        const opts = layout.baseOptions(stack, node);
         const multiline = node.props.multiline orelse false;
         const value = if (editor) |ed| ed.display().text else node.props.value orelse "";
         const line_height = if (stack) |s| s.measureLine("", opts).line_height else layout.LINE_HEIGHT * layout.scaleFor(opts.size);
@@ -130,7 +130,7 @@ pub const View = struct {
         }
         // Preserve the legacy bitmap field's one-pixel inner clip for
         // unfocused, unstyled inputs (part of the reference pixel corpus).
-        const legacy = editor == null and node.props.padding == null and stack == null;
+        const legacy = editor == null and node.look.padding == null and stack == null;
         var view: View = .{
             .clip = .{
                 .x = if (legacy) rect.x + 1 else x,
@@ -229,7 +229,7 @@ test "caret visibility, double-click and drag use the same geometry as drawing" 
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var n = types.RenderNode.init(t.allocator, 1, .input, .{});
+    var n = try types.RenderNode.init(t.allocator, 1, .input, .{});
     n.computed_layout = .{ .width = 40, .height = 22 };
     var e = try Editor.init(t.allocator, 1, "ábc 123456", false);
     defer e.deinit();

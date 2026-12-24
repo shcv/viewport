@@ -386,3 +386,38 @@ test "an area scrolls only when the one inside it cannot" {
     try app.step(&host, .{ .scroll = .{ 0, 30 } });
     try t.expectEqual(@as(f64, 30), app.outer);
 }
+
+test "elements share a look until one of them changes its own" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    try host.begin(.{ .width = 300, .height = 200 }, .none);
+    while (try host.next()) |ui| {
+        var nodes: [3]*types.RenderNode = undefined;
+        for (&nodes, 0..) |*n, i| n.* = w.buttonNode(ui, i, .{ .label = "Go" });
+        try t.expectEqual(nodes[0].look, nodes[1].look);
+        const radius = nodes[0].look.border_radius;
+        ui.look(nodes[1]).border_radius = 99;
+        ui.look(nodes[1]).gap = 3;
+        try t.expectEqual(@as(?f32, 99), nodes[1].look.border_radius);
+        try t.expectEqual(radius, nodes[0].look.border_radius);
+        try t.expectEqual(nodes[0].look, nodes[2].look);
+        ui.extra(nodes[2]).alt_text = "only here";
+        try t.expect(nodes[0].extra.alt_text == null);
+    }
+    _ = try host.finish();
+}
+
+test "merged properties reach their part and leave the others" {
+    var node = try types.RenderNode.init(t.allocator, 1, .box, .{ .gap = 4, .name = "a" });
+    defer node.deinit();
+    try node.merge(&.{ .color = .{ .slot = 2 }, .action = "go", .alt_text = "x" });
+    try t.expectEqual(@as(?f32, 4), node.look.gap);
+    try t.expectEqual(@as(u32, 2), node.look.color.?.slot);
+    try t.expectEqualStrings("a", node.props.name.?);
+    try t.expectEqualStrings("go", node.props.action.?);
+    try t.expectEqualStrings("x", node.extra.alt_text.?);
+    // Nothing to set means nothing to allocate.
+    var plain = try types.RenderNode.init(t.failing_allocator, 1, .box, .{ .name = "a" });
+    defer plain.deinit();
+    try t.expectEqual(&types.no_look, plain.look);
+}

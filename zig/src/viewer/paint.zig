@@ -84,7 +84,7 @@ pub const Ctx = struct {
     pub fn inputText(self: *Ctx, node: *const RenderNode) struct { []const u8, RGBA } {
         const value = if (self.core.editorFor(node.id)) |ed| ed.display().text else node.props.value orelse "";
         const states = self.statesFor(node);
-        const own = if (node.props.color) |ref| self.resolveColorRef(ref, states) else null;
+        const own = if (node.look.color) |ref| self.resolveColorRef(ref, states) else null;
         if (value.len == 0) {
             const muted = self.resolveToken(.text_secondary, &.{}) orelse FALLBACK_MUTED;
             const disabled = for (states) |s| {
@@ -152,9 +152,9 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     const rect = node.computed_layout orelse return;
     if (rect.width <= 0 or rect.height <= 0) return;
 
-    const radius = node.props.border_radius orelse 0;
+    const radius = node.look.border_radius orelse 0;
     const states = ctx.statesFor(node);
-    if (node.props.background) |ref| {
+    if (node.look.background) |ref| {
         if (ctx.resolveColorRef(ref, states)) |bg| {
             if (node.stroke_axis) |axis| {
                 fb.strokeSegment(rect.x, rect.y, rect.width, rect.height, axis, bg);
@@ -165,7 +165,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
             }
         }
     }
-    if (node.props.border) |b| {
+    if (node.look.border) |b| {
         const bc = if (b.color) |c| (ctx.resolveColorRef(c, states) orelse FALLBACK_BORDER) else FALLBACK_BORDER;
         const bw = b.width orelse 1;
         if (radius > 0) {
@@ -187,15 +187,15 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
                 const icons = @import("icons.zig");
                 const side = icons.pixels(@min(rect.width, rect.height));
                 const size: f32 = @floatFromInt(side);
-                const tint = if (node.props.color) |ref| ctx.resolveColorRef(ref, states) else null;
+                const tint = if (node.look.color) |ref| ctx.resolveColorRef(ref, states) else null;
                 fb.drawGlyphBitmap(rect.x + @floor((rect.width - size) / 2), rect.y + @floor((rect.height - size) / 2), side, side, try icons.draw(ctx.arena, icon, side), tint orelse FALLBACK_TEXT);
                 break :image;
             }
             if ((node.props.surface orelse false) and node.children.items.len != 0) break :image;
-            const alt = node.props.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
+            const alt = node.extra.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
             fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, FALLBACK_BORDER);
             fb.pushClip(rect.x, rect.y, rect.width, rect.height);
-            _ = fb.drawText(rect.x + 3, rect.y + 3, alt, node.props.size, FALLBACK_MUTED, .{});
+            _ = fb.drawText(rect.x + 3, rect.y + 3, alt, node.look.size, FALLBACK_MUTED, .{});
             fb.popClip();
         },
         .box, .scroll => {},
@@ -226,13 +226,13 @@ pub fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
     const states = ctx.statesFor(node);
     const color: ?RGBA = if (run.color) |cref|
         ctx.resolveColorRef(cref, states)
-    else if (node.props.color) |ref|
+    else if (node.look.color) |ref|
         ctx.resolveColorRef(ref, states)
     else
         null;
 
-    const weight = run.weight orelse node.props.weight;
-    const decoration = run.decoration orelse node.props.decoration;
+    const weight = run.weight orelse node.look.weight;
+    const decoration = run.decoration orelse node.look.decoration;
     return .{
         .color = color orelse FALLBACK_TEXT,
         .bold = weight == .bold,
@@ -242,7 +242,7 @@ pub fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
 }
 
 fn paintText(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayout) !void {
-    const block = try layout_mod.Paragraph.build(ctx.arena, ctx.text_stack, node.props, rect.width);
+    const block = try layout_mod.Paragraph.build(ctx.arena, ctx.text_stack, node, rect.width);
     fb.pushClip(rect.x, rect.y, rect.width, rect.height);
     defer fb.popClip();
 
@@ -297,10 +297,10 @@ fn drawTextThroughStack(ctx: *Ctx, stack: *const TextStack, fb: *Framebuffer, x:
 
 fn paintInput(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayout) !void {
     // Its own background and border, if any, are already painted.
-    if (node.props.background == null) if (ctx.resolveToken(.surface_raised, &.{})) |raised| {
+    if (node.look.background == null) if (ctx.resolveToken(.surface_raised, &.{})) |raised| {
         fb.fillRect(rect.x, rect.y, rect.width, rect.height, raised);
     };
-    if (node.props.border == null) {
+    if (node.look.border == null) {
         const border = ctx.resolveToken(.border, &.{}) orelse FALLBACK_BORDER;
         fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, border);
     }
@@ -313,13 +313,13 @@ fn paintInput(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayo
         const r = mark.rect;
         fb.fillRect(@round(r.x), r.y, r.width, r.height, ctx.markColor(mark));
     }
-    const opts = layout_mod.baseOptions(ctx.text_stack, node.props);
+    const opts = layout_mod.baseOptions(ctx.text_stack, node);
     for (view.lines) |line| {
         if (line.y + view.line_height <= clip.y or line.y >= clip.y + clip.height) continue;
         if (ctx.text_stack) |stack| {
             _ = try drawTextThroughStack(ctx, stack, fb, view.x, line.y, line.value, opts, color);
         } else {
-            _ = fb.drawText(view.x, line.y, line.value, node.props.size, color, .{});
+            _ = fb.drawText(view.x, line.y, line.value, node.look.size, color, .{});
         }
     }
 }
@@ -336,7 +336,7 @@ fn noopEmit(ctx: ?*anyopaque, msg: viewer_core_mod.OutMessage) void {
 
 fn makeNode(allocator: Allocator, id: u32, node_type: types.NodeType, props: types.NodeProps) !*RenderNode {
     const node = try allocator.create(RenderNode);
-    node.* = RenderNode.init(allocator, id, node_type, props);
+    node.* = try RenderNode.init(allocator, id, node_type, props);
     return node;
 }
 

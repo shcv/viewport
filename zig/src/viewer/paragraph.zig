@@ -9,7 +9,6 @@ const layout = @import("layout.zig");
 const text = @import("text_stack.zig");
 const Stack = text.TextStack;
 const Options = text.ShapeOptions;
-const NodeProps = types.NodeProps;
 const Segment = text_runs.RunSegment;
 
 pub const Line = struct {
@@ -29,23 +28,23 @@ pub const Paragraph = struct {
     /// The uncut width of the longest line, for a scrollbar or tooltip.
     extent: f32,
 
-    pub fn build(a: Allocator, stack: ?*const Stack, p: NodeProps, available: f32) Allocator.Error!Paragraph {
+    pub fn build(a: Allocator, stack: ?*const Stack, n: *const types.RenderNode, available: f32) Allocator.Error!Paragraph {
         const limit = @max(0, available);
-        const mode = p.text_overflow orelse .wrap;
-        const content = if (p.runs != null) try text_runs.textOf(a, p) else p.content orelse "";
-        var opts = layout.baseOptions(stack, p);
-        const wrapped = if (mode == .wrap) try wrap(a, stack, content, opts, p.runs, limit) else try hardLines(a, content);
+        const mode = n.look.text_overflow orelse .wrap;
+        const content = if (n.extra.runs != null) try text_runs.textOf(a, n) else n.props.content orelse "";
+        var opts = layout.baseOptions(stack, n);
+        const wrapped = if (mode == .wrap) try wrap(a, stack, content, opts, n.extra.runs, limit) else try hardLines(a, content);
         const lines = try a.alloc(Line, wrapped.len);
         var extent: f32 = 0;
         for (lines, wrapped) |*line, slice| {
-            const segments = try pieces(a, p, slice);
+            const segments = try pieces(a, n, slice);
             line.* = .{ .start = slice.start, .segments = segments, .width = advance(stack, opts, segments), .x = 0 };
             extent = @max(extent, line.width);
         }
         if (mode == .shrink and extent > limit) {
             const k = if (stack) |s| if (s.faces) |faces| faces.scale else 1 else 1;
             const size = opts.size orelse if (stack != null) @as(f32, 14) else layout.BASE_SIZE;
-            const floor = @min(size, @max(1, (p.min_text_size orelse 10) * k));
+            const floor = @min(size, @max(1, (n.look.min_text_size orelse 10) * k));
             opts.size = @max(floor, size * limit / extent);
             // Bitmap fonts only have integer magnifications.
             if (stack == null) opts.size = @max(floor, @floor(layout.scaleFor(size) * limit / extent) * layout.BASE_SIZE);
@@ -56,14 +55,14 @@ pub const Paragraph = struct {
             }
         }
         var width: f32 = 0;
-        const offset = if (mode == .scroll) std.math.clamp(p.scroll_left orelse 0, 0, @max(0, extent - limit)) else 0;
+        const offset = if (mode == .scroll) std.math.clamp(n.props.scroll_left orelse 0, 0, @max(0, extent - limit)) else 0;
         for (lines, wrapped) |*line, slice| {
             if (mode == .ellipsis and line.width > limit + 0.01) {
                 line.segments = try elide(a, stack, opts, line.segments, slice.text, limit);
                 line.width = advance(stack, opts, line.segments);
             }
             const slack = @max(0, limit - line.width);
-            line.x = switch (p.text_align orelse .left) {
+            line.x = switch (n.look.text_align orelse .left) {
                 .left => @as(f32, 0),
                 .center => slack / 2,
                 .right => slack,
@@ -88,8 +87,8 @@ pub fn withRun(base: Options, run: types.TextRun) Options {
     return out;
 }
 
-fn pieces(a: Allocator, p: NodeProps, slice: layout.WrappedLine) ![]const Segment {
-    if (p.runs) |runs| return text_runs.sliceRuns(a, runs, slice.start, slice.start + slice.text.len);
+fn pieces(a: Allocator, n: *const types.RenderNode, slice: layout.WrappedLine) ![]const Segment {
+    if (n.extra.runs) |runs| return text_runs.sliceRuns(a, runs, slice.start, slice.start + slice.text.len);
     return a.dupe(Segment, &.{.{ .text = slice.text, .run = .{ .text = slice.text } }});
 }
 
@@ -193,28 +192,30 @@ test "a limited label keeps its original text and chooses an overflow policy" {
     defer arena.deinit();
     const a = arena.allocator();
     const t = std.testing;
-    var props: NodeProps = .{ .content = "école à Tokyo", .text_overflow = .ellipsis };
-    const short = try Paragraph.build(a, null, props, 42);
+    var node = try types.RenderNode.init(a, 1, .text, .{ .content = "école à Tokyo" });
+    const look = try node.editLook();
+    look.text_overflow = .ellipsis;
+    const short = try Paragraph.build(a, null, &node, 42);
     try t.expectEqualStrings("écol...", short.lines[0].segments[0].text);
-    try t.expectEqualStrings("école à Tokyo", props.content.?);
-    props.text_overflow = .scroll;
-    props.scroll_left = 1000;
-    const scrolled = try Paragraph.build(a, null, props, 42);
+    try t.expectEqualStrings("école à Tokyo", node.props.content.?);
+    look.text_overflow = .scroll;
+    node.props.scroll_left = 1000;
+    const scrolled = try Paragraph.build(a, null, &node, 42);
     try t.expectEqual(@as(f32, 42) - scrolled.extent, scrolled.lines[0].x);
-    props.text_overflow = .clip;
-    const clipped = try Paragraph.build(a, null, props, 42);
+    look.text_overflow = .clip;
+    const clipped = try Paragraph.build(a, null, &node, 42);
     try t.expectEqual(@as(f32, 0), clipped.lines[0].x);
     try t.expectEqual(@as(usize, 1), clipped.lines.len);
-    props.text_overflow = .wrap;
-    props.content = "あいうえお";
-    const wrapped = try Paragraph.build(a, null, props, 12);
+    look.text_overflow = .wrap;
+    node.props.content = "あいうえお";
+    const wrapped = try Paragraph.build(a, null, &node, 12);
     try t.expectEqual(@as(usize, 3), wrapped.lines.len);
     try t.expectEqualStrings("うえ", wrapped.lines[1].segments[0].text);
     try t.expectEqual(@as(usize, 6), wrapped.lines[1].start);
-    props.text_overflow = .shrink;
-    props.size = 36;
-    props.min_text_size = 24;
-    const shrunk = try Paragraph.build(a, null, props, 10);
+    look.text_overflow = .shrink;
+    look.size = 36;
+    look.min_text_size = 24;
+    const shrunk = try Paragraph.build(a, null, &node, 10);
     try t.expectEqual(@as(f32, 24), shrunk.options.size.?);
     try t.expectEqual(@as(f32, 24), shrunk.height);
 }
@@ -222,9 +223,10 @@ test "a limited label keeps its original text and chooses an overflow policy" {
 test "ellipsis retains style across a run boundary" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const label = try Paragraph.build(arena.allocator(), null, .{ .runs = &.{
+    const node = try types.RenderNode.init(arena.allocator(), 1, .text, .{ .runs = &.{
         .{ .text = "Q. " }, .{ .text = "Unabridged", .weight = .bold },
-    }, .text_overflow = .ellipsis }, 48);
+    }, .text_overflow = .ellipsis });
+    const label = try Paragraph.build(arena.allocator(), null, &node, 48);
     try std.testing.expectEqualStrings("Un...", label.lines[0].segments[1].text);
     try std.testing.expect(label.lines[0].segments[1].run.weight == .bold);
 }

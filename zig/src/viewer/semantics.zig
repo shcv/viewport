@@ -114,7 +114,7 @@ fn roleFor(n: *const Node) ?types.Role {
     if (n.props.role) |role| return role;
     if (n.node_type == .input) return .textbox;
     if (n.props.interactive == .clickable) return .button;
-    if (n.node_type == .canvas or (n.node_type == .image and n.props.alt_text != null)) return .img;
+    if (n.node_type == .canvas or (n.node_type == .image and n.extra.alt_text != null)) return .img;
     return null;
 }
 
@@ -122,13 +122,13 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
     var parent = ancestor;
     const suppressed = disabled or interaction.disabled(n);
     if (roleFor(n)) |role| {
-        const p = n.props;
-        const label = p.name orelse p.alt_text orelse p.text_alt orelse firstText(n) orelse p.placeholder orelse "";
+        const p = &n.props;
+        const label = p.name orelse n.extra.alt_text orelse n.extra.text_alt orelse firstText(n) orelse p.placeholder orelse "";
         try out.append(a, .{
             .id = n.id,
             .parent = ancestor,
             .role = role,
-            .collection = p.collection,
+            .collection = n.extra.collection,
             .activatable = p.interactive == .clickable,
             .surface = p.surface orelse false,
             .name = label,
@@ -146,7 +146,7 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
             .read_only = has(n, "read-only"),
             .multiline = p.multiline orelse false,
             .input_mode = p.input_mode,
-            .range = p.range,
+            .range = n.extra.range,
         });
         parent = n.id;
         switch (role) {

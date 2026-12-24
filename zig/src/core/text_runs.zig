@@ -1,7 +1,7 @@
 // text_runs.zig — Text-run helpers for the inline-run text model.
 //
 // Mirrors ../../../src/core/text-runs.ts. A text node's content is either
-// a plain `props.content: []const u8` or an array of styled
+// a plain `node.props.content: []const u8` or an array of styled
 // `props.runs: []const TextRun` (mutually exclusive; `runs` wins when
 // present). Everything that only needs the plain characters — text
 // projection, wrapping/measurement, hit-testing, quality checks — goes
@@ -13,7 +13,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 
-const NodeProps = types.NodeProps;
 const TextRun = types.TextRun;
 
 /// Plain-text content of a text node: runs joined, or the content string.
@@ -25,8 +24,8 @@ const TextRun = types.TextRun;
 /// dupe'd too, at the cost of one extra allocation in the common case —
 /// acceptable given callers already run inside an arena in the layout and
 /// paint passes).
-pub fn textOf(allocator: Allocator, props: NodeProps) ![]const u8 {
-    if (props.runs) |runs| {
+pub fn textOf(allocator: Allocator, node: *const types.RenderNode) ![]const u8 {
+    if (node.extra.runs) |runs| {
         var total: usize = 0;
         for (runs) |r| total += r.text.len;
         const out = try allocator.alloc(u8, total);
@@ -37,7 +36,7 @@ pub fn textOf(allocator: Allocator, props: NodeProps) ![]const u8 {
         }
         return out;
     }
-    return try allocator.dupe(u8, props.content orelse "");
+    return try allocator.dupe(u8, node.props.content orelse "");
 }
 
 pub const RunSegment = struct {
@@ -102,7 +101,7 @@ const testing = std.testing;
 
 test "textOf returns content when there are no runs" {
     const a = testing.allocator;
-    const s = try textOf(a, .{ .content = "hello" });
+    const s = try textOf(a, &try .init(a, 1, .text, .{ .content = "hello" }));
     defer a.free(s);
     try testing.expectEqualStrings("hello", s);
 }
@@ -110,7 +109,9 @@ test "textOf returns content when there are no runs" {
 test "textOf joins runs" {
     const a = testing.allocator;
     const runs = [_]TextRun{ .{ .text = "foo" }, .{ .text = "bar" } };
-    const s = try textOf(a, .{ .runs = &runs });
+    var node = try types.RenderNode.init(a, 1, .text, .{ .runs = &runs });
+    defer node.deinit();
+    const s = try textOf(a, &node);
     defer a.free(s);
     try testing.expectEqualStrings("foobar", s);
 }

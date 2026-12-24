@@ -78,39 +78,30 @@ pub fn text(ui: *Ui, content: []const u8) *Node {
 }
 
 pub fn heading(ui: *Ui, content: []const u8) *Node {
-    const node = text(ui, content);
-    node.props.role = .heading;
-    node.props.weight = .bold;
+    const node = ui.add(null, .text, .{ .color = .token(Token.text_primary), .role = .heading, .weight = .bold });
+    node.props.content = content;
     return node;
 }
 
-fn caption(ui: *Ui, content: []const u8, color: types.ColorRef, on: []const []const u8) void {
-    const p = &ui.add(null, .text, .{ .text_overflow = .ellipsis }).props;
+fn caption(ui: *Ui, content: []const u8, comptime color: types.ColorRef, on: []const []const u8) void {
+    const p = &ui.add(null, .text, .{ .text_overflow = .ellipsis, .color = color }).props;
     p.content = content;
-    p.color = color;
     p.states = on;
 }
 
-fn icon(ui: *Ui, kind: types.Icon, size: f32, color: types.ColorRef, on: []const []const u8) void {
-    const p = &ui.add(null, .image, .{}).props;
-    p.width = .{ .number = size };
-    p.height = .{ .number = size };
+fn icon(ui: *Ui, kind: types.Icon, comptime size: f32, comptime color: types.ColorRef, on: []const []const u8) void {
+    const p = &ui.add(null, .image, .{ .width = .{ .number = size }, .height = .{ .number = size }, .color = color }).props;
     p.icon = kind;
-    p.color = color;
     p.states = on;
 }
 
 /// Open a row or column. Close it with `ui.end()`.
-pub fn row(ui: *Ui, gap: f32) *Node {
-    const node = ui.begin(null, .box, .{ .direction = .row, .@"align" = .center });
-    node.props.gap = gap;
-    return node;
+pub fn row(ui: *Ui, comptime gap: f32) *Node {
+    return ui.begin(null, .box, .{ .direction = .row, .@"align" = .center, .gap = gap });
 }
 
-pub fn column(ui: *Ui, gap: f32) *Node {
-    const node = ui.begin(null, .box, .{ .direction = .column });
-    node.props.gap = gap;
-    return node;
+pub fn column(ui: *Ui, comptime gap: f32) *Node {
+    return ui.begin(null, .box, .{ .direction = .column, .gap = gap });
 }
 
 pub const Button = struct {
@@ -132,23 +123,29 @@ pub fn button(ui: *Ui, key: anytype, o: Button) bool {
 
 /// The button itself, for components which change more of it.
 pub fn buttonNode(ui: *Ui, key: anytype, o: Button) *Node {
-    const node = if (o.primary) ui.begin(key, .box, primary_look) else ui.begin(key, .box, button_look);
+    return if (o.primary)
+        buttonFrom(ui, key, o, primary_look, tint(.primary_text))
+    else
+        buttonFrom(ui, key, o, button_look, tint(.button_text));
+}
+
+fn buttonFrom(ui: *Ui, key: anytype, o: Button, comptime look: Props, comptime color: types.ColorRef) *Node {
+    const square = comptime square: {
+        var p = look;
+        p.width = .{ .number = looks.HEIGHT };
+        p.padding = null;
+        break :square p;
+    };
+    const bare = o.icon != null and o.icon_only;
+    const node = if (bare) ui.begin(key, .box, square) else ui.begin(key, .box, look);
     defer ui.end();
     const on = states(.{ .selected = o.selected, .disabled = o.disabled });
     node.props.name = o.label;
     node.props.states = on;
     node.props.action = o.action;
     node.props.description = o.description;
-    const color = if (o.primary) tint(.primary_text) else tint(.button_text);
-    if (o.icon) |kind| {
-        icon(ui, kind, 18, color, on);
-        if (o.icon_only) {
-            node.props.width = .{ .number = looks.HEIGHT };
-            node.props.padding = null;
-            return node;
-        }
-    }
-    caption(ui, o.label, color, on);
+    if (o.icon) |kind| icon(ui, kind, 18, color, on);
+    if (!bare) caption(ui, o.label, color, on);
     return node;
 }
 
@@ -263,7 +260,7 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
     if (typed != null and typed.? != o.value) draft.on = false;
     const shown = if (draft.on) draft.text[0..draft.len] else std.fmt.allocPrint(ui.arena, "{d:.[1]}", .{ o.value, o.decimals }) catch "";
     const input = fieldNode(ui, "value", .{ .name = o.name, .value = ui.arena.dupe(u8, shown) catch "", .input_mode = .decimal, .invalid = draft.on and typed == null });
-    input.props.flex = 1;
+    ui.look(input).flex = 1;
     if (draft.on and !ui.focused(input)) {
         draft.on = false;
         ui.refresh();
@@ -302,15 +299,17 @@ pub const Rows = struct {
     first: usize,
     end: usize,
     state: *State,
+    look: *const types.Look,
 
     const State = struct { window: Window = .{}, focus: ?u32 = null, inside: bool = false };
 
     /// Open a row. Close it with `ui.end()`. The key is the item's own ID, so
     /// that the row keeps its focus and state when the order changes.
     pub fn row(self: Rows, key: anytype, index: usize) *Node {
-        const node = self.ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .gap = 8, .role = .listitem });
-        node.props.height = .{ .number = self.state.window.pitch };
-        node.props.collection = .{ .position = @intCast(index + 1), .size = self.state.window.count };
+        const node = self.ui.begin(key, .box, .{ .role = .listitem });
+        // All rows of this list share the look with its height.
+        node.look = self.look;
+        self.ui.extra(node).collection = .{ .position = @intCast(index + 1), .size = self.state.window.count };
         return node;
     }
 
@@ -368,5 +367,10 @@ pub fn list(ui: *Ui, key: anytype, o: List) Rows {
     s.window.configure(std.math.cast(u32, o.count) orelse std.math.maxInt(u32), o.row_height, ui.size(node)[1]);
     const part = s.window.visible(2);
     node.props.scroll_top = part.scroll_top;
-    return .{ .ui = ui, .node = node, .first = part.first, .end = part.end, .state = s };
+    const look = ui.arena.create(types.Look) catch |err| look: {
+        ui.fail(err);
+        break :look &ui.spare_look;
+    };
+    look.* = .{ .direction = .row, .@"align" = .center, .gap = 8, .height = .{ .number = s.window.pitch } };
+    return .{ .ui = ui, .node = node, .first = part.first, .end = part.end, .state = s, .look = look };
 }

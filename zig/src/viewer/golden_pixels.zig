@@ -142,7 +142,7 @@ fn buildNode(allocator: Allocator, json_node: SceneNodeJson) BuildError!*RenderN
     const node_type = types.NodeType.fromString(json_node.@"type") orelse return error.UnknownNodeType;
     const props = try toNodeProps(allocator, json_node.props);
     const node = try allocator.create(RenderNode);
-    node.* = RenderNode.init(allocator, json_node.id, node_type, props);
+    node.* = try RenderNode.init(allocator, json_node.id, node_type, props);
     for (json_node.children) |child_json| {
         const child = try buildNode(allocator, child_json);
         try node.addChild(child);

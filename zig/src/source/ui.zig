@@ -85,6 +85,8 @@ pub const Ui = struct {
     /// need no error handling, and `Host.next` reports it.
     problem: ?anyerror = null,
     spare: Node = undefined,
+    spare_look: types.Look = .{},
+    spare_extra: types.Extra = .{},
 
     // ── Elements ──────────────────────────────────────────────────────
 
@@ -92,22 +94,47 @@ pub const Ui = struct {
     /// unique within the nearest keyed element. An element needs one, not
     /// null, to receive events or hold state.
     ///
-    /// `look` holds the properties that never vary. The compiler makes it a
-    /// constant that is copied once. Set the others on the result.
-    pub fn add(ui: *Ui, key: anytype, kind: types.NodeType, comptime look: types.NodeProps) *Node {
-        return ui.make(ui.hash(key), kind, constant(look));
+    /// `fixed` holds the properties that never vary. The compiler turns it into
+    /// a template, whose look all elements made here share. Set what belongs
+    /// to this element on the result. To change its look, use `look`.
+    pub fn add(ui: *Ui, key: anytype, kind: types.NodeType, comptime fixed: types.NodeProps) *Node {
+        return ui.make(ui.hash(key), kind, template(fixed));
     }
 
     /// Add an element and put what follows inside it, until `end`.
-    pub fn begin(ui: *Ui, key: anytype, kind: types.NodeType, comptime look: types.NodeProps) *Node {
-        return ui.open(key, kind, constant(look));
+    pub fn begin(ui: *Ui, key: anytype, kind: types.NodeType, comptime fixed: types.NodeProps) *Node {
+        return ui.beginFrom(key, kind, template(fixed));
     }
 
-    fn open(ui: *Ui, key: anytype, kind: types.NodeType, look: *const types.NodeProps) *Node {
+    /// `add` and `begin` with a template chosen at run time.
+    pub fn addFrom(ui: *Ui, key: anytype, kind: types.NodeType, from: *const Template) *Node {
+        return ui.make(ui.hash(key), kind, from);
+    }
+
+    pub fn beginFrom(ui: *Ui, key: anytype, kind: types.NodeType, from: *const Template) *Node {
         const path = ui.hash(key);
-        const node = ui.make(path, kind, look);
+        const node = ui.make(path, kind, from);
         ui.push(node, path orelse ui.scope());
         return node;
+    }
+
+    /// An element's look, to change for this element alone. The first call
+    /// copies it, so prefer choosing between templates for common variations.
+    pub fn look(ui: *Ui, node: *Node) *types.Look {
+        return node.editLook() catch |err| {
+            ui.fail(err);
+            ui.spare_look = .{};
+            return &ui.spare_look;
+        };
+    }
+
+    /// The same for its rare properties.
+    pub fn extra(ui: *Ui, node: *Node) *types.Extra {
+        return node.editExtra() catch |err| {
+            ui.fail(err);
+            ui.spare_extra = .{};
+            return &ui.spare_extra;
+        };
     }
 
     pub fn end(ui: *Ui) void {
@@ -136,7 +163,8 @@ pub const Ui = struct {
 
     /// The same, but leave it open for more elements.
     pub fn beginWith(ui: *Ui, key: anytype, tree: types.VNode) *Node {
-        const node = ui.open(key, tree.node_type, &tree.props);
+        const node = ui.beginFrom(key, tree.node_type, template(.{}));
+        node.merge(&tree.props) catch |err| ui.fail(err);
         for (tree.children) |child| _ = ui.put(null, child);
         return node;
     }
@@ -287,15 +315,15 @@ pub const Ui = struct {
         }
     }
 
-    fn make(ui: *Ui, path: ?u64, kind: types.NodeType, look: *const types.NodeProps) *Node {
-        return ui.tryMake(path, kind, look) catch |err| {
+    fn make(ui: *Ui, path: ?u64, kind: types.NodeType, from: *const Template) *Node {
+        return ui.tryMake(path, kind, from) catch |err| {
             ui.fail(err);
-            ui.spare = .{ .id = 0, .node_type = kind, .props = look.*, .children = .empty, .computed_layout = null, .allocator = ui.arena };
+            ui.spare = .{ .id = 0, .node_type = kind, .props = from.own, .look = from.look, .extra = from.extra, .children = .empty, .computed_layout = null, .allocator = ui.arena };
             return &ui.spare;
         };
     }
 
-    fn tryMake(ui: *Ui, path: ?u64, kind: types.NodeType, look: *const types.NodeProps) !*Node {
+    fn tryMake(ui: *Ui, path: ?u64, kind: types.NodeType, from: *const Template) !*Node {
         var id = ui.unkeyed;
         if (path) |p| {
             const entry = try ui.host.entry(p);
@@ -304,7 +332,7 @@ pub const Ui = struct {
             id = entry.id;
         } else ui.unkeyed += 1;
         const node = try ui.arena.create(Node);
-        node.* = .{ .id = id, .node_type = kind, .props = look.*, .children = .empty, .computed_layout = null, .allocator = ui.arena };
+        node.* = .{ .id = id, .node_type = kind, .props = from.own, .look = from.look, .extra = from.extra, .children = .empty, .computed_layout = null, .allocator = ui.arena };
         try ui.index.put(id, node);
         try ui.pending.append(ui.arena, node);
         return node;
@@ -327,10 +355,24 @@ pub const Ui = struct {
     }
 };
 
-fn constant(comptime look: types.NodeProps) *const types.NodeProps {
+/// What elements of one kind start with. They share its look.
+pub const Template = struct {
+    own: types.Own = .{},
+    look: *const types.Look = &types.no_look,
+    extra: *const types.Extra = &types.no_extra,
+};
+
+/// Made by the compiler, once for each set of properties.
+pub fn template(comptime fixed: types.NodeProps) *const Template {
     return &struct {
-        const props = look;
-    }.props;
+        const shared_look = types.part(types.Look, &fixed);
+        const shared_extra = types.part(types.Extra, &fixed);
+        const it: Template = .{
+            .own = types.part(types.Own, &fixed),
+            .look = if (types.sets(types.Look, &fixed)) &shared_look else &types.no_look,
+            .extra = if (types.sets(types.Extra, &fixed)) &shared_extra else &types.no_extra,
+        };
+    }.it;
 }
 
 fn kindOf(comptime T: type) *const anyopaque {
@@ -457,7 +499,7 @@ pub const Host = struct {
         const ui = &self.ui;
         ui.* = .{ .arena = a, .host = self, .index = .init(a), .root = undefined, .input = ui.input };
         try ui.index.ensureTotalCapacity(expected + 16);
-        ui.root = try ui.tryMake(ui.hash("root"), .box, constant(.{}));
+        ui.root = try ui.tryMake(ui.hash("root"), .box, template(.{}));
         ui.pending.clearRetainingCapacity();
         ui.push(ui.root, 1);
         self.phase = phase;

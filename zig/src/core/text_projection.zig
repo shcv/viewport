@@ -63,7 +63,7 @@ pub fn projectNode(
     depth: u32,
 ) error{OutOfMemory}![]u8 {
     // Check for explicit text_alt override
-    if (node.props.text_alt) |alt| {
+    if (node.extra.text_alt) |alt| {
         return try allocator.dupe(u8, alt);
     }
 
@@ -87,7 +87,7 @@ pub fn projectNode(
 // ── Per-node-type projection helpers ───────────────────────────────
 
 fn projectText(allocator: Allocator, node: *const RenderNode, indent: []const u8) ![]u8 {
-    const content = try text_runs.textOf(allocator, node.props);
+    const content = try text_runs.textOf(allocator, node);
     defer allocator.free(content);
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, content });
 }
@@ -99,7 +99,7 @@ fn projectBox(
     options: TextProjectionOptions,
     depth: u32,
 ) error{OutOfMemory}![]u8 {
-    const dir = node.props.direction orelse .column;
+    const dir = node.look.direction orelse .column;
     const sep = if (dir == .row) options.row_separator else options.column_separator;
 
     // Collect child text projections
@@ -145,7 +145,7 @@ fn projectScroll(
     }
 
     // If the scroll has a template and data rows, project those too
-    if (node.props.template) |template_ref| {
+    if (node.extra.template) |template_ref| {
         if (render_tree.slots.get(template_ref)) |slot_val| {
             switch (slot_val) {
                 .row_template => |tmpl| {
@@ -174,7 +174,7 @@ fn projectInput(allocator: Allocator, node: *const RenderNode, indent: []const u
 }
 
 fn projectImage(allocator: Allocator, node: *const RenderNode, indent: []const u8) ![]u8 {
-    const alt = node.props.alt_text orelse "[image]";
+    const alt = node.extra.alt_text orelse "[image]";
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, alt });
 }
 

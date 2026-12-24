@@ -311,10 +311,22 @@ elements hold callbacks, so the app must say what changed. Both do layout on the
   - `ui.scrolled(node, ...)`: the innermost area under the pointer scrolls, and passes it on when at its end.
   When a focused row scrolls away, the list itself takes the focus, so that Tab and Page Down still work.
 
-**Element size: left at 960 bytes.** Most of it is optional properties that are unset, in the same struct for every
-kind of element. It costs build time only: doubling it takes building from 27 to 110 µs for 851 elements, and layout from
-99 to 103 µs. Halving it would save perhaps 15 µs, but moving rare properties elsewhere would complicate every use
-of them. Lists already keep the number of elements low.
+**Look and own data (adopted 2026-12-24).** An element is split three ways, and one takes 352 bytes instead of 960:
+- *Look*: layout, colors, border and font, behind a pointer. The elements a line of code makes share one, made by the
+  compiler (`ui.Template`). `ui.look(node)` gives an element its own copy to change.
+- *Own*: text, value, name, action, states and scroll position, in the element.
+- *Extra*: what few elements have, such as a table position or size rules, behind a pointer. It takes space only there.
+
+This is the style slot of protocol.md §3 inside the viewer. A look is like a prototype with one level: it has no
+parent, so finding a value never means searching a chain (design-decisions.md, *Styling: Flat, per-node*). Apps and
+the wire format still see one set of properties, `NodeProps`; a compile-time check gives each property one place.
+
+In C, elements with the same style fields share a look, found by a hash. Per 100 rows with real text (2026-12-24):
+Zig builds in 22 µs (was 27), C in 52 (was 51), and a whole C frame takes 290 µs (was 300). So the gain is memory, a
+clearer model, and looks that can later be sent once, not speed.
+
+Rejected: presence bits with packed values, because components set properties after making an element, which would
+move the others; and one struct per kind of element, because any kind can have most of the look.
 
 **Not done:** keeping layout for unchanged subtrees between frames. Wait for a real screen that needs it.
 

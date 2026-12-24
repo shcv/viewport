@@ -172,14 +172,15 @@ pub fn wrapLines(allocator: Allocator, stack: ?*const TextStack, content: []cons
 pub const Paragraph = @import("paragraph.zig").Paragraph;
 /// A node's own text options, before any runs: its face, then its own size and
 /// weight on top.
-pub fn baseOptions(stack: ?*const TextStack, props: types.NodeProps) text_stack_mod.ShapeOptions {
-    const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = props.size, .bold = props.weight == .bold, .line_height = props.line_height };
-    const face = faces.get(props.face);
+pub fn baseOptions(stack: ?*const TextStack, node: *const RenderNode) text_stack_mod.ShapeOptions {
+    const look = node.look;
+    const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = look.size, .bold = look.weight == .bold, .line_height = look.line_height };
+    const face = faces.get(look.face);
     return .{
-        .size = if (props.size) |s| s * faces.scale else face.size,
-        .bold = if (props.weight) |w| w == .bold else face.bold,
+        .size = if (look.size) |s| s * faces.scale else face.size,
+        .bold = if (look.weight) |w| w == .bold else face.bold,
         .family = face.family,
-        .line_height = props.line_height orelse face.line_height,
+        .line_height = look.line_height orelse face.line_height,
     };
 }
 
@@ -206,14 +207,14 @@ const Insets = struct { top: f32, right: f32, bottom: f32, left: f32 };
 
 fn insetsOf(node: *const RenderNode) Insets {
     var pad = Insets{ .top = 0, .right = 0, .bottom = 0, .left = 0 };
-    if (node.props.padding) |p| {
+    if (node.look.padding) |p| {
         switch (p) {
             .uniform => |v| pad = .{ .top = v, .right = v, .bottom = v, .left = v },
             .axis => |a| pad = .{ .top = a[0], .right = a[1], .bottom = a[0], .left = a[1] },
             .sides => |s| pad = .{ .top = s[0], .right = s[1], .bottom = s[2], .left = s[3] },
         }
     }
-    const bw: f32 = if (node.props.border) |b| @max(1, @round(b.width orelse 1)) else 0;
+    const bw: f32 = if (node.look.border) |b| @max(1, @round(b.width orelse 1)) else 0;
     return .{ .top = pad.top + bw, .right = pad.right + bw, .bottom = pad.bottom + bw, .left = pad.left + bw };
 }
 
@@ -241,7 +242,7 @@ fn clampAxis(v: f32, min: ?f32, max: ?f32) f32 {
 
 /// Room around an input's text: its own padding and border, or the defaults.
 pub fn inputInsets(node: *const RenderNode) @TypeOf(insetsOf(node)) {
-    if (node.props.padding != null) return insetsOf(node);
+    if (node.look.padding != null) return insetsOf(node);
     const x = INPUT_PAD_X + INPUT_BORDER;
     const y = INPUT_PAD_Y + INPUT_BORDER;
     return .{ .top = y, .right = x, .bottom = y, .left = x };
@@ -250,11 +251,11 @@ pub fn inputInsets(node: *const RenderNode) @TypeOf(insetsOf(node)) {
 /// Where the text starts. The default is one above the middle, to match the
 /// TypeScript reference pixel for pixel.
 pub fn inputTextTop(node: *const RenderNode) f32 {
-    return if (node.props.padding != null) insetsOf(node).top else INPUT_PAD_Y;
+    return if (node.look.padding != null) insetsOf(node).top else INPUT_PAD_Y;
 }
 
 fn isRow(node: *const RenderNode) bool {
-    return (node.props.direction orelse .column) == .row;
+    return (node.look.direction orelse .column) == .row;
 }
 
 // ── Layout result ────────────────────────────────────────────────────
@@ -395,13 +396,13 @@ pub const LayoutEngine = struct {
                 continue;
             }
             const natural = values[cell - 1];
-            const rules = axis.rules(node.props);
+            const rules = axis.rules(node);
             if (rules.len == 0) {
                 values[cell] = natural;
                 continue;
             }
-            var range: constraints.Range = .{ .min = axis.min(node.props) orelse 0 };
-            if (axis.max(node.props)) |m| range.max = @max(range.min, m);
+            var range: constraints.Range = .{ .min = axis.min(node) orelse 0 };
+            if (axis.max(node)) |m| range.max = @max(range.min, m);
             for (rules, 0..) |rule, r| {
                 if (plan.isDropped(n, r)) continue;
                 const source = switch (rule.source) {
@@ -423,8 +424,8 @@ pub const LayoutEngine = struct {
 
     fn naturalSize(self: *LayoutEngine, node: *const RenderNode, plan: *const constraints.Plan, values: []const f32) Allocator.Error!f32 {
         const axis = plan.axis;
-        const p = node.props;
-        if (axis.fixed(p)) |v| return clampAxis(v, axis.min(p), axis.max(p));
+        const p = node.look;
+        if (axis.fixed(node)) |v| return clampAxis(v, axis.min(node), axis.max(node));
         const value = switch (node.node_type) {
             .separator => if (axis == .width) @as(f32, 0) else SEPARATOR_HEIGHT,
             .box, .scroll => size: {
@@ -443,23 +444,25 @@ pub const LayoutEngine = struct {
                 // Percentages are resolved during allocation. Applying a
                 // percentage to an already assigned width would do it twice.
                 var leaf = node.*;
-                leaf.props.width = null;
-                leaf.props.height = null;
+                var look = node.look.*;
+                look.width = null;
+                look.height = null;
+                leaf.look = &look;
                 leaf.measured = @splat(.{});
                 const width = if (axis == .width) 1e9 else if (node.computed_layout) |r| r.width else 0;
                 const m = try self.measure(&leaf, width, 1e9);
                 break :size if (axis == .width) m.w else m.h;
             },
         };
-        return clampAxis(value, axis.min(p), axis.max(p));
+        return clampAxis(value, axis.min(node), axis.max(node));
     }
 
     fn minimum(self: *const LayoutEngine, node: *const RenderNode, axis: Axis) ?f32 {
-        return if (self.map(axis).get(node.id)) |r| r.min else axis.min(node.props);
+        return if (self.map(axis).get(node.id)) |r| r.min else axis.min(node);
     }
 
     fn maximum(self: *const LayoutEngine, node: *const RenderNode, axis: Axis) ?f32 {
-        return if (self.map(axis).get(node.id)) |r| r.max else axis.max(node.props);
+        return if (self.map(axis).get(node.id)) |r| r.max else axis.max(node);
     }
 
     fn clamp(self: *const LayoutEngine, value: f32, node: *const RenderNode, axis: Axis) f32 {
@@ -489,11 +492,11 @@ pub const LayoutEngine = struct {
     }
 
     fn measureNow(self: *LayoutEngine, node: *const RenderNode, avail_w: f32, avail_h: f32) Allocator.Error!Size {
-        const ew = explicitSize(node.props.width, avail_w);
-        const eh = explicitSize(node.props.height, avail_h);
+        const ew = explicitSize(node.look.width, avail_w);
+        const eh = explicitSize(node.look.height, avail_h);
         // Percentages depend on the space offered. So do separators, shares
         // of free space, and text that shrinks to fit.
-        const p = &node.props;
+        const p = node.look;
         var steady = (p.width == null or p.width.? == .number) and (p.height == null or p.height.? == .number);
         if (ew != null and eh != null) return .{ .w = self.clamp(ew.?, node, .width), .h = self.clamp(eh.?, node, .height), .steady = steady };
 
@@ -503,7 +506,7 @@ pub const LayoutEngine = struct {
         switch (node.node_type) {
             .text => {
                 const allowed = @min(avail_w, self.clamp(ew orelse avail_w, node, .width));
-                const block = try Paragraph.build(self.arena.allocator(), self.text_stack, node.props, allowed);
+                const block = try Paragraph.build(self.arena.allocator(), self.text_stack, node, allowed);
                 w = block.width;
                 h = block.height;
                 if (p.text_overflow == .shrink) steady = false;
@@ -518,11 +521,11 @@ pub const LayoutEngine = struct {
                 const lines: f32 = if (node.props.multiline orelse false) 3 else 1;
                 const label = node.props.value orelse (node.props.placeholder orelse "");
                 if (self.text_stack) |stack| {
-                    const m = stack.measureLine(label, baseOptions(stack, node.props));
+                    const m = stack.measureLine(label, baseOptions(stack, node));
                     w = @max(@ceil(m.width) + ins.left + ins.right, 80);
                     h = lines * m.line_height + ins.top + ins.bottom;
                 } else {
-                    const scale = scaleFor(node.props.size);
+                    const scale = scaleFor(node.look.size);
                     w = @max(textWidth(label, scale) + ins.left + ins.right, 80);
                     h = lines * LINE_HEIGHT * scale + ins.top + ins.bottom;
                 }
@@ -535,7 +538,7 @@ pub const LayoutEngine = struct {
                 const ins = insetsOf(node);
                 const inner_w = (ew orelse avail_w) - ins.left - ins.right;
                 const inner_h = (eh orelse avail_h) - ins.top - ins.bottom;
-                const gap = node.props.gap orelse 0;
+                const gap = node.look.gap orelse 0;
                 const row = isRow(node);
                 const n = node.children.items.len;
                 const gaps = gap * @as(f32, @floatFromInt(if (n > 0) n - 1 else 0));
@@ -545,7 +548,7 @@ pub const LayoutEngine = struct {
                     for (node.children.items) |child| {
                         const m = try self.measure(child, inner_w, inner_h);
                         main_sum += m.w;
-                        if (!m.steady or (child.props.flex orelse 0) > 0) steady = false;
+                        if (!m.steady or (child.look.flex orelse 0) > 0) steady = false;
                     }
                     const sizes = try self.mainSizes(node.children.items, inner_w - gaps, true, inner_h, null);
                     for (node.children.items, 0..) |child, i| {
@@ -602,7 +605,7 @@ pub const LayoutEngine = struct {
         }
 
         const row = isRow(node);
-        const gap = node.props.gap orelse 0;
+        const gap = node.look.gap orelse 0;
         const main = if (row) cw else ch;
         const kids = node.children.items;
 
@@ -615,7 +618,7 @@ pub const LayoutEngine = struct {
         for (sizes) |s| sizes_sum += s;
         const leftover = main - gaps - sizes_sum;
         if (leftover > 0) {
-            switch (node.props.justify orelse .start) {
+            switch (node.look.justify orelse .start) {
                 .center => cursor += leftover / 2,
                 .end => cursor += leftover,
                 .between => if (kids.len > 1) {
@@ -633,13 +636,13 @@ pub const LayoutEngine = struct {
             }
         }
 
-        const alignv = node.props.@"align" orelse .stretch;
+        const alignv = node.look.@"align" orelse .stretch;
         for (kids, 0..) |child, i| {
             const main_size = @round(sizes[i]);
             const cross_avail: f32 = if (row) ch else cw;
 
             var cross_size: f32 = undefined;
-            const explicit_cross = explicitSize(if (row) child.props.height else child.props.width, cross_avail);
+            const explicit_cross = explicitSize(if (row) child.look.height else child.look.width, cross_avail);
             if (explicit_cross) |v| {
                 cross_size = v;
             } else if (alignv == .stretch) {
@@ -699,7 +702,7 @@ pub const LayoutEngine = struct {
                 const r = ranges.get(k.id) orelse constraints.Range{};
                 used += v;
                 if (v > r.min) shrink += v;
-                if (v < (self.maximum(k, axis) orelse std.math.inf(f32))) grow += @max(0, k.props.flex orelse 0);
+                if (v < (self.maximum(k, axis) orelse std.math.inf(f32))) grow += @max(0, k.look.flex orelse 0);
             }
             const delta = main - used;
             if (@abs(delta) < 0.001 or (delta < 0 and shrink <= 0) or (delta > 0 and grow <= 0)) return;
@@ -709,7 +712,7 @@ pub const LayoutEngine = struct {
                     if (v.* > r.min) v.* = @max(r.min, v.* + delta * v.* / shrink);
                 } else {
                     const upper = self.maximum(k, axis) orelse std.math.inf(f32);
-                    if (v.* < upper) v.* = @min(upper, v.* + delta * @max(0, k.props.flex orelse 0) / grow);
+                    if (v.* < upper) v.* = @min(upper, v.* + delta * @max(0, k.look.flex orelse 0) / grow);
                 }
             }
         }
@@ -726,12 +729,12 @@ pub const LayoutEngine = struct {
         const arena = self.arena.allocator();
         const basis = try arena.alloc(f32, kids.len);
         for (kids, 0..) |child, i| {
-            const explicit = explicitSize(if (row) child.props.width else child.props.height, main);
+            const explicit = explicitSize(if (row) child.look.width else child.look.height, main);
             if (explicit) |v| {
                 basis[i] = self.clamp(v, child, axis);
                 continue;
             }
-            if ((child.props.flex orelse 0) > 0) {
+            if ((child.look.flex orelse 0) > 0) {
                 basis[i] = 0;
                 continue;
             }
@@ -744,11 +747,11 @@ pub const LayoutEngine = struct {
         for (basis) |b| basis_sum += b;
         const free = main - basis_sum;
         var flex_total: f32 = 0;
-        for (kids) |k| flex_total += k.props.flex orelse 0;
+        for (kids) |k| flex_total += k.look.flex orelse 0;
 
         if (free > 0 and flex_total > 0) {
             for (kids, 0..) |k, i| {
-                const f = k.props.flex orelse 0;
+                const f = k.look.flex orelse 0;
                 if (f > 0) {
                     sizes[i] += free * f / flex_total;
                     sizes[i] = self.clamp(sizes[i], k, axis);
@@ -775,7 +778,7 @@ pub const LayoutEngine = struct {
     /// Scroll: children stack vertically at their intrinsic heights,
     /// offset by scrollTop; the renderer clips to the scroll rect.
     fn arrangeScroll(self: *LayoutEngine, node: *RenderNode, cx: f32, cy: f32, cw: f32, ch: f32, result: *LayoutResult) Allocator.Error!void {
-        const gap = node.props.gap orelse 0;
+        const gap = node.look.gap orelse 0;
         var y_cursor = cy - (node.props.scroll_top orelse 0);
         for (node.children.items) |child| {
             var child_width = cw;
@@ -826,7 +829,7 @@ const testing = std.testing;
 
 fn makeNode(allocator: Allocator, id: u32, node_type: NodeType, props: types.NodeProps) !*RenderNode {
     const node = try allocator.create(RenderNode);
-    node.* = RenderNode.init(allocator, id, node_type, props);
+    node.* = try RenderNode.init(allocator, id, node_type, props);
     return node;
 }
 

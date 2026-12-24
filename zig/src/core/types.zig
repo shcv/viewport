@@ -294,10 +294,11 @@ pub const TextRun = struct {
     decoration: ?TextDecoration = null,
 };
 
-// ── NodeProps: union of all possible node properties ───────────────
+// ── NodeProps: every property, as an app or the wire format gives it ─
 //
 // Which fields are relevant depends on the node type. Nullable fields
-// use optionals so the wire format can omit them.
+// use optionals so the wire format can omit them. The viewer does not keep
+// this struct: see `Look`, `Own` and `Extra` below.
 
 pub const NodeProps = struct {
     // Box layout
@@ -424,6 +425,70 @@ pub const NodeProps = struct {
     unknown_props: ?[]const UnknownProp = null,
 };
 
+// ── A property's place in the viewer ───────────────────────────────
+
+/// How an element looks and is laid out. Elements of the same kind share one,
+/// like a prototype. There is only one level: a look has no parent. To change
+/// it for one element, take a private copy with `RenderNode.editLook`.
+pub const Look = Part(&.{
+    "direction",  "wrap",       "justify",       "align",         "gap",       "padding",
+    "margin",     "border",     "border_radius", "background",    "opacity",   "shadow",
+    "width",      "height",     "flex",          "min_width",     "min_height", "max_width",
+    "max_height", "font_family", "face",         "size",          "weight",    "color",
+    "decoration", "text_align", "text_overflow", "min_text_size", "line_height", "italic",
+});
+
+/// What belongs to one element.
+pub const Own = Part(&.{
+    "content",     "name",     "value",    "placeholder", "description", "action",
+    "states",      "role",     "icon",     "interactive", "tab_index",   "scroll_top",
+    "scroll_left", "disabled", "toggle",   "multiline",   "surface",     "input_mode",
+    "preserve_focus",
+});
+
+/// What few elements have. Takes space only in those that do.
+pub const Extra = Part(&.{
+    "collection", "range",    "runs",           "size_rules",    "height_rules", "alt_text",
+    "text_alt",   "data",     "format",         "mode",          "template",     "virtual_height",
+    "virtual_width", "style", "transition",     "unknown_props",
+});
+
+pub const no_look: Look = .{};
+pub const no_extra: Extra = .{};
+
+comptime {
+    // Every property has exactly one place.
+    @setEvalBranchQuota(20_000);
+    for (std.meta.fieldNames(NodeProps)) |name| {
+        const places = @as(u32, @intFromBool(@hasField(Look, name))) + @intFromBool(@hasField(Own, name)) + @intFromBool(@hasField(Extra, name));
+        if (places != 1) @compileError("give this property one place: " ++ name);
+    }
+}
+
+fn Part(comptime names: []const []const u8) type {
+    @setEvalBranchQuota(20_000);
+    var field_types: [names.len]type = undefined;
+    var attrs: [names.len]std.builtin.Type.StructField.Attributes = undefined;
+    for (names, &field_types, &attrs) |name, *T, *attr| {
+        T.* = @FieldType(NodeProps, name);
+        attr.* = .{ .default_value_ptr = @ptrCast(&@as(T.*, null)) };
+    }
+    return @Struct(.auto, null, names, &field_types, &attrs);
+}
+
+/// The properties of `props` that belong in `T`.
+pub fn part(comptime T: type, props: *const NodeProps) T {
+    var out: T = undefined;
+    inline for (std.meta.fields(T)) |f| @field(out, f.name) = @field(props, f.name);
+    return out;
+}
+
+/// Whether `props` sets anything that belongs in `T`.
+pub fn sets(comptime T: type, props: *const NodeProps) bool {
+    inline for (std.meta.fields(T)) |f| if (@field(props, f.name) != null) return true;
+    return false;
+}
+
 /// One passthrough entry for an unrecognized integer NodeKey. `raw` holds
 /// the still-undecoded CBOR bytes for that single value (opaque to this
 /// build) so re-encoding can copy them back verbatim without needing to
@@ -464,7 +529,12 @@ pub const Measured = struct {
 pub const RenderNode = struct {
     id: u32,
     node_type: NodeType,
-    props: NodeProps,
+    /// It has a look or extra block to itself, which it may change and frees.
+    owns: packed struct { look: bool = false, extra: bool = false } = .{},
+    props: Own,
+    /// Never null, so that reading needs no check.
+    look: *const Look = &no_look,
+    extra: *const Extra = &no_extra,
     children: std.ArrayList(*RenderNode),
     computed_layout: ?ComputedLayout,
     /// Other props borrow from the app. A local edit must outlive its
@@ -479,14 +549,55 @@ pub const RenderNode = struct {
     measured: [4]Measured = @splat(.{}),
     allocator: Allocator,
 
-    pub fn init(allocator: Allocator, id: u32, node_type: NodeType, props: NodeProps) RenderNode {
-        return .{
+    pub fn init(allocator: Allocator, id: u32, node_type: NodeType, props: NodeProps) !RenderNode {
+        var node: RenderNode = .{
             .id = id,
             .node_type = node_type,
-            .props = props,
+            .props = part(Own, &props),
             .children = .empty,
             .computed_layout = null,
             .allocator = allocator,
+        };
+        errdefer node.deinit();
+        if (sets(Look, &props)) (try node.editLook()).* = part(Look, &props);
+        if (sets(Extra, &props)) (try node.editExtra()).* = part(Extra, &props);
+        return node;
+    }
+
+    /// Its look, to change for this element alone.
+    pub fn editLook(self: *RenderNode) !*Look {
+        if (!self.owns.look) {
+            const copy = try self.allocator.create(Look);
+            copy.* = self.look.*;
+            self.look = copy;
+            self.owns.look = true;
+        }
+        return @constCast(self.look);
+    }
+
+    pub fn editExtra(self: *RenderNode) !*Extra {
+        if (!self.owns.extra) {
+            const copy = try self.allocator.create(Extra);
+            copy.* = self.extra.*;
+            self.extra = copy;
+            self.owns.extra = true;
+        }
+        return @constCast(self.extra);
+    }
+
+    /// Set the properties that `props` has and leave the others.
+    pub fn merge(self: *RenderNode, props: *const NodeProps) !void {
+        // Allocate first, so that a failure changes nothing.
+        const look = if (sets(Look, props)) try self.editLook() else null;
+        const extra = if (sets(Extra, props)) try self.editExtra() else null;
+        overlay(Own, &self.props, props);
+        if (look) |to| overlay(Look, to, props);
+        if (extra) |to| overlay(Extra, to, props);
+    }
+
+    fn overlay(comptime T: type, to: *T, props: *const NodeProps) void {
+        inline for (std.meta.fields(T)) |f| if (@field(props, f.name)) |v| {
+            @field(to, f.name) = v;
         };
     }
 
@@ -499,6 +610,8 @@ pub const RenderNode = struct {
 
     pub fn deinit(self: *RenderNode) void {
         if (self.edited_value) |old| self.allocator.free(old);
+        if (self.owns.look) self.allocator.destroy(self.look);
+        if (self.owns.extra) self.allocator.destroy(self.extra);
         for (self.children.items) |child| {
             child.deinit();
             self.allocator.destroy(child);
@@ -1113,7 +1226,7 @@ test "MessageType values" {
 
 test "RenderNode init and deinit" {
     const allocator = std.testing.allocator;
-    var node = RenderNode.init(allocator, 1, .text, .{ .content = "hello" });
+    var node = try RenderNode.init(allocator, 1, .text, .{ .content = "hello" });
     defer node.deinit();
 
     try std.testing.expectEqual(@as(u32, 1), node.id);

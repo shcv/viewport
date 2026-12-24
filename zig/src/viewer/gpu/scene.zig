@@ -212,9 +212,9 @@ const Builder = struct {
             return;
         }
 
-        const radius = node.props.border_radius orelse 0;
+        const radius = node.look.border_radius orelse 0;
         const states = self.ctx.statesFor(node);
-        if (node.props.background) |ref| {
+        if (node.look.background) |ref| {
             if (self.ctx.resolveColorRef(ref, states)) |bg| try self.scene.pushRect(.{
                 .x = rect.x,
                 .y = rect.y,
@@ -226,7 +226,7 @@ const Builder = struct {
                 .clip = clip,
             });
         }
-        if (node.props.border) |b| {
+        if (node.look.border) |b| {
             const bc = if (b.color) |c| (self.ctx.resolveColorRef(c, states) orelse paint.FALLBACK_BORDER) else paint.FALLBACK_BORDER;
             try self.pushStrokeRect(rect, b.width orelse 1, Color.from(bc), clip, radius);
         }
@@ -253,7 +253,7 @@ const Builder = struct {
                     if (!self.atlas.regions.contains(key)) {
                         _ = try self.atlas.insertGlyph(key, side, side, try icons.draw(self.ctx.arena, icon, side));
                     }
-                    const tint = if (node.props.color) |ref| self.ctx.resolveColorRef(ref, states) else null;
+                    const tint = if (node.look.color) |ref| self.ctx.resolveColorRef(ref, states) else null;
                     try self.scene.pushGlyph(.{
                         .x = rect.x + (rect.width - size) / 2,
                         .y = rect.y + (rect.height - size) / 2,
@@ -267,10 +267,10 @@ const Builder = struct {
                     break :image;
                 }
                 if (self.embedded and (node.props.surface orelse false)) break :image;
-                const alt = node.props.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
+                const alt = node.extra.alt_text orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
                 try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip, 0);
                 const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
-                _ = try self.buildGlyphRun(alt, rect.x + 3, rect.y + 3, node.props.size, Color.from(paint.FALLBACK_MUTED), .{}, inner_clip);
+                _ = try self.buildGlyphRun(alt, rect.x + 3, rect.y + 3, node.look.size, Color.from(paint.FALLBACK_MUTED), .{}, inner_clip);
             },
             .box, .scroll => {},
         }
@@ -322,7 +322,7 @@ const Builder = struct {
     fn buildText(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
         const text_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
         if (text_clip.empty()) return;
-        const block = try layout_mod.Paragraph.build(self.ctx.arena, self.text_stack, node.props, rect.width);
+        const block = try layout_mod.Paragraph.build(self.ctx.arena, self.text_stack, node, rect.width);
         var y = rect.y;
         for (block.lines) |line| {
             defer y += block.line_height;
@@ -456,10 +456,10 @@ const Builder = struct {
 
     fn buildInput(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
         // Its own background and border, if any, are already in the scene.
-        if (node.props.background == null) if (self.ctx.resolveToken(.surface_raised, &.{})) |raised| {
+        if (node.look.background == null) if (self.ctx.resolveToken(.surface_raised, &.{})) |raised| {
             try self.scene.pushRect(.{ .x = rect.x, .y = rect.y, .w = rect.width, .h = rect.height, .color = Color.from(raised), .clip = clip });
         };
-        if (node.props.border == null) {
+        if (node.look.border == null) {
             const border = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
             try self.pushStrokeRect(rect, 1, Color.from(border), clip, 0);
         }
@@ -471,7 +471,7 @@ const Builder = struct {
             const r = mark.rect;
             try self.scene.pushRect(.{ .x = @round(r.x), .y = r.y, .w = r.width, .h = r.height, .color = Color.from(self.ctx.markColor(mark)), .clip = inner_clip });
         }
-        const opts = layout_mod.baseOptions(self.text_stack, node.props);
+        const opts = layout_mod.baseOptions(self.text_stack, node);
         for (view.lines) |line| {
             if (line.y + view.line_height <= c.y or line.y >= c.y + c.height) continue;
             _ = try self.buildGlyphRunDispatch(line.value, view.x, line.y, opts, Color.from(color), .{ .bold = opts.bold }, inner_clip);
@@ -554,7 +554,7 @@ fn noopEmit(ctx: ?*anyopaque, msg: viewer_core_mod.OutMessage) void {
 
 fn makeNode(allocator: Allocator, id: u32, node_type: types.NodeType, props: types.NodeProps) !*RenderNode {
     const node = try allocator.create(RenderNode);
-    node.* = RenderNode.init(allocator, id, node_type, props);
+    node.* = try RenderNode.init(allocator, id, node_type, props);
     return node;
 }
 

@@ -123,6 +123,9 @@ carries its own style or references a slot.
 **Rationale:** Eliminates the entire CSS resolution engine. ~40-50 properties vs CSS's
 500+. The cost is verbosity for large trees, which is mitigated by slot references.
 
+The Zig viewer shares looks between elements in this way since 2026-12-24 (app-framework.md §13). It does not yet
+apply `style` slots from the wire.
+
 ### Layout: Flexbox + Grid only
 
 **Decision:** No float, no position: absolute/relative/fixed/sticky as separate concepts.

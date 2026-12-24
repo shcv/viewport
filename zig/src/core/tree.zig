@@ -11,7 +11,6 @@ const RenderNode = types.RenderNode;
 const RenderTree = types.RenderTree;
 const VNode = types.VNode;
 const PatchOp = types.PatchOp;
-const NodeProps = types.NodeProps;
 
 // ── Tree creation ──────────────────────────────────────────────────
 
@@ -35,9 +34,9 @@ pub fn vnodeToRenderNode(
     if (index.contains(vnode.id)) return error.DuplicateNodeId;
     const node = try allocator.create(RenderNode);
     errdefer allocator.destroy(node);
-    node.* = RenderNode.init(allocator, vnode.id, vnode.node_type, vnode.props);
+    node.* = try RenderNode.init(allocator, vnode.id, vnode.node_type, vnode.props);
     errdefer node.deinit();
-    if (vnode.text_alt) |alt| node.props.text_alt = alt;
+    if (vnode.text_alt) |alt| (try node.editExtra()).text_alt = alt;
     try index.put(vnode.id, node);
     errdefer removeSubtreeFromIndex(index, node);
     try node.children.ensureTotalCapacity(allocator, vnode.children.len);
@@ -92,12 +91,12 @@ pub fn applyPatch(tree: *RenderTree, op: PatchOp) !bool {
 
     // Apply property changes
     if (op.set) |set_props| {
+        try node.merge(&set_props);
         if (set_props.value != null) {
             // A value supplied by the app supersedes the viewer's edit.
             if (node.edited_value) |old| node.allocator.free(old);
             node.edited_value = null;
         }
-        mergeProps(&node.props, set_props);
     }
 
     // Apply children remove
@@ -140,23 +139,6 @@ pub fn applyPatches(tree: *RenderTree, ops: []const PatchOp) !struct { applied: 
     }
 
     return .{ .applied = applied, .failed = failed };
-}
-
-// ── Merge properties ───────────────────────────────────────────────
-
-/// Merge non-null fields from src into dst.
-fn mergeProps(dst: *NodeProps, src: NodeProps) void {
-    inline for (std.meta.fields(NodeProps)) |field| {
-        const src_val = @field(src, field.name);
-        // For optional fields, only overwrite if src has a value
-        if (comptime @typeInfo(field.type) == .optional) {
-            if (src_val != null) {
-                @field(dst, field.name) = src_val;
-            }
-        } else {
-            @field(dst, field.name) = src_val;
-        }
-    }
 }
 
 // ── Node removal helpers ───────────────────────────────────────────

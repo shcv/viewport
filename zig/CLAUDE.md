@@ -18,6 +18,7 @@ viewer target.
 src/
   core/                     Shared types, wire format, tree ops, text projection
     types.zig               Core protocol types (VNode, RenderNode, RenderTree, etc.)
+                              An element holds its own data, a shared look, and rare extras
     wire.zig                Wire format: 24-byte v2 frame header encode/decode, FrameReader
     tree.zig                Render tree operations (create, set root, patch, walk, find)
     text_projection.zig     Text projection engine (per-node-type rules)
