@@ -735,6 +735,84 @@ GPU shaders.
 **Rationale:** Mosh's insight applied to a structured tree. Tree diffs compress better
 than character grid diffs. Reconnection gives current state, not replay.
 
+### Application framework direction (adopted 2026-12-23)
+
+**Decision:** Viewport aims to be a good framework for building applications, and A large desktop application
+is its first real one. For now the application's needs set priorities: app-drawn areas, text editing
+and desktop controls come before Go realignment and further wire-format work. Viewport owns the
+interface around a drawing; the app owns what is drawn. See `app-framework.md`.
+
+**Rationale:** The main risk to the project is that nothing real uses it. The application needs one
+interface for desktop and browser, and can embed the viewer without the unfinished wire format.
+
+**Rejected:** putting plan drawing or 3D features in the protocol, which would make Viewport a
+graphics engine and cost it its thinness; and keeping canvas deferred, which rules out drawing apps.
+
+### Controls: app-side by default, viewer-run by offer (adopted 2026-12-23)
+
+**Decision:** Every standard control has an app-side version built from basic elements by the
+component library. A viewer may offer to run any of them locally. A light viewer offers none.
+Meaning, IDs and results are the same either way, and one set of behaviour tests covers both.
+Text entry remains a basic element that every interactive viewer provides. See
+`app-framework.md` §4.
+
+**Rationale:** Viewers can stay small or do more without splitting the app ecosystem. Local
+versions remove network delay where it matters. AI makes extra implementations cheaper to write,
+and the shared tests keep them consistent.
+
+**Rejected:** all controls in the viewer (every viewer must implement everything); all controls in
+the library (menus and lists lag on remote links); one fixed list of viewer controls (too much for
+light viewers, too little for rich ones).
+
+### Graphics: wgpu everywhere, with a WebGL2 fallback (adopted 2026-12-23)
+
+**Decision:** Viewport and embedded apps draw through wgpu on desktop and in browsers. Browsers use
+WebGPU where available and WebGL2 otherwise. A thin Rust layer behind a C interface provides it and
+contains only graphics. Other language choices stay open. See `app-framework.md` §5.
+
+**Rationale:** Several browsers still lack WebGPU, so WebGL2 is required. wgpu covers both from one
+interface, and also gives Metal on Mac.
+
+**Rejected:** OpenGL plus WebGL2 (kept as the fallback plan; the application would need porting again for a
+good Mac version); WebGPU only (missing in some browsers); moving everything to Rust now (dependency
+management and build times).
+
+### Fonts: named faces, pushed fonts, and the user wins (adopted 2026-12-23)
+
+**Decision:** Apps name faces and may push font packages. The viewer chooses the actual font and always
+has a built-in one. The user's settings win, then the app's face, then the viewer's default. A face
+marked exact is skipped by general font settings, but a user can still replace it by name. See
+`app-framework.md` §10.
+
+**Rationale:** Thin viewers need nothing installed, rich viewers can follow local taste and
+accessibility needs, and icons survive a general font change. Nobody has to work around the system.
+
+**Rejected:** the app's font always winning (weakens accessibility and local control); priority levels
+like CSS's `!important` (each side escalates); locking exact faces (users would work around it).
+
+### Layout: directed rules in a graph without loops (adopted 2026-12-23)
+
+**Decision:** Sizes are cells, and each may have several sources (content, container, another element, a
+value) that narrow its range, as propagators do. The designer picks the direction. The graph must have no
+loops, and that is checked from the tree and rules alone, before layout and preferably at build time.
+Contradictions are reported. See `app-framework.md` §11.
+
+**Rationale:** Predictable, fast, and conflicts can be explained. It suits text, whose height depends on
+its width. Several sources allow "at least this, but no less than that" without extra elements.
+
+**Rejected:** one source per size (the first version of this decision, the same day: stricter than needed,
+since loops are the real problem); a general constraint solver (hard to trace conflicts, poor fit for
+wrapped text); numeric priorities (the same escalation as `!important`).
+
+### Text engine: Rust, prepared once and wrapped with arithmetic (adopted 2026-12-23)
+
+**Decision:** One engine for every platform, built on HarfRust and Zeno, behind a C function table. Inter
+is the built-in font. See `app-framework.md` §10.
+
+**Rationale:** The same line breaks everywhere, fast resizing, and memory safety for pushed fonts.
+
+**Rejected:** FreeType and HarfBuzz in browsers (C code reading untrusted files).
+
 ---
 
 ## Resolved Decisions (from design evaluation)
@@ -922,6 +1000,36 @@ two known CBOR round-trip defects (nested-prop / dict-row `Map`-vs-object under
 `useMaps:true`, and silent drop of unregistered node props) are fixed as part of the
 near-term work; the unknown-field-passthrough policy chosen there should carry forward
 into the custom format (see *Extensibility & forward-compatibility* above).
+
+**Leading candidate (2026-12-23, not adopted): Isoform's tagged form** (`~/projects/isoform`, Apache-2.0,
+release candidate 0.1.0). The user suggested it. It meets the requirements above: one encoding per value,
+simple length-prefixed fields with integer IDs, budgets for hostile input, recursive messages, and a
+schema shared by all languages. It has C, Zig, Rust, Python and Guile runtimes.
+
+To settle first:
+- TypeScript and Go have no runtime yet, and Viewport uses both. The user plans to add them to Isoform.
+- Patches (one of several kinds) and maps are conventions, so Viewport must check them itself. That
+  includes key order, because two orders would give two encodings of one value.
+- App data rows have shapes defined while running. They need generic values or a schema sent by the app.
+  Settled 2026-12-23: allow both, and the developer picks.
+- List elements have fixed-width length prefixes (1, 2, 4 or 8 bytes). Two bytes stop a child subtree at
+  64 KB; four cost space on every small element.
+
+Compared with CBOR on the 14 golden messages (2026-12-23). All 14 came back unchanged.
+
+| | CBOR | Isoform, same field types | Isoform, small field types |
+|---|---|---|---|
+| Total bytes | 1024 | 1349 | 1036 |
+
+- The small version uses numbers for enums and 16-bit IDs. CBOR could use numbers for enums too.
+- Fixed widths cost space but are also what this section asks for, so any such format pays some of this.
+- A row of app data takes 18 bytes in CBOR, 30 to 51 as a generic Isoform value, and 33 to 35 with the
+  app's own schema, plus about 110 bytes once for that schema.
+- Speed in Zig: encoding took 3.4 µs against 5.1, decoding 4.3 against 5.6, or 5.7 with full validation.
+  This compares a hand-written Isoform codec with ours, not the formats themselves.
+
+The 24-byte frame header would stay. The embedded viewer does not use an encoding, so the application is not
+blocked by this.
 
 ### Extensibility & forward-compatibility
 

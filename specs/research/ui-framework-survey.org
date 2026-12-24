@@ -1,0 +1,91 @@
+#+TITLE: UI Framework Survey: What to Borrow for Viewport as an App Framework
+#+DATE: 2026-12-23
+
+Input to [[file:../app-framework.md][app-framework.md]]. Checked against project docs and source on 2026-12-23,
+except where marked /unverified/.
+
+* Summary
+
+| Project | Borrow | Leave |
+|---------+--------+-------|
+| Dear ImGui | App owns its data; UI is a plain function of it | Making the app rerun everything to stay correct |
+| GPUI | Named actions routed by focus; stable element IDs; a mirrored text field for browser IMEs | Rust-only API |
+| RmlUi | Host-supplied renderer and platform interfaces; data binding; visual tests | Cascading styles (already rejected here) |
+| Flutter | One-pass layout; semantics kept apart from drawing; semantic DOM on the web | Accessibility that is off until requested |
+| SRUI (Semantic Remote UI) | Semantic controls; state ownership table; admission rule for controls; retained vector scenes | Native widgets per platform; its reconnect machinery, for now |
+| SRUI (screen-reader toolkit) | Tests that assert what a user would hear | No visual layer to learn from |
+
+* Dear ImGui
+
+- Its author defines IMGUI by the /API/, not the renderer: the app owns its data and is the single
+  source of truth, and neither side stores much about the other. The library may retain state.
+- Lesson: the app-facing API should have no widget handles to create, sync and destroy.
+- Multi-select is a good model for lists: the library handles Ctrl, Shift, box selection and clipped
+  rows, and the app owns the selection.
+
+* GPUI
+
+- Has its own repository, separate from Zed, under Apache-2.0. Pre-1.0 with breaking changes.
+- Runs on macOS, Windows, Linux and, through WebAssembly, in browsers. iOS is experimental.
+  In a browser it is one window in one canvas. It prefers WebGPU and falls back to WebGL2.
+- An /action/ is a named command. Keys, menus and a command palette all produce the same action, and
+  focus decides which handler receives it.
+- Element IDs combine with their ancestors' IDs, so local IDs need only be unique locally.
+- Browser text entry uses a hidden =<textarea>= that mirrors up to 512 characters on each side of the selection, with
+  writes limited to one per event-loop turn. This is the detail most likely to save us weeks.
+- Accessibility goes through AccessKit on macOS, Windows and Linux. The guide lists no web support.
+- Its =surface= element accepts only Apple video buffers. Whether an outside 3D renderer can draw
+  into a GPUI window on other systems is /unverified/, and is the first thing to check in the trial.
+
+* RmlUi
+
+- MIT, C++. Produces vertices and draw commands. The host supplies the renderer.
+- Has flexbox, data binding, and SDL and OpenGL 3 backends that support Emscripten.
+- Its SDL backend supports clipboard, high DPI (SDL 3), touch and IME.
+- The readme does not mention accessibility or screen readers.
+
+* Flutter
+
+- Layout passes constraints down and sizes up in a single pass, and aims for sublinear relayout.
+- Lists build their items on demand.
+- On the web it draws to a canvas and translates a semantics tree into accessible HTML. This is off by
+  default for performance, and the user must press an invisible button. We should have it on.
+
+* SRUI: Semantic Remote UI (aizlabs/srui)
+
+The closest project to Viewport found so far: replicated UI state, stable IDs, atomic changes, local
+interaction, no code in the client, and the semantic tree reused for automation. It started on
+2026-08-28 and is Rust with a Swift client. *It has no licence, so take ideas and copy no code.*
+
+- Differs from Viewport by sending /meaning/ (=Button, role = destructive=) and letting each platform
+  draw native controls. Viewport sends layout and style, so an app looks the same everywhere.
+- Its table of standard controls maps each one to AppKit, Windows, GTK and SWT.
+- A control is admitted only if its behaviour is stable across toolkits, needs no particular renderer,
+  has a clear accessibility role, and has a working fallback.
+- Checkbox and switch are one =Toggle= with a presentation hint.
+- Custom drawing is a retained =VectorScene= (path, rect, text, image, transform, clip, group), and
+  pixels or video are a separate =MediaSurface=.
+- Its own engineering review warns that fast first slices were followed by long stabilisation, and
+  recommends an acceptance scenario plus a small failure list for each feature.
+
+* SRUI: screen-reader-first toolkit (CalmComputers/SRUI)
+
+Apache-2.0, C#. Widgets have a name, role and value, and no pixels. Tests press keys and assert the
+spoken result (=ui.Expect("Greet button")=). Our text projection can support the same style of test.
+
+* Shared parts
+
+- *AccessKit* (MIT or Apache-2.0) has C bindings and adapters for Windows, macOS, Linux, Android and
+  iOS. A web adapter is planned, so the browser needs our own semantic HTML.
+- *WebGPU in browsers* is on by default in Safari 26 and in Chrome on Windows and Mac. On Linux, Chrome
+  enables it for Intel Gen12+ and for NVIDIA on Wayland, and other GPUs need a flag. Firefox stable
+  lacks it on Linux and Android. A WebGL2 path is therefore required.
+
+* Sources
+
+- [[https://github.com/ocornut/imgui/wiki/About-the-IMGUI-paradigm][About the IMGUI paradigm]], [[https://github.com/ocornut/imgui/wiki/Multi-Select][Multi-Select]]
+- [[https://github.com/zed-industries/gpui][GPUI]], [[https://gpui.rs/docs/platforms/web/][GPUI on the web]]
+- [[https://github.com/mikke89/RmlUi][RmlUi]]
+- [[https://docs.flutter.dev/resources/inside-flutter][Inside Flutter]], [[https://docs.flutter.dev/ui/accessibility/web-accessibility][Flutter web accessibility]]
+- [[https://github.com/aizlabs/srui][Semantic Remote UI]], [[https://github.com/CalmComputers/SRUI][screen-reader SRUI]]
+- [[https://github.com/AccessKit/accesskit][AccessKit]], [[https://github.com/gpuweb/gpuweb/wiki/Implementation-Status][WebGPU implementation status]]

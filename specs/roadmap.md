@@ -611,6 +611,20 @@ in design-decisions.md, analysis in `specs/research/`:
 7. RenderTree.slots vs SlotTable unification when ViewerState becomes the
    real viewer substrate.
 
+### 8.3 Direction set 2026-12-23 (application framework)
+
+A large desktop application becomes Viewport's first real application and sets priorities. This supersedes
+the open items in §8.2 and ends the deferral of canvas in §2 for app-drawn areas. The boundary,
+missing capabilities, demo and order are in `app-framework.md`. Where controls
+live is settled (§4 there). Graphics use wgpu
+everywhere (§5 there). The cross-platform rendering proof passed on 2026-12-23 (§5 there).
+Display scaling and a shared text engine work in the demo (§10 there).
+Named faces and width rules work in Zig (§10 and §11 there).
+The common controls, text editing, keyboard focus, height rules, a C interface and hosts for desktop
+and browsers were built the same day (§3 there).
+**Next step:** find out whether the application's Qt-based core can run in a browser beside Viewport, then
+let apps draw their own 3D view, then connect that core in place of the stand-in.
+
 ## 9. How this project is worked
 
 Design questions are surfaced **one at a time**, each with context, options, pros/cons,

@@ -26,6 +26,11 @@ cd zig && zig build test
 
 # Go (embeddable viewer)
 cd go && go test ./...
+
+# Rust (text, graphics, hosts)
+cargo test --locked --workspace
+
+# Browser end-to-end tests: build first, and set PLAYWRIGHT to an installed playwright/index.mjs
 ```
 
 ## Repository Structure
@@ -74,6 +79,13 @@ zig/                              Zig implementation (primary standalone viewer)
 │   └── main.zig                  Root module
 ├── build.zig
 └── CLAUDE.md
+
+text/                             Text engine in Rust: fonts, shaping, wrapping, glyphs
+gfx/                              Graphics layer in Rust on wgpu (desktop, WebGPU, WebGL2)
+host/                             Desktop window (winit, AccessKit) and browser host (web/viewport.js)
+runtime/                          C bindings for text, graphics, windows and browser builds
+include/                          Public C headers: viewport.h, viewport_runtime.h
+examples/c/                       One C app for desktop and browsers
 
 go/                               Go implementation (embeddable viewer)
 ├── types.go, wire.go, tree.go    Core types and operations
@@ -158,6 +170,7 @@ Protocol specification, architecture, and design decisions are in `specs/`:
 - **`specs/architecture.md`** — System architecture, tiers, remote access, proxy pattern
 - **`specs/transport.md`** — VIEWPORT URI, transport interfaces, registry, viewer config
 - **`specs/design-decisions.md`** — What's settled, what's open, rationale
+- **`specs/app-framework.md`** — Viewport as an app framework: boundary and gaps
 - **`specs/roadmap.md`** — Design narrative, current status, and prioritized next steps (**start here**)
 
 The original monolithic design document is preserved as `viewport-design.md`.

@@ -32,6 +32,11 @@ src/
     golden.zig               Golden-vector conformance tests (reads ../tests/golden/)
     golden_payloads.zig      Canonical CBOR payload conformance (reads ../tests/golden/payloads.json)
   source/                   Source-side local state
+    controls.zig             Standard controls built from basic elements, styled through slots
+    dropdown.zig, dialog.zig Popup controls, placed in their own layer
+    collection.zig           Virtualized lists, shared columns, outlines
+    actions.zig              Named commands shared by keys, buttons and agents
+    navigation.zig           Pan and zoom for app-drawn areas
     source.zig               SourceState: pending + published state, deep-copy
                               ownership, flush()/commit()/discard() two-step
   viewer/                   Viewer implementation
@@ -45,6 +50,15 @@ src/
     ansi_render.zig          Grid-based ANSI terminal renderer (TerminalBuffer, SGR)
     demo.zig                 `zig build demo` — renders a counter-like tree to a PNG
     example.zig              Smoke test / usage example
+    constraints.zig          Size rules between elements: dependency graph, loop detection
+    embedded.zig             Viewer for apps that own their window and GPU (no platform code)
+    interaction.zig          Router: hit testing, focus, Tab order, keys, drags
+    editor.zig, field.zig    Text editing state; caret, selection and scroll geometry
+    paragraph.zig            Wrapping, clipping, "…" and shrinking for labels
+    semantics.zig            Snapshot for accessibility and automation
+    surface.zig              Drawing and named objects inside an app-drawn area
+    faces.zig                Named text faces: user settings, then app, then viewer default
+    shared_text.zig          TextStack over the Rust text engine (../text), via a C table
     text_stack.zig           TextStack interface: CanonicalStack (bitmap font, unchanged
                               behavior) + PlatformStack (FreeType+HarfBuzz, opt-in),
                               shaped-line cache, subpixel variants
@@ -61,6 +75,7 @@ src/
       window_viewer.zig       WindowRenderer: GLFW window + wgpu surface + swapchain
       demo.zig                `zig build window` — interactive windowed counter demo
   main.zig                  Root module, re-exports all public symbols
+  embedded_c.zig            The C interface (../include/viewport.h); build with `zig build c`
 tools/
   gen_font.mjs              Regenerates viewer/font.zig from ../src/viewer/native/font.ts
 vendor/
@@ -78,7 +93,8 @@ zig build gpu-demo # Render the same tree via the wgpu (GPU) path to zig-out/gpu
 zig build window   # Open a real on-screen window (interactive counter demo)
 ```
 
-Requires Zig 0.15.2+ (build API and unmanaged-ArrayList migration done
+Requires Zig 0.16 (I/O calls go through `src/core/platform.zig`; Linux builds link with LLD
+because Zig's own linker rejects recent `crt1.o` files). Earlier: 0.15.2 (build API and unmanaged-ArrayList migration done
 2026-07-06; older Zig versions will not build this).
 
 Tests run from a single root (`src/main.zig` references every
@@ -253,19 +269,8 @@ Ported from the TypeScript native pixel viewer and ANSI viewer
   render-twice-compare test and a golden-hash test on a small tree —
   update the hash by printing `std.hash.Wyhash.hash(0, fb.data)` and
   pasting the new value if font/layout/theme constants change).
-  **Token-color fallback deviation**: TS node color/background/border
-  props may be *either* a literal string or a numeric slot ref (resolved
-  via runtime `typeof` through `SlotTable.resolveProp`); Zig's
-  `NodeProps.color`/`.background`/`BorderStyle.color` are still plain
-  `?[]const u8` (no slot-ref union wired for those fields — `template`/
-  `style` on the same struct show the union pattern exists elsewhere, just
-  not here yet), so this pass treats them as literal-or-absent. This
-  matches TS's *observable* behavior on a literal string exactly (its
-  fallback constants — `FALLBACK_TEXT`/`FALLBACK_BORDER`/etc. — are
-  themselves plain constants, not token lookups, in the TS source too);
-  only `TextRun.color`, `TokenSlot.surface` (top-level clear), and the
-  input/separator token lookups that were *already* token-based in TS get
-  real `SlotTable.resolve` calls here.
+  Node color, background and border color are `types.ColorRef`: a literal or a slot, resolved with
+  the element's states, as in the TS reference. Shadow color is still a literal.
 - **`viewer/ansi_render.zig`** — the ANSI terminal renderer, ported at the
   same fidelity level as `../src/viewer/ansi/viewer.ts`: a **simplified,
   non-flex layout** (row = equal-width split across children; column =
@@ -388,7 +393,8 @@ gpu/scene.Scene                  — one Layer per stacking context (today:
   *running* a GPU test or `gpu-demo` does, and both treat a missing
   library exactly like a missing GPU adapter (see below).
 - **`gpu/wgpu_renderer.zig`**: `Renderer.init` creates an instance (with
-  `InstanceExtras.backends = Primary | Secondary`, i.e. "try every backend
+  `InstanceExtras.backends = Primary` (since 2026-12-23: the OpenGL backend panics with
+  current Mesa; it was `Primary | Secondary`, i.e. "try every backend
   wgpu-native knows about"), synchronously requests an adapter and device
   (native backends resolve these callback-based APIs inline — no real
   async I/O to wait on, see `wgpu_native.requestAdapterSync` /
