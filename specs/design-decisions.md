@@ -1019,7 +1019,7 @@ simple length-prefixed fields with integer IDs, budgets for hostile input, recur
 schema shared by all languages. It has C, Zig, Rust, Python and Guile runtimes.
 
 To settle first:
-- TypeScript and Go have no runtime yet, and Viewport uses both. The user plans to add them to Isoform.
+- Go has no runtime yet. TypeScript has one since 2026-12-24.
 - Patches (one of several kinds) and maps are conventions, so Viewport must check them itself. That
   includes key order, because two orders would give two encodings of one value.
 - App data rows have shapes defined while running. They need generic values or a schema sent by the app.
@@ -1042,6 +1042,36 @@ Compared with CBOR on the 14 golden messages (2026-12-23). All 14 came back unch
 
 The 24-byte frame header would stay. The embedded viewer does not use an encoding, so the application is not
 blocked by this.
+
+**The element set as an Isoform schema (2026-12-24, an experiment beside CBOR).** `specs/schema/elements.json`
+describes TREE and PATCH, `elements.isf` is the same compiled. Codecs: `src/protocol/variants/isoform/` and
+`zig/isoform/`. The two give the same bytes for the shared test messages, and Isoform's own tool reads and writes
+those bytes unchanged. Its shape differs from the CBOR messages:
+
+- Looks are messages of their own, numbered in the order sent. Elements that look the same name one look. A new
+  tree starts the numbers over, so a viewer never keeps looks of a page that is gone.
+- Elements are a flat list, each with the number of its children, so nesting depth is no concern.
+- Names (`"center"`, `"button"`) are numbers. The schema lists them.
+
+| Bytes | CBOR now | CBOR, new shape | Isoform |
+|---|---|---|---|
+| Table, 1,000 rows of 5 elements | 303,540 | 106,619 | 134,939 |
+| One more row | 317 | 119 | 156 |
+| New text in one cell | 18 | 17 | 22 |
+| Table example app | 4,228 | 2,493 | 3,260 |
+| Counter example app | 320 | 268 | 417 |
+
+- The savings come from the shape. The format itself costs 27 to 56% more than CBOR here, because every number and
+  every list item's size has a fixed width. With variable-length integers for these the table would be about 107 KB,
+  the same as CBOR.
+- Deflated, the table is 24.4 KB in CBOR now and 19.7 KB in Isoform. The example apps come out 11 to 19% larger.
+- Zig, 5,001 elements, to and from the viewer's own types: encoding 0.42 ms against 1.53, decoding 0.23 against 1.37.
+  Most of this is the shape, and our CBOR decoder building a generic value first. With the same shape, small messages
+  differed by about 1.4 times (above).
+- TypeScript is slower than `cborg`: 26 ms against 16 to encode, 7.5 against 5.7 to decode, for the same table.
+
+Recommended: keep this shape whatever the format, and adopt Isoform if it gains a variable-length integer. Not
+decided. Not covered yet: the other messages, and passing on fields that a build does not know.
 
 ### Extensibility & forward-compatibility
 

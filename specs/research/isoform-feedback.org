@@ -1,0 +1,30 @@
+#+TITLE: Feedback for Isoform from Viewport
+#+DATE: 2026-12-24
+
+From writing Viewport's element set as a schema (=specs/schema/elements.json=, 13 messages, 16 enums) with codecs in
+TypeScript and Zig, at Isoform commit =eb2d6fa=. Measurements are in =specs/design-decisions.md=, "Payload encoding".
+
+* What worked
+- The guide was enough to write the schema. It compiled the first time.
+- Three implementations agreed byte for byte on every message: ours in TypeScript and Zig, and =isoc=.
+- =isoc decode= and =encode= were the quickest way to check our work.
+- Self-reference, one-of groups and open enums covered everything elements need.
+
+* Wanted, most important first
+1. *A variable-length integer kind.* Element IDs, counts and slot numbers are mostly small, but must allow 32 bits. In
+   our table they take 4 bytes where 1 or 2 would do. Minimal varints are already in the format for headers and
+   lengths, so there would still be one encoding for each value. They have no fixed size, so the positioned form would
+   store them at full width.
+2. *Variable-length size prefixes for list items.* Our elements need the 4-byte prefix because a text may be long, and
+   nearly all are under 100 bytes. That is 3 wasted bytes for each element. Together these two are 21% of the table's bytes.
+3. *Writing nested messages in place.* =TaggedWriter= needs a finished inner message, so each level is built in its own
+   buffer and copied. A =begin(id)= and =end()= pair could close up the length afterwards.
+4. *Generated Zig:*
+   - It drops unknown fields in messages with the =skip= policy. =docs/bindings.md= §3 says they are kept.
+   - It copies every string. A choice to point into the input would suit viewers, which keep the message anyway.
+   - 4,158 lines for this schema. A small generic decoder with a table for each message would be shorter.
+5. *TypeScript has no typed layer yet.* The runtime gives bytes for each field, and does not read the binding profile,
+   so enum names had to come from the JSON file. A generator, or a reader of =bind_type= and the profile, would remove
+   most of our 250 lines of value handling.
+6. *Docs:* =codegen= is missing from =docs/schema-authoring.md=. The JSON example in =spec/binding-profile.org= shows
+   =messages= as an object, but it must be an array.

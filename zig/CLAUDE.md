@@ -72,6 +72,8 @@ src/
       rect.wgsl, glyph.wgsl   Shaders, compiled by ../gfx
   main.zig                  Root module, re-exports all public symbols
   embedded_c.zig            The C interface (../include/viewport.h); build with `zig build c`
+isoform/                    TREE and PATCH in Isoform's form, an experiment beside CBOR. Tested by `zig build test`
+                            only with a checkout of Isoform at ../../isoform or ISOFORM_DIR
 tools/
   gen_font.mjs              Regenerates viewer/font.zig from ../src/viewer/native/font.ts
 ```
