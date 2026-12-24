@@ -1,0 +1,139 @@
+#+TITLE: Review of the element properties
+#+DATE: 2026-12-24
+
+Status: recommendations, not yet adopted. The set was generated early and never reviewed.
+
+* The rule
+A property belongs on an element only if both hold:
+1. The viewer must know it to lay out, draw, handle input locally, or tell assistive technology.
+2. Other elements cannot give the same result. If they can, it is a component.
+
+It should also apply to at least one real screen, and there should be one way to say each thing.
+
+* Evidence
+- *Probe*: every property and value was set on every kind of element, alone and in three other settings. Drawing,
+  layout, accessibility data and terminal output were compared with an element without it. It used the bitmap font.
+  Named faces, focus behavior and limits on shrinking were checked in the code and its tests instead.
+- *The application*: calls in the Qt Widgets code (561 files, about 100,000 lines). Counts are matching lines, so they
+  show weight, not exact use. It has no QML.
+- *Other toolkits*: GPUI (G), Flutter (F), React Native (R), Qt Quick (Q), Compose (C), RmlUi (M), Clay (Y). Mostly
+  from their property lists. "Not found" there is weaker than a documented omission. A GPUI style has 36 fields,
+  a Clay element 12 (some are groups), RmlUi 112 names.
+- "Not on the wire" means that neither =prop-keys.ts= nor the TypeScript types have it, so remote apps cannot use it.
+
+* Each property
+** Layout
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| direction | works | keep |
+| wrap | no effect here; works in the browser viewer. Cannot be composed, since it depends on the width | build |
+| justify | all six values work | keep |
+| align | baseline acts as start. Labels beside fields need it; F, C, Q and M have it | keep, build baseline |
+| gap | works. Crashed the terminal viewer with huge or invalid numbers (fixed) | keep |
+| padding | same | keep |
+| margin | no effect here. A box with padding does the same. Compose leaves it out on purpose; Flutter makes padding a widget. the application: 4 style rules | remove |
+| width, height | work, with percentages | keep |
+| flex | works. One weight, as in Compose, instead of grow, shrink and basis | keep |
+| min_width, min_height, max_width, max_height | work | keep |
+| size_rules, height_rules | work. Not on the wire. The C interface already has one list with an axis per rule | merge into rules |
+
+** Box
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| background | works | keep |
+| border | "none", dashed and dotted all draw a solid line. No single sides, which the application uses (border-bottom 6, border-top 4, border-right 3) and G, F, R, M and Y have | remove line style, add sides |
+| border_radius | works | keep |
+| shadow | no effect here. Popups need it and boxes cannot imitate it. Its color cannot follow the theme | build, theme color |
+| opacity | no effect here. A color can already be transparent. Fading a group needs an extra drawing buffer, which Flutter warns about. The application never uses it on widgets | remove until animation |
+
+** Text
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| content, runs | work | keep |
+| face | works. Not on the wire | keep, add to wire |
+| font_family | ignored here. A face named "mono" does this. TypeScript apps use only 'monospace' (27 times) | replace by face |
+| size | works | keep |
+| weight | light looks like normal. The application uses semibold (16) and medium (3), which we cannot express | use a number, 100 to 900 |
+| italic | shown only in the terminal; never passed to the real text engine | fix |
+| color, decoration, text_align | work | keep |
+| text_overflow, min_text_size, line_height | work. Not on the wire | keep, add to wire |
+
+** Scrolling
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| scroll_top | works | keep |
+| scroll_left | moves long text only; a scroll area cannot move sideways, which wide tables need | fix |
+| virtual_height, virtual_width | no effect here. But the viewer needs the full size to draw a scroll bar when only visible rows exist | merge into one, build |
+| template | nothing can set it any more. Lists that build visible rows replaced it | remove |
+
+** Input
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| value, placeholder, multiline | work | keep |
+| input_mode | works. Not on the wire | keep, add to wire |
+| preserve_focus | works; formatting buttons need it. Not on the wire | keep, add to wire |
+| disabled | blocks input but does not look disabled. The "disabled" state does both | remove, use the state |
+
+** Pictures and drawing areas
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| data | ignored; images show only their alt text. Sending bytes in an element repeats them | replace by a picture ID |
+| format | ignored. The data says what it is | remove |
+| icon | works, but only 22 built-in ones | merge: an app can add icons |
+| alt_text | same purpose as name | remove, use name |
+| mode | ignored | remove |
+| surface | only for a canvas, where it should be the meaning of the kind | remove |
+
+** Accessibility and actions
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| name, role, description | work. *Not on the wire*, so remote apps cannot label anything. The application sets 117 names | keep, add to wire |
+| action | works: ties buttons, keys and agents together. Not on the wire | keep, add to wire |
+| collection, range | work. Not on the wire | keep, add to wire |
+| toggle | works: tells "not pressed" from "not a toggle". Not on the wire | keep, add to wire |
+| interactive | works | keep |
+| tab_index | we only use 0 and -1. Other numbers give an order that surprises people | keep, only 0 and -1 |
+| text_alt | text for copying and the terminal, such as a chart's numbers. Different from name | keep |
+
+** Shared and internal
+| Property | Finding | Verdict |
+|----------+---------+---------|
+| states | works | keep |
+| style | ignored here. This is the shared look | build as the look reference |
+| transition | ignored everywhere | remove until animation |
+| unknown_props | carries data from newer versions | keep, internal |
+
+* Missing
+** Add
+| Property | Why |
+|----------+-----|
+| cursor | The application sets one of 12 shapes 66 times, mostly for drawing tools. We guess it from the element |
+| max_length | The application 38; F, R, Q, C and M have it. The viewer edits locally, so it must know |
+| secret | Hides a password. The viewer draws it and must keep it out of accessibility data |
+| fit | How a picture fills its box. G, F, R and Q have it |
+| anchor | Places a popup beside another element, kept inside the window. Design it with popups |
+
+** Leave out
+| Candidate | Why |
+|-----------+-----|
+| tooltip | The application 131, so it matters, but it is a popup, a delay and a description. A component, and an option on every control |
+| unit after a number | The application 42. Part of the number field |
+| hidden | The application 138. Leave the element out of the frame |
+| align one child | Put it in a box that aligns |
+| vertical text position | Same |
+| aspect ratio | Let a height rule use the element's own width. Widths are solved first, so it cannot loop |
+| gradients, transforms, blur, dashes | The application uses them inside drawings, which the app draws itself |
+| corners with different radii | Common elsewhere, but no screen of ours needs it yet. Can be added without breaking anything |
+| label for another element | Give both the same name. The application 8 |
+| language | Belongs to the app or window. Needed to choose Japanese or Chinese letter shapes |
+| right-to-left layout | A setting for the window. Not needed by the application |
+
+* Result
+65 properties become 57:
+- 13 go: margin, opacity, font_family, template, disabled, format, alt_text, mode, surface, transition, and one each
+  from merging the size rules, the full scroll size, and icons with pictures.
+- 5 are new: cursor, max_length, secret, fit, anchor.
+- 5 that did nothing get built: wrap, shadow, full scroll size, style, pictures.
+- Partly broken and to fix: align, border, weight, italic, scroll_left.
+- 14 of those kept must be added to the wire: name, role, description, action, collection, range, toggle, face,
+  text_overflow, min_text_size, line_height, rules, input_mode and preserve_focus.
