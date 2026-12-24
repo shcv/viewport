@@ -9,7 +9,7 @@
 // ── Wire format constants ──────────────────────────────────────────
 
 export const MAGIC = 0x5650; // ASCII 'VP'
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 export enum MessageType {
   DEFINE = 0x01,
@@ -652,8 +652,8 @@ export interface ProtocolBackend {
   /** Encode a high-level message to wire bytes. */
   encode(message: ProtocolMessage): Uint8Array;
 
-  /** Decode wire bytes back to a high-level message. */
-  decode(data: Uint8Array): ProtocolMessage;
+  /** Decode wire bytes back to a high-level message. The type is in the frame's header. */
+  decode(data: Uint8Array, type: MessageType): ProtocolMessage;
 
   /** Encode with frame header for the full wire format. */
   encodeFrame(message: ProtocolMessage, session?: SessionId, seq?: bigint): Uint8Array;
@@ -797,7 +797,7 @@ export interface AppInstance {
  * viewer maintains the render tree, computes layout, and produces
  * output (terminal ANSI, framebuffer, GPU surface, etc.).
  *
- * This is the interface that native Zig/Go/Rust implementations target.
+ * This is the interface that native Zig and Rust implementations target.
  * It extends ViewerBackend with direct-call methods that bypass
  * protocol encoding.
  *

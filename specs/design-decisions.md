@@ -31,19 +31,15 @@ in v2 to add the session ID and sequence number; bytes 0-7 are identical to v1, 
 magic and length at the same offsets for backward-compatible frame scanning.
 
 **Version namespace:** There is a single protocol version, carried in the header
-version byte (currently **2**). The `VIEWPORT_VERSION` env var and the `ENV` message's
+version byte (currently **4**). The `VIEWPORT_VERSION` env var and the `ENV` message's
 `viewport_version` field report this same value. The mandatory baseline is not itself
 negotiated; optional richer behaviors are advertised as capabilities
 (`VIEWPORT_FEATURES` / `ENV` capability fields) that apps use only to decide whether to
 emit optional message types, always degrading gracefully.
 
-**Payload encoding is a separate, now-open decision** — see *Payload encoding* under
-Open Questions. The header, message-type set, tree/patch model, and integer
-property-key scheme are all independent of the payload encoding. (Zero-copy formats
-such as Cap'n Proto and FlatBuffers were rejected early because data crosses trust
-boundaries and messages are small enough that verification cost dominates; msgpack was
-passed over in favor of CBOR during initial implementation. That evaluation is now
-being revisited.)
+**The payload encoding is a separate decision**: Isoform since 2026-12-24, see *Payload encoding* below. (Zero-copy
+formats such as Cap'n Proto and FlatBuffers were rejected early because data crosses trust boundaries and messages are
+small enough that verification cost dominates; msgpack was passed over in favor of CBOR at first.)
 
 ### Session framing: 64-bit session ID + 64-bit sequence number
 
@@ -742,7 +738,7 @@ than character grid diffs. Reconnection gives current state, not replay.
 
 **Decision:** Viewport aims to be a good framework for building applications, and A large desktop application
 is its first real one. For now the application's needs set priorities: app-drawn areas, text editing
-and desktop controls come before Go realignment and further wire-format work. Viewport owns the
+and desktop controls come before further wire-format work. Viewport owns the
 interface around a drawing; the app owns what is drawn. See `app-framework.md`.
 
 **Rationale:** The main risk to the project is that nothing real uses it. The application needs one
@@ -875,13 +871,10 @@ vocabulary — see *Presentation authority* — instead of inventing a parallel 
 states only what differs from its node's own styling; anything it omits falls back to
 the node's own text props.
 
-- **Wire encoding:** `runs` gets its own integer property key (`NodeKey.RUNS = 53`,
-  `src/core/prop-keys.ts`) in the canonical scheme, and rides as an ordinary
-  opaque array-of-objects value in the comparison variants (tree-patch spreads
+- **Wire encoding:** `runs` was one property holding an opaque array of objects. Since 2026-12-24 it is a list of
+  `TextRun` messages in the schema. It stays opaque in the comparison variants (tree-patch spreads
   props verbatim; slot-graph and opcodes pass unknown prop values through
-  unchanged). No per-field integer sub-schema inside a `TextRun` — the same
-  precedent as the existing `border`/`shadow` structured props (opaque past
-  their own top-level key). `PATCH {set: {runs: [...]}}` replaces the array
+  unchanged). `PATCH {set: {runs: [...]}}` replaces the array
   atomically, exactly like any other prop.
 - **Text projection:** a runs-node's projection is its runs' `text` fields
   concatenated; styling drops, the same as any other node's projection is a
@@ -963,13 +956,12 @@ built using the Viewport protocol, not a feature of the viewer.
 > This list is intentionally expanded from earlier drafts, which undercounted the open
 > surface. These are the genuinely unresolved protocol decisions; they will be worked
 > one at a time toward a stable release. (This release milestone is distinct from the
-> wire *version* byte, which is already 2.)
+> wire *version* byte, which is already 4.)
 
-### Payload encoding (reopened)
+### Payload encoding
 
-**Settled 2026-12-24: Isoform, see the end of this section.** CBOR (RFC 8949) is the current
-implementation choice until the switch, selected partly to get a canonical/deterministic wire form
-"for free." In practice CBOR does not reliably provide that:
+**Settled and switched 2026-12-24: Isoform, see the end of this section.** CBOR (RFC 8949) came first, chosen
+partly to get a canonical/deterministic wire form "for free." In practice CBOR does not reliably provide that:
 
 - "Canonical CBOR" is not one thing. RFC 7049 canonical, CTAP2 canonical, and
   RFC 8949 §4.2 core-deterministic disagree — most visibly on map-key ordering
@@ -1019,7 +1011,6 @@ simple length-prefixed fields with integer IDs, budgets for hostile input, recur
 schema shared by all languages. It has C, Zig, Rust, Python and Guile runtimes.
 
 To settle first:
-- Go has no runtime yet. TypeScript has one since 2026-12-24.
 - Patches (one of several kinds) and maps are conventions, so Viewport must check them itself. That
   includes key order, because two orders would give two encodings of one value.
 - App data rows have shapes defined while running. They need generic values or a schema sent by the app.
@@ -1043,9 +1034,7 @@ Compared with CBOR on the 14 golden messages (2026-12-23). All 14 came back unch
 The 24-byte frame header would stay. The embedded viewer does not use an encoding, so the application is not
 blocked by this.
 
-**The element set as an Isoform schema (2026-12-24, an experiment beside CBOR).** `specs/schema/elements.json`
-describes TREE and PATCH, `elements.isf` is the same compiled. Codecs: `src/protocol/variants/isoform/` and
-`zig/isoform/`. The two give the same bytes for the shared test messages, and Isoform's own tool reads and writes
+**The element set as an Isoform schema (2026-12-24, measured beside CBOR before the switch).** The two codecs give the same bytes for the shared test messages, and Isoform's own tool reads and writes
 those bytes unchanged. Its shape differs from the CBOR messages:
 
 - Looks are messages of their own, numbered in the order sent. Elements that look the same name one look. A new
@@ -1085,18 +1074,26 @@ Rejected: Isoform's positioned form for large trees. A tagged list is already on
 already points into the message.
 
 **Decided 2026-12-24: Isoform's tagged form becomes the wire format, with this shape.** Reasons: one schema shared by
-every language and checked by a tool, one valid encoding for each message, and sizes equal to CBOR on large pages. CBOR
-stays the default until the switch is done. Rejected: CBOR in the same shape, which matches the size but neither of the
+every language and checked by a tool, one valid encoding for each message, and sizes equal to CBOR on large pages. Rejected: CBOR in the same shape, which matches the size but neither of the
 other two.
 
-Left to do:
-- Schemas for the other messages. A schema may only hold messages reachable from its top one, so the top will have one
-  field for each message type. The payload is that field's content, since the frame header already has type and length.
-- A generic value for slots and app data: nothing, a boolean, a number, text, a list or a map. Apps may also use schemas
-  of their own (settled 2026-12-23).
-- Passing on fields that a build does not know.
-- An Isoform release to depend on.
-- Go: a runtime for it, or dropping it. Open.
+**Switched 2026-12-24** in TypeScript and Zig, for every message type (protocol version 4; format in protocol.md §1.3).
+Decided while building:
+
+- *Isoform's runtime is copied into the repository* (`tools/vendor-isoform.sh`), at commit `551abbe`, until there is a
+  release to depend on.
+- *One message for generic values.* Whole numbers have one form, and maps keep their order, because it decides which
+  state of a compound value wins. CBOR sorted the keys. Rejected: sorted keys, and a separate message for each kind of
+  cell.
+- *Looks are state of the connection*, so an update that cannot be read makes the receiver wait for a new tree.
+- *Only element properties are kept when unknown* in Zig, since nothing there relays other messages.
+- *The CBOR variants stay* in `src/protocol/variants/`, only to compare sizes in the test harness.
+
+The sizes and times above were measured before the switch. In Zig, decoding now builds the viewer's messages first,
+not its own types directly, and has not been timed again. Optimizing is for later.
+
+**Go was dropped 2026-12-24.** It was still on the first header and could talk to neither of the others. Two languages
+stay in step until the design is stable; then it can be ported once. The old code is in the history at `1146826`.
 
 ### Extensibility & forward-compatibility
 

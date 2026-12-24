@@ -11,7 +11,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { TestHarness } from '../../harness/harness.js';
-import { createTreePatchBackend } from '../../protocol/variants/tree-patch/index.js';
+import { createCanonicalBackend } from '../../protocol/encoding.js';
 import { createNativeViewer, type NativeViewer } from './viewer.js';
 import { encodePng } from './png.js';
 import { counterApp } from '../../test-apps/counter.js';
@@ -40,7 +40,7 @@ function run(
   const viewer = createNativeViewer();
   const harness = new TestHarness({
     app,
-    protocol: createTreePatchBackend(),
+    protocol: createCanonicalBackend(),
     viewer,
     env: { displayWidth: opts.width ?? 800, displayHeight: opts.height ?? 600 },
   });

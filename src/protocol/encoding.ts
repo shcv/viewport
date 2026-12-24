@@ -1,573 +1,697 @@
 /**
- * Canonical Viewport Protocol Encoding.
+ * The wire format: Isoform's tagged form, as `specs/schema/viewport.json`
+ * describes it. See specs/protocol.md §1.3.
  *
- * Evolved from Protocol C (opcode tuples) with these key changes:
- * - CBOR maps use well-defined integer keys (not ad-hoc string abbreviations)
- * - Integer keys are defined in src/core/prop-keys.ts and shared across languages
- * - CBOR encodes small integers (0-23) in 1 byte, making this more compact
- *   than even abbreviated string keys
+ * This file encodes and decodes whatever the schema says. Property names are
+ * the schema's field names. These are shaped differently from our types:
  *
- * Wire format: [opcode, ...args] tuples encoded as CBOR arrays.
- * Property maps use integer keys from the NodeKey/PatchKey/InputKey/EnvKey enums.
+ * - A property that takes two kinds of value has two fields: `background` for
+ *   a color and `backgroundSlot` for a slot, `width` and `widthText`.
+ * - Looks are messages of their own. Elements that look the same share one,
+ *   by its number in the order sent. A tree starts the numbers over.
+ * - Elements are columns: a list of IDs, one of types, and so on.
  *
- * See specs/protocol.md → §1.3 "Canonical encoding" for the opcode table,
- * the EnvKey registry, and the unknown-field passthrough policy this file
- * implements (encoder-hygiene work, specs/roadmap.md §4/§8.2 item 5).
+ * Because of the looks, one backend serves one connection. It may be both ends
+ * of it, since each direction has its own state. If a message cannot be
+ * encoded, nothing has changed.
  */
 
-import { encode, decode } from 'cborg';
 import type {
+  FrameHeader,
+  NodeProps,
+  NodeType,
+  PatchOp,
   ProtocolBackend,
   ProtocolMessage,
-  FrameHeader,
-  VNode,
-  PatchOp,
   SessionId,
-  EnvInfo,
+  SlotValue,
+  VNode,
 } from '../core/types.js';
 import { MessageType, SESSION_NONE } from '../core/types.js';
 import { encodeHeader, decodeHeader, HEADER_SIZE } from '../core/wire.js';
-import {
-  NodeKey,
-  PatchKey,
-  InputKey,
-  SchemaKey,
-  SlotKey,
-  EnvKey,
-  NODE_KEY_TO_PROP,
-  PROP_TO_NODE_KEY,
-  ENV_KEY_TO_FIELD,
-  FIELD_TO_ENV_KEY,
-  STRUCTURAL_PROP_NAMES,
-  unknownPropName,
-  isUnknownPropName,
-  unknownPropKey,
-} from '../core/prop-keys.js';
+import { resolveBudgets } from '../vendor/isoform/errors.js';
+import { TaggedReader, TaggedWriter } from '../vendor/isoform/tagged.js';
+import { decodeVarintU64, zigzagDecode } from '../vendor/isoform/varint.js';
+import { SCHEMA } from './schema.js';
 
-// ── Opcodes ────────────────────────────────────────────────────
-//
-// Payload opcodes are their OWN numbering, collision-free with respect to
-// each other and never leaked from raw MessageType values. Previously the
-// `default` branch of messageToTuple returned `[msg.type, msg]` for any
-// message type without an explicit case — since MessageType.REGION (0x07)
-// equals OP_ENV (7), an encoded REGION silently decoded as ENV. The fix:
-// every message type constructible via ProtocolMessage has an explicit,
-// exhaustive case (enforced by a `never` check in the switch's default),
-// so no raw MessageType value ever reaches the wire as an opcode. REGION/
-// AUDIO/CANVAS have no ProtocolMessage variant yet (see core/types.ts) and
-// so are not encodable at all — add opcodes for them here when they gain one.
-//
-// Opcode → MessageType mapping (for reference; opcodes are NOT MessageType
-// values and must not be compared against them):
-//   OP_SET (0)        → DEFINE   (0x01)
-//   OP_DEL (1)        → reserved (future slot deletion)
-//   OP_PATCH (2)      → PATCH    (0x03)
-//   OP_TREE (3)       → TREE     (0x02)
-//   OP_DATA (4)       → DATA     (0x04)
-//   OP_SCHEMA (5)     → SCHEMA   (0x0a)
-//   OP_INPUT (6)      → INPUT    (0x05, retired; decode tolerance only)
-//   OP_ENV (7)        → ENV      (0x06)
-//   OP_ERROR (8)      → ERROR    (0x0b)
-//   OP_UPDATE (9)     → UPDATE   (0x0c)
-//   OP_SUBSCRIBE (10) → SUBSCRIBE(0x0d)
+/** Larger messages are refused, as are values nested deeper. The same in Zig. */
+const BUDGETS = resolveBudgets({ maxMessageSize: 64 * 2 ** 20 });
+const MAX_DEPTH = 64;
+const MAX_TREE_DEPTH = 256;
 
-const OP_SET    = 0;  // DEFINE(slot, value)
-const OP_DEL    = 1;  // reserved for future slot deletion
-const OP_PATCH  = 2;  // PATCH(ops)
-const OP_TREE   = 3;  // TREE(root)
-const OP_DATA   = 4;  // DATA(schema?, row)
-const OP_SCHEMA = 5;  // SCHEMA(slot, columns)
-const OP_INPUT  = 6;  // INPUT(event) — retired, decode tolerance only
-const OP_ENV    = 7;  // ENV(env)
-const OP_ERROR     = 8;   // ERROR(code, message, slot?, node?)
-const OP_UPDATE    = 9;   // UPDATE([[slot, value, seq, attach?], ...])
-const OP_SUBSCRIBE = 10;  // SUBSCRIBE([[slot, maxRateHz?, debounceMs?, coalesce?, attach?], ...], unsubscribe[])
+// ── The schema ─────────────────────────────────────────────────────
 
-// ── Backend ────────────────────────────────────────────────────
+type Element =
+  | { type: 'fixed'; width: number }
+  | { type: 'bytes'; size_prefix: number }
+  | { type: 'message'; message: string; size_prefix: number };
+
+export interface Schema {
+  messages: {
+    name: string;
+    fields: {
+      id: number;
+      name: string;
+      optional: boolean;
+      bind_type?: number;
+      kind:
+        | { type: 'fixed'; width: number }
+        | { type: 'bytes'; length_encoding: string }
+        | { type: 'message'; message: string; length_encoding: string }
+        | { type: 'list'; element: Element; length_encoding: string };
+      element_packing?: 'varint' | 'zigzag';
+    }[];
+  }[];
+  profile: {
+    enums: Record<string, { variants: Record<string, number> }>;
+    fields: { message: string; field_id: number; enum: string }[];
+  };
+}
+
+// ── Values ─────────────────────────────────────────────────────────
+
+type Bag = Record<string, unknown>;
+
+interface Codec {
+  write(value: unknown, depth: number): Uint8Array;
+  /** Undefined for a name this build does not know. */
+  read(bytes: Uint8Array, depth: number): unknown;
+}
+
+interface Field extends Codec {
+  id: number;
+  name: string;
+  /** The property. Two fields may share one. */
+  prop: string;
+  /** Which values of the property belong in this field, if it is shared. */
+  takes?: 'string' | 'number';
+  optional: boolean;
+  fixed: boolean;
+  hint: number;
+}
+
+const utf8 = new TextEncoder();
+const text = new TextDecoder('utf-8', { fatal: true });
+/** One character for each byte, for looking bytes up. */
+const latin1 = new TextDecoder('latin1');
+const view = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+
+function number(width: number, set: (v: DataView, n: number) => void, get: (v: DataView) => number, fits: (n: number) => boolean): Codec {
+  return {
+    write(value) {
+      if (typeof value !== 'number' || !fits(value)) throw new Error(`${String(value)} does not fit`);
+      const out = new Uint8Array(width);
+      set(view(out), value);
+      return out;
+    },
+    read: (b) => get(view(b)),
+  };
+}
+
+/** The shortest number with the same 32 bits: 1.3, not 1.2999999523162842. */
+function shortest(n: number): number {
+  if (Number.isInteger(n * 256) || !Number.isFinite(n)) return n;
+  for (let digits = 6; digits < 9; digits++) {
+    const short = Number(n.toPrecision(digits));
+    if (Math.fround(short) === n) return short;
+  }
+  return n;
+}
+
+const within = (lo: number, hi: number) => (n: number) => Number.isInteger(n) && n >= lo && n <= hi;
+
+/** By `bind_type`, from Isoform's docs/bindings.md §2.1. */
+const SCALARS: Record<number, Codec> = {
+  1: { write: (v) => Uint8Array.of(v ? 1 : 0), read: (b) => b[0] !== 0 },
+  2: number(1, (v, n) => v.setUint8(0, n), (v) => v.getUint8(0), within(0, 0xff)),
+  3: number(2, (v, n) => v.setUint16(0, n, true), (v) => v.getUint16(0, true), within(0, 0xffff)),
+  4: number(4, (v, n) => v.setUint32(0, n, true), (v) => v.getUint32(0, true), within(0, 0xffffffff)),
+  5: {
+    write(value) {
+      const out = new Uint8Array(8);
+      if (BigInt.asUintN(64, value as bigint) !== value) throw new Error(`${String(value)} does not fit`);
+      view(out).setBigUint64(0, value as bigint, true);
+      return out;
+    },
+    read: (b) => view(b).getBigUint64(0, true),
+  },
+  8: number(4, (v, n) => v.setInt32(0, n, true), (v) => v.getInt32(0, true), within(-0x80000000, 0x7fffffff)),
+  10: number(4, (v, n) => v.setFloat32(0, n, true), (v) => shortest(v.getFloat32(0, true)), Number.isFinite),
+  11: number(8, (v, n) => v.setFloat64(0, n, true), (v) => v.getFloat64(0, true), () => true),
+  0: { write: (v) => v as Uint8Array, read: (b) => b.slice() },
+  12: { write: (v) => utf8.encode(v as string), read: (b) => text.decode(b) },
+};
+
+/** Bytes being written, for lists of many small items. */
+class Bytes {
+  private bytes = new Uint8Array(64);
+  length = 0;
+
+  private room(n: number) {
+    if (this.length + n <= this.bytes.length) return;
+    const bigger = new Uint8Array(Math.max(this.length + n, this.bytes.length * 2));
+    bigger.set(this.bytes);
+    this.bytes = bigger;
+  }
+
+  byte(n: number) {
+    this.room(1);
+    this.bytes[this.length++] = n;
+  }
+
+  /** Of 32 bits. */
+  varint(n: number) {
+    if (n !== n >>> 0) throw new Error(`${n} does not fit`);
+    this.room(5);
+    for (; n > 0x7f; n >>>= 7) this.bytes[this.length++] = (n & 0x7f) | 0x80;
+    this.bytes[this.length++] = n;
+  }
+
+  add(part: Uint8Array) {
+    this.room(part.length);
+    this.bytes.set(part, this.length);
+    this.length += part.length;
+  }
+
+  finish(): Uint8Array {
+    return this.bytes.subarray(0, this.length);
+  }
+}
+
+/** A varint below 2^32 in the fewest bytes, and where it ends. */
+function varint(bytes: Uint8Array, at: number): [value: number, end: number] {
+  let n = 0;
+  for (let i = 0; i < 5 && at < bytes.length; i++) {
+    const b = bytes[at++];
+    n += (b & 0x7f) * 2 ** (7 * i);
+    if (b > 0x7f) continue;
+    if ((b === 0 && i > 0) || n > 0xffffffff) break;
+    return [n, at];
+  }
+  throw new Error('damaged number');
+}
+
+const wide = (n: bigint) => {
+  if (n < -(2n ** 63n)) throw new Error(`${n} does not fit`);
+  return n;
+};
+
+/** As a number if it is exact. */
+const narrow = (n: bigint) => (n >= -MAX_SAFE && n <= MAX_SAFE ? Number(n) : n);
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+/** A list of one signed integer of 64 bits, which is written elsewhere. */
+const INTEGER: Codec = {
+  write: () => {
+    throw new Error('unreachable');
+  },
+  read(bytes) {
+    const { value, next } = decodeVarintU64(bytes, 0, bytes.length);
+    if (next !== bytes.length) throw new Error('not one number');
+    return narrow(BigInt.asIntN(64, zigzagDecode(value, 8)));
+  },
+};
+
+/** 32-bit numbers. Zigzag puts small negative ones, modulo 2^32, among the small. */
+function numbers(zigzag: boolean): Codec {
+  return {
+    write(value) {
+      const out = new Bytes();
+      for (const n of value as number[]) out.varint(zigzag ? ((n << 1) ^ (n >> 31)) >>> 0 : n);
+      return out.finish();
+    },
+    read(bytes) {
+      const out: number[] = [];
+      for (let at = 0, n; at < bytes.length; ) {
+        [n, at] = varint(bytes, at);
+        out.push(zigzag ? ((n >>> 1) ^ -(n & 1)) >>> 0 : n);
+      }
+      return out;
+    },
+  };
+}
+
+function join(parts: Uint8Array[], packed: boolean): Uint8Array {
+  const out = new Bytes();
+  for (const p of parts) {
+    if (packed) out.varint(p.length);
+    else if (p.length > 0xff) throw new Error('list item too long');
+    else out.byte(p.length);
+    out.add(p);
+  }
+  return out.finish();
+}
+
+function split(bytes: Uint8Array, packed: boolean): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (let at = 0, size; at < bytes.length; ) {
+    [size, at] = packed ? varint(bytes, at) : [bytes[at], at + 1];
+    if (size > bytes.length - at) throw new Error('damaged list');
+    out.push(bytes.subarray(at, (at += size)));
+  }
+  return out;
+}
+
+/** A field that this build does not know, or whose value it does not know, is
+ * kept as a property with this name, to be passed on as it came. */
+const unknownName = (message: string, id: number) => `$unknown:${message}:${id}`;
+
+/** The schema's messages as encoders and decoders of plain objects. */
+class Messages {
+  private readonly fields = new Map<string, Field[]>();
+
+  constructor(schema: Schema) {
+    for (const m of schema.messages) {
+      const names = new Set(m.fields.map((f) => f.name));
+      this.fields.set(
+        m.name,
+        m.fields.map((f): Field => {
+          const rule = schema.profile.fields.find((r) => r.message === m.name && r.field_id === f.id);
+          const { kind } = f;
+          let codec: Codec;
+          if (kind.type === 'message') codec = this.message(kind.message);
+          else if (kind.type === 'list') codec = this.list(kind.element, f, rule && this.names(schema.profile.enums[rule.enum].variants));
+          else if (rule) codec = this.names(schema.profile.enums[rule.enum].variants);
+          else codec = SCALARS[f.bind_type ?? 0];
+          const short = f.name.replace(/(Slot|Text)$/, '');
+          const second = short !== f.name && names.has(short);
+          const shared = second || names.has(f.name + 'Slot') || names.has(f.name + 'Text');
+          const isText = kind.type === 'bytes' || rule !== undefined;
+          return {
+            ...codec,
+            id: f.id,
+            name: f.name,
+            prop: second ? short : f.name,
+            takes: shared ? (isText ? 'string' : 'number') : undefined,
+            optional: f.optional,
+            fixed: kind.type === 'fixed',
+            hint: kind.type === 'fixed' ? Math.log2(kind.width) : 4,
+          };
+        }),
+      );
+    }
+  }
+
+  private names(variants: Record<string, number>): Codec {
+    const byValue = new Map(Object.entries(variants).map(([k, v]) => [v, k]));
+    return {
+      write(value) {
+        const n = variants[value as string];
+        if (n === undefined) throw new Error(`no such name: ${String(value)}`);
+        return Uint8Array.of(n);
+      },
+      read: (b) => byValue.get(b[0]),
+    };
+  }
+
+  private message(name: string): Codec {
+    if (name === 'Value') return { write: (v, depth) => this.encodeValue(v, depth + 1), read: (b, depth) => this.decodeValue(b, depth + 1) };
+    if (name === 'Rule') {
+      // The source is one of four fields.
+      return {
+        write: (v, depth) => {
+          const { source, ...rest } = v as Bag;
+          return this.encode(name, { ...rest, ...(source as Bag) }, depth);
+        },
+        read: (b, depth) => {
+          const { axis, bound, scale, add, ...source } = this.decode(name, b, depth);
+          return { axis, bound, source, scale, add };
+        },
+      };
+    }
+    return {
+      write: (v, depth) => (v instanceof Uint8Array ? v : this.encode(name, v as Bag, depth)),
+      read: (b, depth) => this.decode(name, b, depth),
+    };
+  }
+
+  /** Data of any shape. */
+  private encodeValue(v: unknown, depth: number): Uint8Array {
+    if (depth > MAX_DEPTH) throw new Error('value nested too deep');
+    if (v === null || v === undefined) return new Uint8Array(0);
+    if (typeof v === 'boolean') return this.encode('Value', { flag: v }, depth);
+    if (typeof v === 'string') return this.encode('Value', { text: v }, depth);
+    if (typeof v === 'bigint' || Number.isSafeInteger(v)) {
+      const n = BigInt(v as number | bigint);
+      if (n >= 2n ** 63n) return this.encode('Value', { unsigned: n }, depth);
+      return new TaggedWriter().beginList(2).itemZigZag(BigInt.asUintN(64, wide(n)), 8).endList().finish();
+    }
+    if (typeof v === 'number') return this.encode('Value', { number: v }, depth);
+    if (v instanceof Uint8Array) return this.encode('Value', { bytes: v }, depth);
+    if (Array.isArray(v)) return this.encode('Value', { list: v }, depth);
+    if (typeof v !== 'object') throw new Error(`a ${typeof v} cannot be sent`);
+    const map = Object.entries(v).filter(([, value]) => value !== undefined).map(([key, value]) => ({ key, value }));
+    return this.encode('Value', { map }, depth);
+  }
+
+  private decodeValue(bytes: Uint8Array, depth: number): unknown {
+    if (depth > MAX_DEPTH) throw new Error('value nested too deep');
+    if (!bytes.length) return null;
+    const [[kind, value], ...more] = Object.entries(this.decode('Value', bytes, depth));
+    if (more.length || kind.startsWith('$')) throw new Error('not one value');
+    if (kind === 'number' && Number.isSafeInteger(value)) throw new Error('a whole number must be an integer');
+    if (kind !== 'map') return value;
+    const out: Bag = {};
+    for (const entry of value as { key: string; value: unknown }[]) {
+      if (Object.hasOwn(out, entry.key)) throw new Error('key given twice');
+      // Not by assigning, which "__proto__" would subvert.
+      Object.defineProperty(out, entry.key, { value: entry.value, enumerable: true, configurable: true, writable: true });
+    }
+    return out;
+  }
+
+  private list(element: Element, f: Schema['messages'][0]['fields'][0], names?: Codec): Codec {
+    if (element.type === 'fixed') {
+      if (f.element_packing) return element.width === 8 ? INTEGER : numbers(f.element_packing === 'zigzag');
+      const one = names ?? SCALARS[f.bind_type!];
+      const { width } = element;
+      const read = (b: Uint8Array) => {
+        if (b.length % width) throw new Error('damaged list');
+        return Array.from({ length: b.length / width }, (_, i) => one.read(b.subarray(i * width, (i + 1) * width), 0));
+      };
+      const write = (all: unknown[]) => {
+        const out = new Bytes();
+        for (const x of all) out.add(one.write(x, 0));
+        return out.finish();
+      };
+      if (names) return { write: (v) => write(v as unknown[]), read };
+      // Sizes of sides, where a single number means all of them.
+      return {
+        write: (v) => write(Array.isArray(v) ? v : [v]),
+        read: (b) => {
+          const all = read(b);
+          return all.length === 1 ? all[0] : all;
+        },
+      };
+    }
+    const one = element.type === 'message' ? this.message(element.message) : SCALARS[f.bind_type!];
+    const packed = f.element_packing === 'varint';
+    if (!packed && element.size_prefix !== 1) throw new Error(`${f.name}: sizes must be varints or one byte`);
+    return {
+      write: (v, depth) => join((v as unknown[]).map((x) => one.write(x, depth)), packed),
+      read: (b, depth) => split(b, packed).map((x) => one.read(x, depth)),
+    };
+  }
+
+  /** Properties that have no field in the message are ignored. A message inside it may be encoded already. */
+  encode(name: string, value: Bag, depth = 0): Uint8Array {
+    const known = this.fields.get(name)!;
+    const passed = Object.keys(value).filter((k) => k.startsWith(`$unknown:${name}:`)).map((k) => ({ id: Number(k.slice(k.lastIndexOf(':') + 1)), k }));
+    passed.sort((a, b) => a.id - b.id);
+    const w = new TaggedWriter();
+    const pass = (until: number) => {
+      while (passed.length && passed[0].id < until) {
+        const { id, k } = passed.shift()!;
+        w.rawRecord(id, value[k] as Uint8Array);
+      }
+    };
+    for (const f of known) {
+      const v = value[f.prop];
+      if (v === undefined || (f.takes && typeof v !== f.takes)) {
+        if (!f.optional) throw new Error(`${name}.${f.name} is missing`);
+        continue;
+      }
+      if (passed.length) {
+        pass(f.id);
+        // A value it did not know has been replaced.
+        if (passed[0]?.id === f.id) passed.shift();
+      }
+      const bytes = f.write(v, depth);
+      if (f.fixed) w.fixed(f.id, bytes);
+      else w.blob(f.id, 0, bytes);
+    }
+    pass(Infinity);
+    return w.finish();
+  }
+
+  decode(name: string, bytes: Uint8Array, depth = 0): Bag {
+    const out: Bag = {};
+    const r = new TaggedReader(bytes, BUDGETS);
+    const fields = this.fields.get(name)!;
+    let i = 0;
+    const skip = (until: number) => {
+      for (; i < fields.length && fields[i].id < until; i++) {
+        if (!fields[i].optional) throw new Error(`${name}.${fields[i].name} is missing`);
+      }
+    };
+    for (let rec = r.next(); rec; rec = r.next()) {
+      skip(rec.id);
+      const f = fields[i];
+      let v: unknown;
+      if (f?.id === rec.id) {
+        i++;
+        if (f.hint !== rec.hint) throw new Error(`${name}.${f.name} has the wrong form`);
+        v = f.read(rec.payload, depth);
+        if (v !== undefined) {
+          out[f.prop] = v;
+          continue;
+        }
+        if (!f.optional) throw new Error(`${name}.${f.name} has a value not known here`);
+      }
+      out[unknownName(name, rec.id)] = rec.raw;
+    }
+    skip(Infinity);
+    return out;
+  }
+}
+
+// ── Messages ───────────────────────────────────────────────────────
+
+const messages = new Messages(SCHEMA);
+/** The message that is the content of each type. */
+const CONTENT = new Map(SCHEMA.messages.find((m) => m.name === 'Message')!.fields.map((f) => [f.id, (f.kind as { message: string }).message]));
+/** Undefined if it would be empty, for leaving out. */
+const some = <T extends { length: number }>(list: T | undefined) => (list?.length ? list : undefined);
 
 export class CanonicalBackend implements ProtocolBackend {
   readonly name = 'Canonical Encoding';
   readonly variant = 'canonical';
+  /** Numbers of the looks sent, from 1, by their bytes. */
+  private sent = new Map<string, number>();
+  private received: Bag[] = [];
+  /** An update could not be read, so looks may be missing until the next tree. */
+  private needsTree = false;
 
   encode(message: ProtocolMessage): Uint8Array {
-    const tuple = this.messageToTuple(message);
-    return encode(tuple) as Uint8Array;
+    if (message.type === MessageType.TREE || message.type === MessageType.PATCH) return this.encodeElements(message);
+    const name = CONTENT.get(message.type);
+    if (!name) throw new Error(`Canonical encoder: unhandled message type ${(message as ProtocolMessage).type}`);
+    return messages.encode(name, toContent(message));
   }
 
-  decode(data: Uint8Array): ProtocolMessage {
-    // useMaps: true makes cborg decode CBOR maps as JavaScript Map objects,
-    // which is required to support integer keys on the wire. This produces
-    // a graph with Maps at every level (nested props, dict rows, nested
-    // slot values, ENV, ...); tupleToMessage works entirely against plain
-    // objects, so the whole graph is normalized once, up front, rather than
-    // patched per-prop at each call site (the previous per-field
-    // `mapsToObjects` calls on `runs`/UPDATE were symptoms of this).
-    const raw = decode(data, { useMaps: true });
-    const tuple = deepMapsToObjects(raw) as unknown[];
-    return this.tupleToMessage(tuple);
+  private encodeElements(message: ProtocolMessage & { type: MessageType.TREE | MessageType.PATCH }): Uint8Array {
+    const sent = message.type === MessageType.TREE ? new Map<string, number>() : this.sent;
+    const added: string[] = [];
+    const looks: Uint8Array[] = [];
+    const ids: number[] = [];
+    const types: NodeType[] = [];
+    const shown: number[] = [];
+    const children: number[] = [];
+    const own: Uint8Array[] = [];
+    /** The ID after the last one. */
+    let expected = 0;
+    const add = (node: VNode, depth: number) => {
+      if (depth > MAX_TREE_DEPTH) throw new Error('tree nested too deep');
+      const look = messages.encode('Look', node.props);
+      let number = 0;
+      if (look.length) {
+        const key = latin1.decode(look);
+        number = sent.get(key) ?? 0;
+        if (!number) {
+          number = sent.size + 1;
+          sent.set(key, number);
+          added.push(key);
+          looks.push(look);
+        }
+      }
+      if (node.id !== node.id >>> 0) throw new Error(`${node.id} is not an ID`);
+      ids.push((node.id - expected) >>> 0);
+      expected = node.id + 1;
+      types.push(node.type);
+      shown.push(number);
+      children.push(node.children?.length ?? 0);
+      const { textAlt: _, ...props } = node.props;
+      own.push(messages.encode('Own', node.textAlt === undefined ? props : { ...props, textAlt: node.textAlt }));
+      node.children?.forEach((child) => add(child, depth + 1));
+    };
+    try {
+      let changes: Uint8Array[] = [];
+      if (message.type === MessageType.TREE) add(message.root, 1);
+      else {
+        changes = message.ops.map((op) => {
+          if (op.childrenInsert) add(op.childrenInsert.node, 1);
+          if (op.replace) add(op.replace, 1);
+          return messages.encode('Change', {
+            target: op.target,
+            look: op.set && some(messages.encode('Look', op.set)),
+            own: op.set && some(messages.encode('Own', op.set)),
+            insert: op.childrenInsert?.index,
+            removeChild: op.childrenRemove?.index,
+            moveFrom: op.childrenMove?.from,
+            moveTo: op.childrenMove?.to,
+            remove: op.remove || undefined,
+            replace: op.replace ? true : undefined,
+            transition: op.transition,
+          });
+        });
+      }
+      const out = messages.encode('Elements', {
+        looks: some(looks), ids: some(ids), types: some(types), shown: some(shown), children: some(children), own: some(own), changes: some(changes),
+      });
+      this.sent = sent;
+      return out;
+    } catch (error) {
+      for (const key of added) sent.delete(key);
+      throw error;
+    }
+  }
+
+  decode(data: Uint8Array, type: MessageType): ProtocolMessage {
+    if (type === MessageType.TREE || type === MessageType.PATCH) return this.decodeElements(type, data);
+    const name = CONTENT.get(type);
+    if (!name) throw new Error(`unknown message type ${type}`);
+    return fromContent(type, messages.decode(name, data));
+  }
+
+  private decodeElements(type: MessageType, bytes: Uint8Array): ProtocolMessage {
+    if (this.needsTree && type === MessageType.PATCH) throw new Error('an earlier update could not be read, so a new tree is needed');
+    this.needsTree = true;
+    const update = messages.decode('Elements', bytes);
+    if (type === MessageType.TREE) this.received = [];
+    this.received.push(...((update.looks as Bag[] | undefined) ?? []));
+    const column = <T>(name: string) => (update[name] as T[] | undefined) ?? [];
+    const [ids, types, shown, children, own] = [
+      column<number>('ids'), column<NodeType | undefined>('types'), column<number>('shown'), column<number>('children'), column<Bag>('own'),
+    ];
+    if ([types, shown, children, own].some((c) => c.length !== ids.length)) throw new Error('columns of different lengths');
+    let next = 0;
+    let expected = 0;
+    /** The next element and all that is in it. */
+    const take = (): VNode => {
+      const open: { node: VNode; left: number }[] = [];
+      for (;;) {
+        if (next === ids.length) throw new Error('an element is missing');
+        const look = shown[next] ? this.received[shown[next] - 1] : {};
+        if (!look) throw new Error(`look ${shown[next] - 1} was not sent`);
+        const type = types[next];
+        if (!type) throw new Error('unknown type of element');
+        const { textAlt, ...rest } = own[next];
+        const node: VNode = { id: (ids[next] + expected) >>> 0, type, props: { ...look, ...rest } };
+        expected = node.id + 1;
+        if (textAlt !== undefined) node.textAlt = textAlt as string;
+        const parent = open.at(-1);
+        if (parent) {
+          (parent.node.children ??= []).push(node);
+          parent.left--;
+        }
+        if (open.length === MAX_TREE_DEPTH) throw new Error('tree nested too deep');
+        open.push({ node, left: children[next++] });
+        while (open.at(-1)?.left === 0) if (open.length === 1) return open[0].node; else open.pop();
+      }
+    };
+    let message: ProtocolMessage;
+    if (type === MessageType.TREE) message = { type, root: take() };
+    else {
+      const ops = ((update.changes as Bag[] | undefined) ?? []).map((c): PatchOp => {
+        const op: PatchOp = { target: c.target as number };
+        if (c.look || c.own) op.set = { ...(c.look as NodeProps), ...(c.own as NodeProps) };
+        if (c.insert !== undefined) op.childrenInsert = { index: c.insert as number, node: take() };
+        if (c.removeChild !== undefined) op.childrenRemove = { index: c.removeChild as number };
+        if ((c.moveFrom === undefined) !== (c.moveTo === undefined)) throw new Error('a move needs both places');
+        if (c.moveFrom !== undefined) op.childrenMove = { from: c.moveFrom as number, to: c.moveTo as number };
+        if (c.remove) op.remove = true;
+        if (c.replace) op.replace = take();
+        if (c.transition !== undefined) op.transition = c.transition as number;
+        return op;
+      });
+      message = { type: MessageType.PATCH, ops };
+    }
+    if (next !== ids.length) throw new Error('elements without a place');
+    this.needsTree = false;
+    return message;
   }
 
   encodeFrame(message: ProtocolMessage, session: SessionId = SESSION_NONE, seq: bigint = 0n): Uint8Array {
     const payload = this.encode(message);
-    const header = encodeHeader(message.type, payload.length, session, seq);
-    const frame = new Uint8Array(HEADER_SIZE + payload.length);
-    frame.set(header, 0);
-    frame.set(payload, HEADER_SIZE);
-    return frame;
+    const out = new Bytes();
+    out.add(encodeHeader(message.type, payload.length, session, seq));
+    out.add(payload);
+    return out.finish();
   }
 
   decodeFrame(data: Uint8Array): { header: FrameHeader; message: ProtocolMessage } {
     const header = decodeHeader(data);
     if (!header) throw new Error('Invalid frame: bad magic bytes');
-    const payload = data.slice(HEADER_SIZE, HEADER_SIZE + header.length);
-    const message = this.decode(payload);
-    return { header, message };
-  }
-
-  // ── Encode helpers ──────────────────────────────────────────
-
-  private messageToTuple(msg: ProtocolMessage): unknown[] {
-    switch (msg.type) {
-      case MessageType.DEFINE:
-        return [OP_SET, msg.slot, this.encodeSlotValue(msg.value as Record<string, unknown>)];
-
-      case MessageType.TREE:
-        return [OP_TREE, this.encodeNode(msg.root)];
-
-      case MessageType.PATCH:
-        return [OP_PATCH, msg.ops.map((op) => this.encodePatchOp(op))];
-
-      case MessageType.DATA:
-        return [OP_DATA, msg.schema ?? null, msg.row];
-
-      case MessageType.SCHEMA:
-        return [OP_SCHEMA, msg.slot, msg.columns.map((c) => this.encodeSchemaColumn(c as Record<string, unknown>))];
-
-      case MessageType.INPUT:
-        return [OP_INPUT, this.encodeInputEvent(msg.event as Record<string, unknown>)];
-
-      case MessageType.ENV:
-        return [OP_ENV, this.encodeEnv(msg.env)];
-
-      case MessageType.ERROR:
-        return [OP_ERROR, msg.code, msg.message, msg.slot ?? null, msg.node ?? null];
-
-      case MessageType.UPDATE:
-        return [OP_UPDATE, msg.updates.map((u) => [u.slot, u.value, u.seq, u.attach ?? null])];
-
-      case MessageType.SUBSCRIBE:
-        return [
-          OP_SUBSCRIBE,
-          msg.subscriptions.map((s) => [
-            s.slot,
-            s.maxRateHz ?? null,
-            s.debounceMs ?? null,
-            s.coalesce ?? null,
-            s.attach ?? null,
-          ]),
-          msg.unsubscribe ?? [],
-        ];
-
-      default: {
-        // Exhaustiveness check: every ProtocolMessage variant must have an
-        // explicit case above. If this fires, TypeScript will also flag the
-        // `never` mismatch at compile time — this throw is the runtime
-        // backstop (e.g. a malformed object bypassing the type system).
-        // REGION/AUDIO/CANVAS are not yet ProtocolMessage variants (see
-        // core/types.ts), so they cannot reach this branch today; this is
-        // intentionally NOT a silent passthrough of msg.type, since that
-        // was the root cause of the REGION/ENV opcode collision.
-        const exhaustive: never = msg;
-        throw new Error(`Canonical encoder: unhandled message type ${(exhaustive as ProtocolMessage).type}`);
-      }
-    }
-  }
-
-  private encodeNode(node: VNode): Map<number, unknown> {
-    const m = new Map<number, unknown>();
-    m.set(NodeKey.ID, node.id);
-    m.set(NodeKey.TYPE, node.type);
-
-    for (const [key, value] of Object.entries(node.props)) {
-      if (value === undefined) continue;
-      if (STRUCTURAL_PROP_NAMES.has(key)) continue; // never encodable as a prop (see prop-keys.ts)
-      if (isUnknownPropName(key)) {
-        m.set(unknownPropKey(key), value); // passthrough: re-emit at its original integer key
-        continue;
-      }
-      const intKey = PROP_TO_NODE_KEY[key];
-      if (intKey !== undefined) {
-        m.set(intKey, value);
-      }
-      // Unrecognized *string* props (no NodeKey registered) are dropped by
-      // design — see prop-keys.ts's unknown-field passthrough comment.
-    }
-
-    if (node.children && node.children.length > 0) {
-      m.set(NodeKey.CHILDREN, node.children.map((c) => this.encodeNode(c)));
-    }
-
-    if (node.textAlt !== undefined) {
-      m.set(NodeKey.TEXT_ALT, node.textAlt);
-    }
-
-    return m;
-  }
-
-  private encodePatchOp(op: PatchOp): Map<number, unknown> {
-    const m = new Map<number, unknown>();
-    m.set(PatchKey.TARGET, op.target);
-
-    if (op.set) {
-      const setMap = new Map<number, unknown>();
-      for (const [key, value] of Object.entries(op.set)) {
-        if (value === undefined) continue;
-        if (STRUCTURAL_PROP_NAMES.has(key)) continue;
-        if (isUnknownPropName(key)) {
-          setMap.set(unknownPropKey(key), value);
-          continue;
-        }
-        const intKey = PROP_TO_NODE_KEY[key];
-        if (intKey !== undefined) {
-          setMap.set(intKey, value);
-        }
-      }
-      m.set(PatchKey.SET, setMap);
-    }
-
-    if (op.remove) m.set(PatchKey.REMOVE, true);
-    if (op.replace) m.set(PatchKey.REPLACE, this.encodeNode(op.replace));
-
-    if (op.childrenInsert) {
-      const ci = new Map<number, unknown>();
-      ci.set(PatchKey.INDEX, op.childrenInsert.index);
-      ci.set(PatchKey.NODE, this.encodeNode(op.childrenInsert.node));
-      m.set(PatchKey.CHILDREN_INSERT, ci);
-    }
-
-    if (op.childrenRemove) {
-      const cr = new Map<number, unknown>();
-      cr.set(PatchKey.INDEX, op.childrenRemove.index);
-      m.set(PatchKey.CHILDREN_REMOVE, cr);
-    }
-
-    if (op.childrenMove) {
-      const cm = new Map<number, unknown>();
-      cm.set(PatchKey.FROM, op.childrenMove.from);
-      cm.set(PatchKey.TO, op.childrenMove.to);
-      m.set(PatchKey.CHILDREN_MOVE, cm);
-    }
-
-    if (op.transition) m.set(PatchKey.TRANSITION, op.transition);
-
-    return m;
-  }
-
-  private encodeInputEvent(event: Record<string, unknown>): Map<number, unknown> {
-    const m = new Map<number, unknown>();
-    if (event.target !== undefined) m.set(InputKey.TARGET, event.target);
-    if (event.kind !== undefined) m.set(InputKey.KIND, event.kind);
-    if (event.key !== undefined) m.set(InputKey.KEY, event.key);
-    if (event.value !== undefined) m.set(InputKey.VALUE, event.value);
-    if (event.x !== undefined) m.set(InputKey.X, event.x);
-    if (event.y !== undefined) m.set(InputKey.Y, event.y);
-    if (event.button !== undefined) m.set(InputKey.BUTTON, event.button);
-    if (event.action !== undefined) m.set(InputKey.ACTION, event.action);
-    if (event.scrollTop !== undefined) m.set(InputKey.SCROLL_TOP, event.scrollTop);
-    if (event.scrollLeft !== undefined) m.set(InputKey.SCROLL_LEFT, event.scrollLeft);
-    return m;
-  }
-
-  private encodeSchemaColumn(col: Record<string, unknown>): Map<number, unknown> {
-    const m = new Map<number, unknown>();
-    if (col.id !== undefined) m.set(SchemaKey.ID, col.id);
-    if (col.name !== undefined) m.set(SchemaKey.NAME, col.name);
-    if (col.type !== undefined) m.set(SchemaKey.TYPE, col.type);
-    if (col.unit !== undefined) m.set(SchemaKey.UNIT, col.unit);
-    if (col.format !== undefined) m.set(SchemaKey.FORMAT, col.format);
-    return m;
-  }
-
-  private encodeSlotValue(val: Record<string, unknown>): Map<number | string, unknown> {
-    // Slot values have a `kind` field that gets integer key 0.
-    // All other fields keep their string keys (open-ended), at every
-    // nesting depth — a CellValue's compound `states` map or an
-    // expression's nested args are encoded as-is and normalized back on
-    // decode by the same deep Map→object pass as everything else.
-    const m = new Map<number | string, unknown>();
-    for (const [key, value] of Object.entries(val)) {
-      if (value === undefined) continue;
-      if (key === 'kind') {
-        m.set(SlotKey.KIND, value);
-      } else {
-        m.set(key, value);
-      }
-    }
-    return m;
-  }
-
-  private encodeEnv(env: EnvInfo): Map<number, unknown> {
-    const m = new Map<number, unknown>();
-    for (const [field, value] of Object.entries(env)) {
-      if (value === undefined) continue;
-      const intKey = FIELD_TO_ENV_KEY[field];
-      if (intKey !== undefined) {
-        m.set(intKey, value);
-      }
-      // Unrecognized EnvInfo fields (shouldn't occur — EnvKey covers every
-      // field in core/types.ts) are dropped by the same policy as node props.
-    }
-    return m;
-  }
-
-  // ── Decode helpers ──────────────────────────────────────────
-
-  private tupleToMessage(tuple: unknown[]): ProtocolMessage {
-    const op = tuple[0] as number;
-
-    switch (op) {
-      case OP_SET:
-        return {
-          type: MessageType.DEFINE,
-          slot: tuple[1] as number,
-          value: this.decodeSlotValue(tuple[2] as Record<string, unknown>),
-        };
-
-      case OP_TREE:
-        return {
-          type: MessageType.TREE,
-          root: this.decodeNode(tuple[1] as Record<string, unknown>),
-        };
-
-      case OP_PATCH:
-        return {
-          type: MessageType.PATCH,
-          ops: (tuple[1] as unknown[]).map((o) => this.decodePatchOp(o as Record<string, unknown>)),
-        };
-
-      case OP_DATA:
-        return {
-          type: MessageType.DATA,
-          ...(tuple[1] !== null ? { schema: tuple[1] as number } : {}),
-          row: tuple[2] as unknown[],
-        };
-
-      case OP_SCHEMA:
-        return {
-          type: MessageType.SCHEMA,
-          slot: tuple[1] as number,
-          columns: (tuple[2] as unknown[]).map((c) => this.decodeSchemaColumn(c as Record<string, unknown>)) as any,
-        };
-
-      case OP_INPUT:
-        return {
-          type: MessageType.INPUT,
-          event: this.decodeInputEvent(tuple[1] as Record<string, unknown>) as any,
-        };
-
-      case OP_ENV:
-        return {
-          type: MessageType.ENV,
-          env: this.decodeEnv(tuple[1] as Record<string, unknown>),
-        };
-
-      case OP_ERROR:
-        return {
-          type: MessageType.ERROR,
-          code: tuple[1] as string,
-          message: tuple[2] as string,
-          ...(tuple[3] !== null ? { slot: tuple[3] as number } : {}),
-          ...(tuple[4] !== null ? { node: tuple[4] as number } : {}),
-        };
-
-      case OP_UPDATE:
-        return {
-          type: MessageType.UPDATE,
-          updates: (tuple[1] as [number, unknown, number, unknown][]).map(
-            ([slot, value, seq, attach]) => ({
-              slot,
-              value,
-              seq,
-              ...(attach != null ? { attach: attach as Record<number, unknown> } : {}),
-            }),
-          ),
-        };
-
-      case OP_SUBSCRIBE: {
-        const unsubscribe = tuple[2] as number[];
-        type SubTuple = [number, number | null, number | null, string | null, number[] | null];
-        return {
-          type: MessageType.SUBSCRIBE,
-          subscriptions: (tuple[1] as SubTuple[]).map(
-            ([slot, maxRateHz, debounceMs, coalesce, attach]) => ({
-              slot,
-              ...(maxRateHz != null ? { maxRateHz } : {}),
-              ...(debounceMs != null ? { debounceMs } : {}),
-              ...(coalesce != null ? { coalesce: coalesce as 'latest' | 'batch' } : {}),
-              ...(attach != null ? { attach } : {}),
-            }),
-          ),
-          ...(unsubscribe.length > 0 ? { unsubscribe } : {}),
-        };
-      }
-
-      default:
-        throw new Error(`Unknown opcode: ${op}`);
-    }
-  }
-
-  private decodeNode(m: Record<string, unknown>): VNode {
-    const id = m[NodeKey.ID] as number;
-    const type = m[NodeKey.TYPE] as string;
-    const textAlt = m[NodeKey.TEXT_ALT] as string | undefined;
-    const childrenRaw = m[NodeKey.CHILDREN] as Record<string, unknown>[] | undefined;
-
-    const props: Record<string, unknown> = {};
-    for (const [keyStr, value] of Object.entries(m)) {
-      const key = Number(keyStr);
-      if (key === NodeKey.ID || key === NodeKey.TYPE || key === NodeKey.CHILDREN || key === NodeKey.TEXT_ALT) continue;
-      const propName = NODE_KEY_TO_PROP[key];
-      if (propName) {
-        props[propName] = value;
-      } else {
-        // Unknown-field passthrough: keep it, reversibly, under a reserved
-        // name so a decode→re-encode round trip reproduces it exactly.
-        props[unknownPropName(key)] = value;
-      }
-    }
-
-    const node: VNode = { id, type: type as any, props };
-    if (childrenRaw) {
-      node.children = childrenRaw.map((c) => this.decodeNode(c));
-    }
-    if (textAlt !== undefined) {
-      node.textAlt = textAlt;
-    }
-    return node;
-  }
-
-  private decodePatchOp(m: Record<string, unknown>): PatchOp {
-    const op: PatchOp = { target: m[PatchKey.TARGET] as number };
-
-    const setMap = m[PatchKey.SET] as Record<string, unknown> | undefined;
-    if (setMap) {
-      const set: Record<string, unknown> = {};
-      for (const [keyStr, value] of Object.entries(setMap)) {
-        const key = Number(keyStr);
-        const propName = NODE_KEY_TO_PROP[key];
-        set[propName ?? unknownPropName(key)] = value;
-      }
-      op.set = set;
-    }
-
-    if (m[PatchKey.REMOVE]) op.remove = true;
-
-    const replaceMap = m[PatchKey.REPLACE] as Record<string, unknown> | undefined;
-    if (replaceMap) op.replace = this.decodeNode(replaceMap);
-
-    const ciMap = m[PatchKey.CHILDREN_INSERT] as Record<string, unknown> | undefined;
-    if (ciMap) {
-      op.childrenInsert = {
-        index: ciMap[PatchKey.INDEX] as number,
-        node: this.decodeNode(ciMap[PatchKey.NODE] as Record<string, unknown>),
-      };
-    }
-
-    const crMap = m[PatchKey.CHILDREN_REMOVE] as Record<string, unknown> | undefined;
-    if (crMap) {
-      op.childrenRemove = { index: crMap[PatchKey.INDEX] as number };
-    }
-
-    const cmMap = m[PatchKey.CHILDREN_MOVE] as Record<string, unknown> | undefined;
-    if (cmMap) {
-      op.childrenMove = {
-        from: cmMap[PatchKey.FROM] as number,
-        to: cmMap[PatchKey.TO] as number,
-      };
-    }
-
-    const transition = m[PatchKey.TRANSITION] as number | undefined;
-    if (transition !== undefined) op.transition = transition;
-
-    return op;
-  }
-
-  private decodeInputEvent(m: Record<string, unknown>): Record<string, unknown> {
-    const event: Record<string, unknown> = {};
-    if (InputKey.TARGET in m) event.target = m[InputKey.TARGET];
-    if (InputKey.KIND in m) event.kind = m[InputKey.KIND];
-    if (InputKey.KEY in m) event.key = m[InputKey.KEY];
-    if (InputKey.VALUE in m) event.value = m[InputKey.VALUE];
-    if (InputKey.X in m) event.x = m[InputKey.X];
-    if (InputKey.Y in m) event.y = m[InputKey.Y];
-    if (InputKey.BUTTON in m) event.button = m[InputKey.BUTTON];
-    if (InputKey.ACTION in m) event.action = m[InputKey.ACTION];
-    if (InputKey.SCROLL_TOP in m) event.scrollTop = m[InputKey.SCROLL_TOP];
-    if (InputKey.SCROLL_LEFT in m) event.scrollLeft = m[InputKey.SCROLL_LEFT];
-    return event;
-  }
-
-  private decodeSchemaColumn(m: Record<string, unknown>): Record<string, unknown> {
-    const col: Record<string, unknown> = {};
-    if (SchemaKey.ID in m) col.id = m[SchemaKey.ID];
-    if (SchemaKey.NAME in m) col.name = m[SchemaKey.NAME];
-    if (SchemaKey.TYPE in m) col.type = m[SchemaKey.TYPE];
-    if (SchemaKey.UNIT in m) col.unit = m[SchemaKey.UNIT];
-    if (SchemaKey.FORMAT in m) col.format = m[SchemaKey.FORMAT];
-    return col;
-  }
-
-  private decodeSlotValue(m: Record<string, unknown>): Record<string, unknown> {
-    const val: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(m)) {
-      if (key === String(SlotKey.KIND)) {
-        val.kind = value;
-      } else {
-        val[key] = value;
-      }
-    }
-    return val as any;
-  }
-
-  private decodeEnv(m: Record<string, unknown>): EnvInfo {
-    const env: Record<string, unknown> = {};
-    for (const [keyStr, value] of Object.entries(m)) {
-      const key = Number(keyStr);
-      const field = ENV_KEY_TO_FIELD[key];
-      if (field) {
-        env[field] = value;
-      }
-      // Unknown EnvKey integers: no EnvInfo field exists to hold them
-      // (EnvInfo is a closed interface, unlike NodeProps), so — unlike node
-      // props — there is no passthrough slot; they are dropped. This is
-      // consistent with the general policy: passthrough is only meaningful
-      // where the decoded shape has an open extension point.
-    }
-    return env as unknown as EnvInfo;
+    const payload = data.subarray(HEADER_SIZE, HEADER_SIZE + header.length);
+    return { header, message: this.decode(payload, header.type) };
   }
 }
 
-/**
- * Recursively convert cborg's useMaps:true output (Map at every nesting
- * level) back to plain objects, at full depth. This replaces the previous
- * per-prop `mapsToObjects` patches applied only to `runs` and UPDATE
- * values — those were symptomatic fixes for what is really a systemic
- * property of decoding with useMaps: true. Map keys are stringified (CBOR
- * map keys here are always small integers or, for open-ended slot
- * values/ENV-adjacent structures, strings) so every downstream decode
- * helper can do plain `Object.entries`/bracket lookups uniformly.
- */
-function deepMapsToObjects(value: unknown): unknown {
-  if (value instanceof Map) {
-    const obj: Record<string, unknown> = {};
-    for (const [k, v] of value) obj[String(k)] = deepMapsToObjects(v);
-    return obj;
-  }
-  if (Array.isArray(value)) return value.map(deepMapsToObjects);
-  return value;
-}
-
-/** Create a new canonical encoding backend instance. */
+/** Create the backend of one connection. */
 export function createCanonicalBackend(): ProtocolBackend {
   return new CanonicalBackend();
+}
+
+/** Most messages have the schema's shape already. */
+function toContent(m: ProtocolMessage): Bag {
+  switch (m.type) {
+    case MessageType.DEFINE: {
+      const { kind, value, ...more } = m.value as { kind: string; value?: unknown };
+      const cell = kind === 'cell' && value !== undefined && Object.keys(more).length === 0;
+      return cell ? { slot: m.slot, cell: value } : { slot: m.slot, other: m.value };
+    }
+    case MessageType.DATA:
+      if (Array.isArray(m.row)) return { schema: m.schema, row: some(m.row) };
+      return { schema: m.schema, row: some(Object.values(m.row)), names: some(Object.keys(m.row)) };
+    case MessageType.SCHEMA:
+      return { slot: m.slot, columns: some(m.columns) };
+    case MessageType.ENV:
+      return { ...m.env };
+    case MessageType.UPDATE:
+      return {
+        updates: some(m.updates.map((u) => ({
+          ...u,
+          value: u.value ?? null,
+          attach: u.attach && some(Object.entries(u.attach).map(([slot, value]) => ({ slot: Number(slot), value: value ?? null }))),
+        }))),
+      };
+    case MessageType.SUBSCRIBE:
+      return {
+        subscriptions: some(m.subscriptions.map((s) => ({ ...s, coalesce: s.coalesce === 'latest' ? undefined : s.coalesce, attach: s.attach && some(s.attach) }))),
+        unsubscribe: m.unsubscribe && some(m.unsubscribe),
+      };
+    default:
+      return { ...m };
+  }
+}
+
+function fromContent(type: MessageType, c: Bag): ProtocolMessage {
+  switch (type) {
+    case MessageType.DEFINE: {
+      const value = 'cell' in c ? { kind: 'cell', value: c.cell } : c.other;
+      if (typeof (value as SlotValue | null)?.kind !== 'string') throw new Error('a slot needs a kind of value');
+      return { type, slot: c.slot as number, value: value as SlotValue };
+    }
+    case MessageType.DATA: {
+      const values = (c.row as unknown[] | undefined) ?? [];
+      const names = c.names as string[] | undefined;
+      if (names && names.length !== values.length) throw new Error('names and values of different lengths');
+      const row = names ? Object.fromEntries(names.map((n, i) => [n, values[i]])) : values;
+      return { type, ...(c.schema === undefined ? {} : { schema: c.schema as number }), row };
+    }
+    case MessageType.SCHEMA:
+      return { type, columns: [], ...c } as unknown as ProtocolMessage;
+    case MessageType.ENV:
+      return { type, env: c } as unknown as ProtocolMessage;
+    case MessageType.UPDATE:
+      return {
+        type,
+        updates: ((c.updates as Bag[] | undefined) ?? []).map((u) => {
+          const attach = u.attach as { slot: number; value: unknown }[] | undefined;
+          return { ...u, ...(attach ? { attach: Object.fromEntries(attach.map((a) => [a.slot, a.value])) } : {}) };
+        }),
+      } as unknown as ProtocolMessage;
+    default:
+      return { type, ...(type === MessageType.SUBSCRIBE ? { subscriptions: [] } : {}), ...c } as unknown as ProtocolMessage;
+  }
 }

@@ -28,7 +28,7 @@ import type {
 } from '../core/types.js';
 import { TestHarness } from '../harness/harness.js';
 import { Locator } from './locator.js';
-import { createTreePatchBackend } from '../protocol/variants/tree-patch/index.js';
+import { createCanonicalBackend } from '../protocol/encoding.js';
 import { createNativeViewer, type NativeViewer } from '../viewer/native/index.js';
 
 export interface PageOptions {
@@ -361,7 +361,7 @@ export function createPage(
   viewer: ViewerBackend,
   options?: PageOptions,
 ): ViewportPage;
-/** Create a page with the defaults: tree-patch protocol + native pixel viewer. */
+/** Create a page with the defaults: canonical encoding + native pixel viewer. */
 export function createPage(app: AppFactory, options?: PageOptions): ViewportPage;
 export function createPage(
   app: AppFactory,
@@ -374,7 +374,7 @@ export function createPage(
   }
   return new ViewportPage(
     app,
-    createTreePatchBackend(),
+    createCanonicalBackend(),
     createNativeViewer(),
     protocolOrOptions,
   );

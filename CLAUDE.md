@@ -4,7 +4,7 @@
 
 This repository contains the design document for the **Viewport Protocol** (a new
 application display protocol to replace terminal emulators) and implementations in
-multiple languages (TypeScript, Zig, Go).
+multiple languages (TypeScript, Zig; Rust below them for text and graphics).
 
 Each language implementation provides both **source** (app-side) and **viewer** (display-side)
 libraries. The source library manages pending/published state with explicit flush control.
@@ -24,9 +24,6 @@ npx tsx src/harness/cli.ts --app counter    # Run specific app
 # Zig (primary standalone viewer)
 cd zig && zig build test
 
-# Go (embeddable viewer)
-cd go && go test ./...
-
 # Rust (text, graphics, hosts)
 cargo test --locked --workspace
 
@@ -43,7 +40,6 @@ src/                              TypeScript implementation
 │   ├── wire.ts                   Frame header encode/decode
 │   ├── tree.ts                   Render tree operations
 │   ├── text-projection.ts        Text projection engine
-│   ├── prop-keys.ts              Integer property key enums (canonical encoding)
 │   ├── slots.ts                  Slot-space layout + standard token/state/cell registries
 │   ├── color.ts                  OKLCH color math, gamut mapping, contrast (swappable algorithm)
 │   ├── expr.ts                   Expression-cell evaluator ([opcode, ...args] s-exprs)
@@ -63,8 +59,9 @@ src/                              TypeScript implementation
 │   ├── native/                   Native pixel viewer (flex layout, bitmap font, PNG, hit-testing)
 │   └── gpu/                      GPU viewer (wgpu-based)
 ├── protocol/                     Protocol encoding
-│   ├── encoding.ts               Canonical: integer-keyed CBOR opcode tuples
-│   └── variants/                 Comparison variants (tree-patch, slot-graph, opcodes)
+│   ├── encoding.ts               The wire format: Isoform, for all messages
+│   ├── schema.ts                 Generated from specs/schema/viewport.json
+│   └── variants/                 CBOR variants, kept to compare sizes
 ├── transports/                   Transport implementations (unix, tcp, stdio, websocket)
 ├── harness/                      Test orchestrator, metrics, quality checks, CLI
 ├── automation/                   Playwright-style ViewportPage API
@@ -88,15 +85,6 @@ runtime/                          C bindings for text, graphics, windows and bro
 include/                          Public C headers: viewport.h, viewport_runtime.h
 examples/c/                       One C app for desktop and browsers
 examples/painter/                 A C app with its own 3D view, drawn by its own Rust crate
-
-go/                               Go implementation (embeddable viewer)
-├── types.go, wire.go, tree.go    Core types and operations
-├── text_projection.go            Text projection engine
-├── viewer.go                     Embeddable viewer
-├── source.go                     Source-side local state (stub)
-├── viewer_test.go                Tests
-├── go.mod
-└── CLAUDE.md
 
 specs/                            Design documents
 ```
@@ -135,34 +123,20 @@ The two published states (source-side "what I've sent" and viewer-side
 
 ## Wire Format
 
-All protocol messages currently use **CBOR** (RFC 8949) as the payload encoding,
-wrapped in a 24-byte binary frame header. **Isoform will replace it** (decided
-2026-12-24, see `specs/design-decisions.md` → *Payload encoding*); so far TREE and
-PATCH have a schema and codecs (`specs/schema/`, `src/protocol/variants/isoform/`,
-`zig/isoform/`). The header stays:
+Messages are in **Isoform's tagged form** behind a 24-byte binary header:
 
 ```
 ┌─────────┬─────────┬────────┬─────────────┬──────────────┬──────────────┬──────────────────┐
-│ magic   │ version │ type   │ length      │ session      │ seq          │ CBOR payload     │
+│ magic   │ version │ type   │ length      │ session      │ seq          │ payload          │
 │ 2 bytes │ 1 byte  │ 1 byte │ 4 bytes LE  │ 8 bytes LE   │ 8 bytes LE   │ variable         │
 └─────────┴─────────┴────────┴─────────────┴──────────────┴──────────────┴──────────────────┘
 ```
 
-### Canonical Encoding
-
-The intended canonical wire encoding uses `[opcode, ...args]` CBOR tuples with
-integer property keys (defined in `src/core/prop-keys.ts`). CBOR encodes small
-integers (0-23) in a single byte, making this more compact than string keys.
-
-Note the current state honestly: `src/protocol/encoding.ts` is not yet wired in as
-the default — the harness, MCP server, automation, and vertical slice all run the
-comparison variants (Protocol A: tree-patch, B: slot-graph, C: opcodes, preserved
-under `src/protocol/variants/` for benchmarking). Its round-trip defects were
-fixed 2026-07-07 (encoder hygiene): full-depth Map→object decode, EnvKey integer
-registry, exhaustive opcode switch, structural-prop-name exclusion, and symmetric
-unknown-integer-key passthrough — see `specs/protocol.md` §1.4 and the pinned
-payload vectors in `tests/golden/payloads.json` (verified by TS and Zig). The
-remaining step is the switchover making it the default backend.
+- `specs/schema/viewport.json` is the source. After changing it, run `tools/build-schema.sh` (needs `isoc`), which
+  makes `viewport.isf` and `src/protocol/schema.ts`. Zig has its own tables, tested against the JSON.
+- `specs/protocol.md` §1.3 explains the format. Looks are numbered per connection, so use one backend per connection.
+- Isoform's runtime is copied to `src/vendor/isoform/` and `zig/src/vendor/isoform/` by `tools/vendor-isoform.sh`.
+- The CBOR variants under `src/protocol/variants/` are only for comparing sizes in the harness.
 
 ## Design Documents
 
@@ -301,15 +275,10 @@ See `src/viewer/native/CLAUDE.md` for details.
 
 ### Adding a native implementation
 
-Each language directory (`zig/`, `go/`) has its own `CLAUDE.md` with
-language-specific instructions. All implementations are meant to share:
+`zig/` has its own `CLAUDE.md` with language-specific instructions. A Go port was dropped on 2026-12-24 until the design
+is stable. All implementations are meant to share:
 
-- Same wire format (24-byte header + CBOR payload) — **true for TS↔Zig**
-  as of 2026-07-07: Zig implements the v2 header AND the canonical CBOR
-  payload codec (`zig/src/core/cbor.zig` + `encoding.zig`), both verified
-  against the golden-vector corpus in `tests/golden/` (headers, frames,
-  payloads, pixels). Go is still on the abandoned v1 8-byte header with
-  string-keyed CBOR maps (realignment scheduled, see `specs/roadmap.md` §6).
+- Same wire format, tested against the shared vectors in `tests/golden/`
 - Same tree operations (set tree, apply patches, walk, find)
 - Same text projection rules
 - Same local state model (source + viewer)
@@ -319,9 +288,6 @@ Build and test:
 ```bash
 # Zig
 cd zig && zig build test
-
-# Go
-cd go && go test ./...
 ```
 
 ## Design Documents

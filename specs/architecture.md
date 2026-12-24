@@ -304,7 +304,6 @@ Because Viewport is a protocol, multiple viewer implementations can exist:
 | **ANSI terminal** | TypeScript | Fallback/compatibility |
 | **GPU** | TypeScript (stub) + native | Software fallback + wgpu bridge |
 | **Zig Embeddable** | Zig | Native embedding, high performance |
-| **Go Embeddable** | Go | Native embedding, Go ecosystem |
 | **Native GPU** | Rust (future) | Production use (wgpu + Taffy + HarfBuzz) |
 
 All viewers implement the same view model. Differences are in rendering output, not

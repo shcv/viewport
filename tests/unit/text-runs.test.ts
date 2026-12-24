@@ -131,7 +131,7 @@ describe('runs round-trip across protocol variants', () => {
         children: [{ id: 2, type: 'text', props: { runs: SAMPLE_RUNS } }],
       };
       const bytes = backend.encode({ type: MessageType.TREE, root });
-      const decoded = backend.decode(bytes);
+      const decoded = backend.decode(bytes, MessageType.TREE);
       expect(decoded.type).toBe(MessageType.TREE);
       if (decoded.type !== MessageType.TREE) throw new Error('unreachable');
       const textChild = decoded.root.children![0];
@@ -144,7 +144,7 @@ describe('runs round-trip across protocol variants', () => {
         type: MessageType.PATCH,
         ops: [{ target: 2, set: { runs: SAMPLE_RUNS } }],
       });
-      const decoded = backend.decode(bytes);
+      const decoded = backend.decode(bytes, MessageType.PATCH);
       expect(decoded.type).toBe(MessageType.PATCH);
       if (decoded.type !== MessageType.PATCH) throw new Error('unreachable');
       expect(decoded.ops[0].target).toBe(2);

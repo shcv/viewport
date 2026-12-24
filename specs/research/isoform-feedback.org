@@ -1,7 +1,7 @@
 #+TITLE: Feedback for Isoform from Viewport
 #+DATE: 2026-12-24
 
-From writing Viewport's element set as a schema (=specs/schema/elements.json=, 12 messages, 16 enums) with codecs in
+From writing Viewport's element set as a schema (=specs/schema/viewport.json=, 12 messages, 16 enums) with codecs in
 TypeScript and Zig. First at Isoform commit =eb2d6fa=, then at =551abbe=. Measurements are
 in =specs/design-decisions.md=, "Payload encoding".
 
@@ -16,11 +16,11 @@ in =specs/design-decisions.md=, "Payload encoding".
   from 134,939 bytes to 74,934. The same content in CBOR takes 74,891.
 - Writing fields and list items in place, in Zig.
 
+* Answered in Isoform, not taken here yet
+1. *Zig: read a packed list of numbers*, now =FixedElements=. We still call =varint.decodeHeader= ourselves.
+2. *TypeScript: varints of 32 bits without =BigInt=*. We still have our own.
+
 * Still wanted, most important first
-1. *Zig: read a packed list of numbers.* =Elements= reads the sizes of blob items, but nothing public walks a packed
-   =fixed(W)= list. We call =varint.decodeHeader= ourselves.
-2. *TypeScript: varints of 32 bits without =BigInt=.* =itemVarint=, =itemZigZag= and =decodeVarintU64= convert every
-   number to a =BigInt=. We wrote our own for lists of thousands of numbers. Not measured against yours.
 3. *TypeScript has no typed layer.* The runtime gives bytes for each field and does not read the binding profile, so
    enum names had to come from the JSON file.
 4. *Generated Zig* copies every string. A choice to point into the input would suit viewers, which keep the message.

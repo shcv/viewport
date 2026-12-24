@@ -9,8 +9,8 @@ and collects performance/state metrics. No actual GPU rendering — this is the
 primary viewer for testing, CI, and MCP server usage.
 
 This implements the `ViewerBackend` interface (not `EmbeddableViewer`). It processes
-protocol messages that have already been decoded from CBOR wire format. For native
-embeddable viewer implementations, see `viewer-zig/` and `viewer-go/`.
+protocol messages that have already been decoded from the wire format. For native
+embeddable viewer implementations, see `zig/`.
 
 ## Key Features
 
@@ -39,4 +39,4 @@ npx tsx src/harness/cli.ts
 - Override `renderToAnsi()` for custom text rendering
 - The `trackBytes()` method is called by the harness to feed wire size metrics
 - For embeddable viewer (direct function calls, no protocol encoding), see the
-  `EmbeddableViewer` interface in `../../core/types.ts` and the Zig/Go implementations
+  `EmbeddableViewer` interface in `../../core/types.ts` and the Zig implementation

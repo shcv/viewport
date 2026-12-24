@@ -3,7 +3,7 @@
 **Status: Viewer substrate (cells, theming, layout) + render path
 (framebuffer/PNG, ANSI, text runs) + draw lists for the Rust graphics layer
 (`../gfx`) and desktop window (`../host`) + opt-in platform text shaping
-(FreeType/HarfBuzz) + source-side local state (SourceState) + canonical CBOR wire encoding implemented**
+(FreeType/HarfBuzz) + source-side local state (SourceState) + the wire format implemented**
 
 ## Overview
 
@@ -19,7 +19,7 @@ src/
   core/                     Shared types, wire format, tree ops, text projection
     types.zig               Core protocol types (VNode, RenderNode, RenderTree, etc.)
                               An element holds its own data, a shared look, and rare extras
-    wire.zig                Wire format: 24-byte v2 frame header encode/decode, FrameReader
+    wire.zig                Wire format: 24-byte frame header encode/decode, FrameReader
     tree.zig                Render tree operations (create, set root, patch, walk, find)
     text_projection.zig     Text projection engine (per-node-type rules)
     text_runs.zig            Inline-run text helpers: textOf, sliceRuns, hardLineOffsets
@@ -27,11 +27,10 @@ src/
     color.zig                OKLCH color math, gamut mapping, WCAG2 contrast
     expr.zig                 Expression-cell evaluator ([opcode, ...args] over CellValue)
     slot_table.zig           SlotTable: DAG cells, compound states, themes, overrides
-    cbor.zig                 RFC 8949 CBOR codec (cborg-compatible canonical subset)
-    encoding.zig             Canonical [opcode, ...args] message codec (WireMessage)
-    props.zig                Element properties on the wire: one key table; encode, decode and copy derived from the types
+    encoding.zig             Every message in Isoform's tagged form: field tables, Encoder, Decoder
+    encoding_test.zig        Tables against ../specs/schema, bytes against ../tests/golden/payloads.json
+    props.zig                Deep copy of element properties, derived from the types
     golden.zig               Golden-vector conformance tests (reads ../tests/golden/)
-    golden_payloads.zig      Canonical CBOR payload conformance (reads ../tests/golden/payloads.json)
   source/                   Source-side local state
     controls.zig             Standard controls built from basic elements, styled through slots
     dropdown.zig, dialog.zig Popup controls, placed in their own layer
@@ -72,8 +71,7 @@ src/
       rect.wgsl, glyph.wgsl   Shaders, compiled by ../gfx
   main.zig                  Root module, re-exports all public symbols
   embedded_c.zig            The C interface (../include/viewport.h); build with `zig build c`
-isoform/                    TREE and PATCH in Isoform's form, an experiment beside CBOR. Tested by `zig build test`
-                            only with a checkout of Isoform at ../../isoform or ISOFORM_DIR
+  vendor/isoform/           Copied by ../tools/vendor-isoform.sh; do not edit
 tools/
   gen_font.mjs              Regenerates viewer/font.zig from ../src/viewer/native/font.ts
 ```
@@ -532,110 +530,26 @@ single-glibc Linux system needs none of this — plain `zig build test` there
 should exercise the platform path directly as long as `libfreetype.so.6`/
 `libharfbuzz.so.0` and a font are installed.
 
-## Canonical CBOR Encoding (2026-07-07)
+## Wire Format (`core/encoding.zig`)
 
-Zig now speaks the full v2 wire format: `core/cbor.zig` (RFC 8949 CBOR
-subset) + `core/encoding.zig` (the `[opcode, ...args]` canonical message
-codec, mirroring `../src/protocol/encoding.ts`'s `CanonicalBackend`).
-Verified byte-for-byte against the shared cross-language corpus
-(`../tests/golden/payloads.json`) by `core/golden_payloads.zig`. This closes
-the "CBOR unimplemented" gap noted throughout this file's older sections
-below (those notes are left as historical record of what changed).
+Payloads are messages in Isoform's tagged form, described by `../specs/schema/viewport.json` and
+`../specs/protocol.md` §1.3. The bytes are the same as from `../src/protocol/encoding.ts`.
 
-- **`core/cbor.zig`**: a generic `Value` tagged union (uint/negint/float/
-  bytes/string/array/map/bool/null) plus `encodeValue`/`decodeValue`. Not a
-  general-purpose CBOR library — implements exactly the subset the
-  protocol uses, encoded to match `cborg`'s default `encode()` byte-for-
-  byte (the cross-language contract): **canonical map-key sorting** (major
-  type, then numeric value for uint/negint or (encoded-byte-length, then
-  bytewise lexical) for strings — verified against `cborg`'s `mapSorter`/
-  `compareTokens` source) and **smallest-exact-width float encoding**
-  (float16, else float32, else float64 — whichever is the first to
-  round-trip the value bit-for-bit, matching `cborg`'s `encodeFloat` with
-  its default `float64: false`). `Value.num(f64)` is the constructor for
-  any plain-`number`-typed field (mirrors `is.js`'s `Number.isInteger &&
-  Number.isSafeInteger` classification: an integer-valued, safely-sized
-  float encodes as uint/negint, not a float token) — used everywhere a
-  NodeProps/EnvInfo/etc. numeric field is encoded, since the TS reference
-  types every such field as plain `number` with no int/float distinction
-  of its own.
-- **`core/encoding.zig`**: `WireMessage` — **not** `types.ProtocolMessage`.
-  `types.ProtocolMessage` (consumed by `viewer/viewer.zig`'s
-  `processMessage` via an exhaustive switch) has no ERROR/UPDATE variant;
-  widening it would break that exhaustive switch, and `viewer/` was out of
-  this work's file-ownership scope. `WireMessage` is this module's own
-  superset — every `ProtocolMessage` variant plus `.error_msg` and
-  `.update` — covering all 11 opcodes from `specs/protocol.md` §1.4.
-  `WireMessage.asProtocolMessage()` converts the 8 shared variants for
-  callers that need a `ProtocolMessage` (returns `null` for
-  `.error_msg`/`.update`); `.fromProtocolMessage()` goes the other way.
-  `encodeMessage`/`decodeMessage` handle the CBOR payload; `encodeWireFrame`/
-  `decodeWireFrame` layer the 24-byte header on via `wire.zig`.
-- **`NodeKey`/`PatchKey`/`InputKey`/`SchemaKey`/`SlotKey`/`EnvKey`**: local
-  `struct { pub const FOO: i64 = n; }` groups inside `encoding.zig` mirror
-  `../src/core/prop-keys.ts`'s enums exactly (same integer values — the
-  authoritative cross-language mapping). `EnvKey` includes `TEXT_METRICS = 13`
-  (`../../../specs/protocol.md` §1.4, adopted 2026-07-07 alongside this
-  work) — `types.EnvInfo` gained a matching `text_metrics: ?TextMetrics`
-  field (additive) plus a handful of other previously-missing `EnvInfo`
-  fields (`size_unit`, `physical_width_mm`, `physical_height_mm`) that the
-  TS reference already had.
-- **Unknown-integer-key passthrough** (`specs/protocol.md` §1.4): a
-  NodeKey/PatchKey integer this build doesn't recognize (a field added by
-  a later protocol revision) survives decode → re-encode exactly. Storage:
-  additive `NodeProps.unknown_props: ?[]const UnknownProp` where
-  `UnknownProp{key: u32, raw: []const u8}` holds the *still-CBOR-encoded*
-  bytes for that one value (opaque to this build) — re-decoded into a
-  `cbor.Value` and spliced back at its original key on re-encode. This
-  differs from the TS reference's approach (which stashes a fully-decoded
-  JS value under a reserved `` `$unknown:<n>` `` prop name, since
-  `NodeProps` there is an open string-keyed bag) because `types.NodeProps`
-  is a closed Zig struct with no open extension point — a typed side-list
-  is the natural equivalent. Tested with a hand-crafted CBOR buffer
-  containing an unregistered NodeKey (`golden_payloads.zig`).
-- **`types.zig` additive changes**: `ErrorMessage`, `UpdateMessage` +
-  `CellUpdateWire`/`AttachEntryWire` (wire-shaped mirrors of
-  `viewer/viewer_core.zig`'s richer `CellUpdate`/`AttachEntry` — kept in
-  `core/` so it stays free of any `viewer/`-layer import, same rationale
-  as the pre-existing `SubscribeMessage`/`CellSubscription`), `TextMetrics`
-  enum, several new `EnvInfo` fields, `NodeProps.unknown_props` +
-  `UnknownProp`, and `DataMessage.row_keys: ?[]const []const u8` (see
-  below). `types.ProtocolMessage` itself was **not** widened (see
-  `WireMessage` above).
-- **DATA dict-rows**: the wire format's DATA row is either a positional
-  array or a string-keyed dict (`../../../src/core/types.ts`'s
-  `DataMessage.row: unknown[] | Record<string, unknown>`); `types.DataRow`
-  (`[]DataValue`, shared with `RenderTree.data_rows` elsewhere in this
-  codebase) has no way to carry field names. Fixed additively:
-  `DataMessage.row_keys: ?[]const []const u8 = null` — when present, a
-  dict row, positionally paired with `row` (`row_keys[i]` names `row[i]`);
-  null means an ordinary positional row.
-- **`CellSubscription.coalesce` round-trip gap (documented, not fixed)**:
-  `types.CellSubscription.coalesce` is a plain `CoalesceMode` (not
-  `?CoalesceMode`) because `viewer/viewer_core.zig` and `viewer/viewer.zig`
-  — both out of this work's file-ownership scope — compare it directly
-  with `== .latest` and would fail to build against an optional. This
-  means the codec cannot distinguish "coalesce omitted on the wire" from
-  "explicitly `'latest'`": both decode to `.latest`, and encode always
-  emits it explicitly. Exercised by one golden vector
-  (`subscribe-with-policy`'s first subscription, slot 130): a *semantic*
-  round-trip (decoded value is correct) but not a *byte-exact* one for
-  that one field. `golden_payloads.zig` tests this explicitly rather than
-  silently skipping it.
-- **Float precision**: number properties are `f32`. A value such as 0.9 from TypeScript (f64) is rounded, so passing
-  it on gives other bytes. No golden vector has such a value.
-- **Damaged input**: counts are checked against the bytes left, nesting is limited to 256 levels, numbers that do not
-  fit are errors, and a test feeds 20,000 damaged frames to the decoder.
-- **Golden verification** (`core/golden_payloads.zig`): for each of the
-  vectors in `../tests/golden/payloads.json`, (a) builds a `WireMessage`
-  from the vector's JSON `message` (a generic `std.json.Value` walk,
-  `jsonToWireMessage` — not per-message typed JSON structs, since the
-  shapes here are too varied for one narrow struct the way
-  `viewer/golden_pixels.zig`'s scene JSON is) and asserts the encoded
-  bytes match the golden hex exactly; (b) decodes the golden hex and
-  asserts the *re-encoded* bytes still match exactly. All vectors pass
-  both directions except the subscription exception above (tested with its
-  own explicit assertion).
+- **Tables.** Each message has a table that gives a field number to each property. How it is written and read
+  follows from the property's type. A test compares the tables with the schema. To add a property: a field in
+  `types.zig`, a line in `look_fields` or `own_fields`, and the schema.
+- **`Encoder` and `Decoder` belong to one connection**, because looks are sent once and then named by number. After an
+  error in a tree or patch both refuse patches (`error.NeedsTree`) until the next tree.
+- **Memory.** Decoded messages point into the input. The allocator given to `Decoder` should be an arena, and what it
+  holds must last until the next tree. `Viewer.processFrame` copies each frame into its own arena, which grows for as
+  long as the viewer lives.
+- **`WireMessage`** has every message; `types.ProtocolMessage` has those a viewer takes. `asProtocolMessage` and
+  `fromProtocolMessage` convert.
+- **Values.** `CellValue` holds numbers, text, booleans, expressions and compound values; `DataValue` only simple ones.
+  Other shapes are `error.UnsupportedValue`. `DataMessage.row_keys` names the values of a row sent as a map.
+- **Unknown properties** of elements go to `NodeProps.unknown_props` as whole records and are written back in their
+  place. In other messages they are ignored.
+- **Damaged input** gives errors. A test feeds 50,000 damaged messages to the decoder.
 
 ## Local State Architecture
 
@@ -770,15 +684,11 @@ The viewer already implements the viewer-side state model:
 ## What Is Implemented
 
 - All core types matching `src/core/types.ts`
-- 24-byte v2 frame header encode/decode (magic, version 2, type, length,
+- 24-byte frame header encode/decode (magic, version, type, length,
   session, seq — byte-identical to the TS reference, verified against the
   golden-vector corpus in `../tests/golden/`)
 - FrameReader for streaming frame parsing
-- Canonical CBOR wire encoding (`core/cbor.zig` + `core/encoding.zig`):
-  full `[opcode, ...args]` message codec for all 11 opcodes, verified
-  byte-for-byte against `../tests/golden/payloads.json` — see the
-  "Canonical CBOR Encoding" section above for the one documented
-  exception (subscription coalesce omission)
+- The wire format for all messages, the same bytes as TypeScript
 - Full render tree operations
 - Complete text projection engine
 - Cell/subscription/theming model: slot registry, expression evaluator,
@@ -801,7 +711,7 @@ The viewer already implements the viewer-side state model:
 
 - **Viewer emission of `.error_msg`/`.update` as wire frames**:
   `Viewer.processFrame` (2026-07-07) consumes app→viewer wire frames
-  end-to-end (`decodeWireFrame` → `asProtocolMessage` →
+  end-to-end (`Decoder.frame` → `asProtocolMessage` →
   `processMessage`, with decoded-message memory in a viewer-owned
   `wire_arena`; ERROR/UPDATE frames are rejected with
   `error.UnsupportedWireMessage` since a viewer emits those rather than
@@ -825,7 +735,7 @@ The viewer already implements the viewer-side state model:
   `../src/viewer/native/{font,raster,png,viewer}.ts`
 - TypeScript ANSI viewer: `../src/viewer/ansi/viewer.ts`
 - TypeScript text runs: `../src/core/text-runs.ts`
-- Property key enums: `../src/core/prop-keys.ts`
+- Wire schema: `../specs/schema/viewport.json`
 - Subscription/UPDATE normative semantics: `../specs/protocol.md` §6.0
-- Canonical encoding: `../src/protocol/encoding.ts`, `../specs/protocol.md` §1.4
-- Canonical CBOR payload corpus: `../tests/golden/payloads.json`
+- Encoding: `../src/protocol/encoding.ts`, `../specs/protocol.md` §1.3
+- Payload corpus: `../tests/golden/payloads.json`

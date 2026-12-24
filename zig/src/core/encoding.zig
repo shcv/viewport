@@ -1,120 +1,39 @@
-// encoding.zig — Canonical Viewport Protocol Encoding (Zig port).
-//
-// Mirrors ../../../src/protocol/encoding.ts exactly: `[opcode, ...args]`
-// CBOR tuples with integer-keyed property maps (../../../src/core/prop-keys.ts),
-// verified byte-for-byte against ../../../tests/golden/payloads.json by
-// golden_payloads.zig. See ../../../specs/protocol.md §1.4 "Canonical
-// Encoding" for the normative opcode table, EnvKey registry, and the
-// unknown-field passthrough policy this file implements.
-//
-// `types.ProtocolMessage` (used by viewer/viewer.zig's `processMessage`) has
-// no ERROR/UPDATE variant — adding one would break that file's exhaustive
-// switch, and viewer/ is out of this file's ownership. `WireMessage` here is
-// this module's own superset: every ProtocolMessage variant plus `.error_msg`
-// and `.update`, covering all 11 opcodes. Callers that need a `ProtocolMessage`
-// for `Viewer.processMessage` get one via `WireMessage.asProtocolMessage()`
-// for the 8 variants that support it.
-
+//! The wire format: Isoform's tagged form, as ../../../specs/schema/viewport.json
+//! describes it. See specs/protocol.md §1.3 and ../../../src/protocol/encoding.ts,
+//! which gives the same bytes.
+//!
+//! The tables below give each property its field number. Everything else
+//! follows from the types, and a test compares the result with the schema.
+//!
+//! Elements that look the same share one look, which is sent once and then
+//! named by number. So a connection needs one `Encoder` for what it sends and
+//! one `Decoder` for what it receives.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const reader = @import("../vendor/isoform/reader.zig");
+const writer = @import("../vendor/isoform/writer.zig");
+const varint = @import("../vendor/isoform/varint.zig");
+const Malformed = @import("../vendor/isoform/errors.zig").Malformed;
 const types = @import("types.zig");
-const expr_mod = @import("expr.zig");
-const cbor = @import("cbor.zig");
 const wire = @import("wire.zig");
+const CellValue = @import("expr.zig").CellValue;
+const CompoundEntry = @import("expr.zig").CompoundEntry;
+const Allocator = std.mem.Allocator;
+const NodeProps = types.NodeProps;
+const DataValue = types.DataValue;
+const Reader = reader.TaggedReader;
+const Writer = writer.TaggedWriter;
 
-const Value = cbor.Value;
-const Entry = cbor.Entry;
-const MapKey = cbor.MapKey;
-const CellValue = expr_mod.CellValue;
+/// The same limits as in TypeScript.
+const budgets: @import("../vendor/isoform/budgets.zig").Budgets = .{ .max_message_size = 64 << 20 };
+const max_value_depth = 64;
+pub const max_tree_depth = 256;
 
-const props_mod = @import("props.zig");
-const narrow = props_mod.integer;
+pub const EncodeError = error{ UnsupportedMessage, UnsupportedValue, TooDeep, NeedsTree } || @import("../vendor/isoform/errors.zig").EncodeErr || Allocator.Error;
+pub const DecodeError = error{ NeedsTree, Missing, WrongForm, NoSuchLook, NoSuchElement, UnknownType, UnsupportedMessage, UnsupportedValue, TooDeep, BadFrame } || Malformed || Allocator.Error;
 
-pub const EncodingError = Allocator.Error || cbor.CborError || error{
-    UnknownOpcode,
-    UnsupportedMessage,
-    UnsupportedValue,
-    InvalidVector,
-};
+// ── Messages ───────────────────────────────────────────────────────
 
-// ── Opcodes (specs/protocol.md §1.4) ────────────────────────────────
-//
-// Opcodes are their own numbering — never the raw MessageType byte. Every
-// WireMessage variant has an explicit encode/decode case; there is no
-// generic "pass msg_type through" default (see the TS reference's comment
-// on why: MessageType.REGION (0x07) numerically equals OP_ENV (7), so a
-// passthrough default would silently mis-decode a REGION as ENV).
-
-pub const OP_SET: i64 = 0; // DEFINE(slot, value)
-pub const OP_DEL: i64 = 1; // reserved: future slot deletion
-pub const OP_PATCH: i64 = 2; // PATCH(ops)
-pub const OP_TREE: i64 = 3; // TREE(root)
-pub const OP_DATA: i64 = 4; // DATA(schema?, row)
-pub const OP_SCHEMA: i64 = 5; // SCHEMA(slot, columns)
-pub const OP_INPUT: i64 = 6; // INPUT(event) — retired, decode tolerance only
-pub const OP_ENV: i64 = 7; // ENV(env)
-pub const OP_ERROR: i64 = 8; // ERROR(code, message, slot?, node?)
-pub const OP_UPDATE: i64 = 9; // UPDATE([[slot, value, seq, attach?], ...])
-pub const OP_SUBSCRIBE: i64 = 10; // SUBSCRIBE([subscriptions[], unsubscribe[]])
-
-// ── NodeKey / PatchKey / InputKey / SchemaKey / EnvKey ──────────────
-//
-// Mirrors ../../../src/core/prop-keys.ts's enums exactly (same integer
-// values — this is the authoritative cross-language mapping).
-
-/// The node's own fields. Its properties are in props.zig.
-pub const NodeKey = struct {
-    pub const ID: i64 = 0;
-    pub const TYPE: i64 = 1;
-    pub const CHILDREN: i64 = 2;
-};
-
-pub const PatchKey = struct {
-    pub const TARGET: i64 = 0;
-    pub const SET: i64 = 1;
-    pub const REMOVE: i64 = 2;
-    pub const REPLACE: i64 = 3;
-    pub const CHILDREN_INSERT: i64 = 4;
-    pub const CHILDREN_REMOVE: i64 = 5;
-    pub const CHILDREN_MOVE: i64 = 6;
-    pub const TRANSITION: i64 = 7;
-    pub const INDEX: i64 = 8;
-    pub const NODE: i64 = 9;
-    pub const FROM: i64 = 10;
-    pub const TO: i64 = 11;
-};
-
-pub const SchemaKey = struct {
-    pub const ID: i64 = 0;
-    pub const NAME: i64 = 1;
-    pub const TYPE: i64 = 2;
-    pub const UNIT: i64 = 3;
-    pub const FORMAT: i64 = 4;
-};
-
-pub const SlotKey = struct {
-    pub const KIND: i64 = 0;
-};
-
-pub const EnvKey = struct {
-    pub const VIEWPORT_VERSION: i64 = 0;
-    pub const SIZE_UNIT: i64 = 1;
-    pub const DISPLAY_WIDTH: i64 = 2;
-    pub const DISPLAY_HEIGHT: i64 = 3;
-    pub const PIXEL_DENSITY: i64 = 4;
-    pub const PHYSICAL_WIDTH_MM: i64 = 5;
-    pub const PHYSICAL_HEIGHT_MM: i64 = 6;
-    pub const GPU: i64 = 7;
-    pub const GPU_API: i64 = 8;
-    pub const COLOR_DEPTH: i64 = 9;
-    pub const VIDEO_DECODE: i64 = 10;
-    pub const REMOTE: i64 = 11;
-    pub const LATENCY_MS: i64 = 12;
-    pub const TEXT_METRICS: i64 = 13;
-};
-
-// ── WireMessage: this module's message superset ─────────────────────
-
+/// Every message there is. `types.ProtocolMessage` has those a viewer takes.
 pub const WireMessage = union(enum) {
     define: types.DefineMessage,
     tree: types.TreeMessage,
@@ -129,7 +48,7 @@ pub const WireMessage = union(enum) {
 
     /// Convert to `types.ProtocolMessage` for `Viewer.processMessage`, for
     /// the 8 variants it supports. Returns null for `.error_msg`/`.update`
-    /// (types.ProtocolMessage has no such variant — see this file's header).
+    /// (types.ProtocolMessage has no such variant).
     pub fn asProtocolMessage(self: WireMessage) ?types.ProtocolMessage {
         return switch (self) {
             .define => |m| .{ .define = m },
@@ -173,779 +92,914 @@ pub const WireMessage = union(enum) {
     }
 };
 
-// ── Public API ───────────────────────────────────────────────────────
+// ── Fields ─────────────────────────────────────────────────────────
 
-/// Encode a WireMessage to canonical CBOR payload bytes. Caller owns the
-/// returned slice.
-pub fn encodeMessage(allocator: Allocator, msg: WireMessage) EncodingError![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+/// `tag` picks one kind of value of a property that takes several.
+const Entry = struct {
+    id: u32,
+    prop: []const u8,
+    tag: ?[]const u8 = null,
+    /// A message without it is an error.
+    req: bool = false,
+    /// Absent if it has its default value, or is empty.
+    omit: bool = false,
+    /// How a list gives the size of each item.
+    prefix: writer.ListItemPrefix = .varint,
+    /// What the schema calls it, if not by the property's name.
+    name: ?[]const u8 = null,
+};
 
-    const tuple = try messageToValue(arena, msg);
-    return cbor.encodeValue(allocator, tuple);
-}
+const look_fields = [_]Entry{
+    .{ .id = 1, .prop = "direction" },
+    .{ .id = 2, .prop = "align" },
+    .{ .id = 3, .prop = "justify" },
+    .{ .id = 4, .prop = "gap" },
+    .{ .id = 5, .prop = "padding" },
+    .{ .id = 6, .prop = "background", .tag = "slot" },
+    .{ .id = 7, .prop = "color", .tag = "slot" },
+    .{ .id = 8, .prop = "background", .tag = "literal" },
+    .{ .id = 9, .prop = "color", .tag = "literal" },
+    .{ .id = 10, .prop = "size" },
+    .{ .id = 11, .prop = "weight" },
+    .{ .id = 12, .prop = "width", .tag = "number" },
+    .{ .id = 13, .prop = "height", .tag = "number" },
+    .{ .id = 14, .prop = "flex" },
+    .{ .id = 15, .prop = "border_radius" },
+    .{ .id = 16, .prop = "border" },
+    .{ .id = 17, .prop = "shadow" },
+    .{ .id = 18, .prop = "face" },
+    .{ .id = 19, .prop = "wrap" },
+    .{ .id = 20, .prop = "min_width" },
+    .{ .id = 21, .prop = "min_height" },
+    .{ .id = 22, .prop = "max_width" },
+    .{ .id = 23, .prop = "max_height" },
+    .{ .id = 24, .prop = "decoration" },
+    .{ .id = 25, .prop = "text_align" },
+    .{ .id = 26, .prop = "text_overflow" },
+    .{ .id = 27, .prop = "min_text_size" },
+    .{ .id = 28, .prop = "line_height" },
+    .{ .id = 29, .prop = "italic" },
+    .{ .id = 30, .prop = "width", .tag = "string" },
+    .{ .id = 31, .prop = "height", .tag = "string" },
+    .{ .id = 32, .prop = "fit" },
+    .{ .id = 33, .prop = "cursor" },
+};
 
-/// Decode a canonical CBOR payload into a `WireMessage`. All string/slice
-/// data in the result is allocated from `allocator` (deep-owned — free
-/// with `deinitMessage`, or let an arena reclaim it).
-pub fn decodeMessage(allocator: Allocator, data: []const u8) EncodingError!WireMessage {
-    const value = try cbor.decodeValue(allocator, data);
-    return valueToMessage(allocator, value);
-}
+/// Properties of one element, which it does not share.
+const own_fields = [_]Entry{
+    .{ .id = 1, .prop = "content" },
+    .{ .id = 2, .prop = "name" },
+    .{ .id = 3, .prop = "value" },
+    .{ .id = 4, .prop = "states", .prefix = .fixed1 },
+    .{ .id = 5, .prop = "role" },
+    .{ .id = 6, .prop = "interactive" },
+    .{ .id = 7, .prop = "picture", .tag = "icon" },
+    .{ .id = 8, .prop = "picture", .tag = "slot" },
+    .{ .id = 9, .prop = "action" },
+    .{ .id = 10, .prop = "description" },
+    .{ .id = 11, .prop = "tab_index" },
+    .{ .id = 12, .prop = "scroll_top" },
+    .{ .id = 13, .prop = "scroll_left" },
+    .{ .id = 14, .prop = "runs" },
+    .{ .id = 15, .prop = "toggle" },
+    .{ .id = 16, .prop = "placeholder" },
+    .{ .id = 17, .prop = "multiline" },
+    .{ .id = 18, .prop = "input_mode" },
+    .{ .id = 19, .prop = "preserve_focus" },
+    .{ .id = 20, .prop = "secret" },
+    .{ .id = 21, .prop = "max_length" },
+    .{ .id = 22, .prop = "collection" },
+    .{ .id = 23, .prop = "range" },
+    .{ .id = 24, .prop = "rules", .prefix = .fixed1 },
+    .{ .id = 25, .prop = "text_alt" },
+    .{ .id = 26, .prop = "extent" },
+    .{ .id = 27, .prop = "schema" },
+    .{ .id = 28, .prop = "style" },
+};
 
-/// Encode a WireMessage as a full wire frame: 24-byte header + CBOR payload.
-pub fn encodeWireFrame(allocator: Allocator, msg: WireMessage, session: u64, seq: u64) EncodingError![]u8 {
-    const payload = try encodeMessage(allocator, msg);
-    defer allocator.free(payload);
-    return wire.encodeFrame(allocator, msg.messageType(), payload, session, seq);
-}
+const SplitRange = @typeInfo(@FieldType(types.ValueRange, "split")).optional.child;
 
-/// Decode a full wire frame into its header and `WireMessage`.
-pub fn decodeWireFrame(allocator: Allocator, data: []const u8) EncodingError!struct { header: types.FrameHeader, message: WireMessage } {
-    const parsed = wire.decodeFrame(data) orelse return error.InvalidCbor;
-    const message = try decodeMessage(allocator, parsed.payload);
-    return .{ .header = parsed.header, .message = message };
-}
-
-// ── Encode: WireMessage -> cbor.Value ───────────────────────────────
-
-fn messageToValue(a: Allocator, msg: WireMessage) EncodingError!Value {
-    return switch (msg) {
-        .define => |m| Value{ .array = try dupeArr(a, &.{
-            Value.int(OP_SET),
-            Value.int(m.slot),
-            try encodeSlotValue(a, m.value),
-        }) },
-        .tree => |m| Value{ .array = try dupeArr(a, &.{
-            Value.int(OP_TREE),
-            try encodeNode(a, m.root),
-        }) },
-        .patch => |m| blk: {
-            const ops = try a.alloc(Value, m.ops.len);
-            for (m.ops, 0..) |op, i| ops[i] = try encodePatchOp(a, op);
-            break :blk Value{ .array = try dupeArr(a, &.{
-                Value.int(OP_PATCH),
-                .{ .array = ops },
-            }) };
+/// The message a struct travels as.
+fn fieldsOf(comptime T: type) []const Entry {
+    return comptime switch (T) {
+        types.BorderStyle => &[_]Entry{
+            .{ .id = 1, .prop = "width" },
+            .{ .id = 2, .prop = "color", .tag = "literal" },
+            .{ .id = 3, .prop = "color", .tag = "slot" },
         },
-        .data => |m| blk: {
-            const schema_val: Value = if (m.schema_ref) |s| Value.int(s) else .null_val;
-            break :blk Value{ .array = try dupeArr(a, &.{
-                Value.int(OP_DATA),
-                schema_val,
-                try encodeDataRow(a, m.row, m.row_keys),
-            }) };
+        types.ShadowStyle => &[_]Entry{
+            .{ .id = 1, .prop = "x", .req = true },
+            .{ .id = 2, .prop = "y", .req = true },
+            .{ .id = 3, .prop = "blur", .req = true },
+            .{ .id = 4, .prop = "color", .tag = "literal" },
+            .{ .id = 5, .prop = "color", .tag = "slot" },
         },
-        .schema => |m| blk: {
-            const cols = try a.alloc(Value, m.columns.len);
-            for (m.columns, 0..) |c, i| cols[i] = try encodeSchemaColumn(a, c);
-            break :blk Value{ .array = try dupeArr(a, &.{
-                Value.int(OP_SCHEMA),
-                Value.int(m.slot),
-                .{ .array = cols },
-            }) };
+        types.TextRun => &[_]Entry{
+            .{ .id = 1, .prop = "text", .req = true },
+            .{ .id = 2, .prop = "color", .tag = "literal" },
+            .{ .id = 3, .prop = "color", .tag = "slot" },
+            .{ .id = 4, .prop = "weight" },
+            .{ .id = 5, .prop = "italic" },
+            .{ .id = 6, .prop = "decoration" },
         },
-        .input_msg => |m| Value{ .array = try dupeArr(a, &.{
-            Value.int(OP_INPUT),
-            try encodeInputEvent(a, m.event),
-        }) },
-        .env => |m| Value{ .array = try dupeArr(a, &.{
-            Value.int(OP_ENV),
-            try encodeEnv(a, m.env_info),
-        }) },
-        .error_msg => |m| Value{ .array = try dupeArr(a, &.{
-            Value.int(OP_ERROR),
-            .{ .string = m.code },
-            .{ .string = m.message },
-            if (m.slot) |s| Value.int(s) else Value.null_val,
-            if (m.node) |n| Value.int(n) else Value.null_val,
-        }) },
-        .update => |m| blk: {
-            const updates = try a.alloc(Value, m.updates.len);
-            for (m.updates, 0..) |u, i| {
-                const attach_val: Value = if (u.attach.len == 0) .null_val else attach_blk: {
-                    const entries = try a.alloc(Entry, u.attach.len);
-                    for (u.attach, 0..) |ae, j| {
-                        // Wire shape: string-keyed map ({"140": 100, ...}) —
-                        // matches the TS reference, whose `attach` is a
-                        // plain JS object (Record<number, unknown>), where
-                        // object keys are always strings even for numeric
-                        // property names. See encoding.ts's encodeSlotValue
-                        // comment area / this file's header for the
-                        // corresponding golden vector.
-                        const key_str = try std.fmt.allocPrint(a, "{d}", .{ae.slot});
-                        entries[j] = .{ .key = .{ .str = key_str }, .value = try encodeCellValue(a, ae.value) };
-                    }
-                    break :attach_blk .{ .map = entries };
-                };
-                updates[i] = .{ .array = try dupeArr(a, &.{
-                    Value.int(u.slot),
-                    try encodeCellValue(a, u.value),
-                    Value.int(u.seq),
-                    attach_val,
-                }) };
-            }
-            break :blk Value{ .array = try dupeArr(a, &.{
-                Value.int(OP_UPDATE),
-                .{ .array = updates },
-            }) };
+        types.CollectionInfo => &[_]Entry{
+            .{ .id = 1, .prop = "rows", .omit = true },
+            .{ .id = 2, .prop = "columns", .omit = true },
+            .{ .id = 3, .prop = "row", .omit = true },
+            .{ .id = 4, .prop = "column", .omit = true },
+            .{ .id = 5, .prop = "level", .omit = true },
+            .{ .id = 6, .prop = "position", .omit = true },
+            .{ .id = 7, .prop = "size", .omit = true },
+            .{ .id = 8, .prop = "active", .omit = true },
+            .{ .id = 9, .prop = "controls", .omit = true },
+            .{ .id = 10, .prop = "sort", .omit = true },
+            .{ .id = 11, .prop = "branch", .omit = true },
         },
-        .subscribe => |m| blk: {
-            const subs = try a.alloc(Value, m.subscriptions.len);
-            for (m.subscriptions, 0..) |s, i| {
-                const attach_val: Value = if (s.attach.len == 0) .null_val else attach_blk: {
-                    const items = try a.alloc(Value, s.attach.len);
-                    for (s.attach, 0..) |slot, j| items[j] = Value.int(slot);
-                    break :attach_blk .{ .array = items };
-                };
-                subs[i] = .{ .array = try dupeArr(a, &.{
-                    Value.int(s.slot),
-                    if (s.max_rate_hz) |r| Value.num(r) else Value.null_val,
-                    if (s.debounce_ms) |d| Value.int(d) else Value.null_val,
-                    .{ .string = coalesceToString(s.coalesce) },
-                    attach_val,
-                }) };
-            }
-            const unsub = try a.alloc(Value, m.unsubscribe.len);
-            for (m.unsubscribe, 0..) |slot, i| unsub[i] = Value.int(slot);
-            break :blk Value{ .array = try dupeArr(a, &.{
-                Value.int(OP_SUBSCRIBE),
-                .{ .array = subs },
-                .{ .array = unsub },
-            }) };
+        types.ValueRange => &[_]Entry{
+            .{ .id = 1, .prop = "min", .req = true },
+            .{ .id = 2, .prop = "max", .req = true },
+            .{ .id = 3, .prop = "step", .req = true },
+            .{ .id = 4, .prop = "value", .req = true },
+            .{ .id = 5, .prop = "split" },
         },
+        SplitRange => &[_]Entry{
+            .{ .id = 1, .prop = "track", .req = true },
+            .{ .id = 2, .prop = "stacked", .req = true },
+        },
+        types.SizeRule => &[_]Entry{
+            .{ .id = 1, .prop = "axis", .req = true },
+            .{ .id = 2, .prop = "bound", .req = true },
+            .{ .id = 3, .prop = "source", .tag = "units" },
+            .{ .id = 4, .prop = "source", .tag = "natural_of" },
+            .{ .id = 5, .prop = "source", .tag = "width_of" },
+            .{ .id = 6, .prop = "source", .tag = "height_of" },
+            .{ .id = 7, .prop = "scale", .req = true },
+            .{ .id = 8, .prop = "add", .req = true },
+        },
+        types.Extent => &[_]Entry{
+            .{ .id = 1, .prop = "width", .req = true },
+            .{ .id = 2, .prop = "height", .req = true },
+            .{ .id = 3, .prop = "x", .req = true },
+            .{ .id = 4, .prop = "y", .req = true },
+        },
+        types.DataMessage => &[_]Entry{
+            .{ .id = 1, .prop = "schema_ref", .name = "schema" },
+            .{ .id = 2, .prop = "row", .omit = true },
+            .{ .id = 3, .prop = "row_keys", .name = "names" },
+        },
+        types.SchemaMessage => &[_]Entry{
+            .{ .id = 1, .prop = "slot", .req = true },
+            .{ .id = 2, .prop = "columns", .omit = true },
+        },
+        types.SchemaColumn => &[_]Entry{
+            .{ .id = 1, .prop = "id", .req = true },
+            .{ .id = 2, .prop = "name", .req = true },
+            .{ .id = 3, .prop = "col_type", .req = true, .name = "type" },
+            .{ .id = 4, .prop = "unit" },
+            .{ .id = 5, .prop = "format" },
+        },
+        types.EnvInfo => &[_]Entry{
+            .{ .id = 1, .prop = "viewport_version", .req = true },
+            .{ .id = 2, .prop = "size_unit" },
+            .{ .id = 3, .prop = "display_width", .req = true },
+            .{ .id = 4, .prop = "display_height", .req = true },
+            .{ .id = 5, .prop = "pixel_density", .req = true },
+            .{ .id = 6, .prop = "physical_width_mm" },
+            .{ .id = 7, .prop = "physical_height_mm" },
+            .{ .id = 8, .prop = "gpu", .req = true },
+            .{ .id = 9, .prop = "gpu_api" },
+            .{ .id = 10, .prop = "color_depth", .req = true },
+            .{ .id = 11, .prop = "video_decode", .prefix = .fixed1 },
+            .{ .id = 12, .prop = "remote", .req = true },
+            .{ .id = 13, .prop = "latency_ms", .req = true },
+            .{ .id = 14, .prop = "text_metrics" },
+        },
+        types.ErrorMessage => &[_]Entry{
+            .{ .id = 1, .prop = "code", .req = true },
+            .{ .id = 2, .prop = "message", .req = true },
+            .{ .id = 3, .prop = "slot" },
+            .{ .id = 4, .prop = "node" },
+        },
+        types.UpdateMessage => &[_]Entry{
+            .{ .id = 1, .prop = "updates", .omit = true },
+        },
+        types.CellUpdateWire => &[_]Entry{
+            .{ .id = 1, .prop = "slot", .req = true },
+            .{ .id = 2, .prop = "value", .req = true },
+            .{ .id = 3, .prop = "seq", .req = true },
+            .{ .id = 4, .prop = "attach", .omit = true },
+        },
+        types.AttachEntryWire => &[_]Entry{
+            .{ .id = 1, .prop = "slot", .req = true },
+            .{ .id = 2, .prop = "value", .req = true },
+        },
+        types.SubscribeMessage => &[_]Entry{
+            .{ .id = 1, .prop = "subscriptions", .omit = true },
+            .{ .id = 2, .prop = "unsubscribe", .omit = true },
+        },
+        types.CellSubscription => &[_]Entry{
+            .{ .id = 1, .prop = "slot", .req = true },
+            .{ .id = 2, .prop = "max_rate_hz" },
+            .{ .id = 3, .prop = "debounce_ms" },
+            .{ .id = 4, .prop = "coalesce", .omit = true },
+            .{ .id = 5, .prop = "attach", .omit = true },
+        },
+        else => @compileError("no message for " ++ @typeName(T)),
     };
 }
 
-// `CellSubscription.coalesce` defaults to `.latest` in types.zig (a plain
-// `CoalesceMode`, not `?CoalesceMode`) because viewer/viewer_core.zig and
-// viewer/viewer.zig — both out of this file's ownership — compare it
-// directly with `== .latest` and would fail to build against an optional.
-// This means decode cannot preserve "coalesce was omitted on the wire" vs.
-// "coalesce was explicitly 'latest'": both collapse to `.latest` in
-// memory, and this encoder always re-emits it explicitly on encode. This
-// is a **known, principled exception** to exact re-encode for exactly one
-// golden vector field: `subscribe-with-policy`'s first subscription (slot
-// 130) has `coalesce: null` on the wire (attach is set, nothing else is),
-// and re-encoding what this codec decoded from it produces `"latest"` in
-// that slot instead of `null` — a semantically equivalent but not
-// byte-identical payload. See golden_payloads.zig's per-vector notes for
-// how this is tested (decode-only assertion for that one vector's exact
-// shape, plus a full round-trip check that confirms the *decoded value*
-// is unaffected).
-fn coalesceToString(c: types.CoalesceMode) []const u8 {
-    return switch (c) {
-        .latest => "latest",
-        .batch => "batch",
+/// The integer that a value of fixed size travels as, or null.
+fn Bits(comptime T: type) ?type {
+    if (T == types.FontWeight) return u16;
+    return switch (@typeInfo(T)) {
+        .bool, .@"enum" => u8,
+        .int, .float => std.meta.Int(.unsigned, @bitSizeOf(T)),
+        else => null,
     };
 }
 
-fn dupeArr(a: Allocator, items: []const Value) Allocator.Error![]Value {
-    return a.dupe(Value, items);
+fn isSlice(comptime T: type) bool {
+    return @typeInfo(T) == .pointer;
 }
 
-fn encodeCellValue(a: Allocator, v: CellValue) EncodingError!Value {
-    return switch (v) {
-        .number => |n| Value.num(n),
-        .string => |s| Value{ .string = s },
-        .boolean => |b| Value{ .boolean = b },
-        .expr => |e| blk: {
-            const items = try a.alloc(Value, 1 + e.args.len);
-            items[0] = .{ .string = e.op };
-            for (e.args, 0..) |arg, i| items[i + 1] = try encodeCellValue(a, arg);
-            break :blk .{ .array = items };
-        },
-        .compound => |c| blk: {
-            const entries = try a.alloc(Entry, c.entries.len);
-            for (c.entries, 0..) |ce, i| {
-                entries[i] = .{ .key = .{ .str = ce.state }, .value = try encodeCellValue(a, ce.value) };
-            }
-            const states_map = Value{ .map = entries };
-            const outer = try a.alloc(Entry, 1);
-            outer[0] = .{ .key = .{ .str = "states" }, .value = states_map };
-            break :blk .{ .map = outer };
-        },
-        .raw => return error.UnsupportedValue, // raw opaque objects never cross the wire (viewer-internal only)
-    };
-}
+/// In the key of an unknown property: it belongs to the element, not its look.
+const own_bit = 1 << 31;
 
-fn encodeSlotValue(a: Allocator, v: types.SlotValue) EncodingError!Value {
-    // Matches the TS reference's encodeSlotValue: `kind` gets integer key 0
-    // (SlotKey.KIND); every other field keeps its string key, since slot
-    // values are open-ended. Only `.cell` is implemented on the Zig side
-    // today (see types.zig's SlotValue doc comment: every other kind is an
-    // opaque, unvalidated legacy passthrough not exercised by DEFINE over
-    // the wire in this codebase yet).
-    return switch (v) {
-        .cell => |c| blk: {
-            const entries = try a.alloc(Entry, 2);
-            entries[0] = .{ .key = .{ .int = SlotKey.KIND }, .value = .{ .string = "cell" } };
-            entries[1] = .{ .key = .{ .str = "value" }, .value = try encodeCellValue(a, c) };
-            break :blk .{ .map = entries };
-        },
-        else => error.UnsupportedMessage,
-    };
-}
+// ── Encoding ───────────────────────────────────────────────────────
 
-fn encodeNode(a: Allocator, node: types.VNode) EncodingError!Value {
-    var entries: std.ArrayList(Entry) = .empty;
-    try entries.append(a, .{ .key = .{ .int = NodeKey.ID }, .value = Value.int(node.id) });
-    try entries.append(a, .{ .key = .{ .int = NodeKey.TYPE }, .value = .{ .string = node.node_type.toString() } });
-
-    try props_mod.encode(a, &node.props, &entries);
-
-    if (node.children.len > 0) {
-        const kids = try a.alloc(Value, node.children.len);
-        for (node.children, 0..) |c, i| kids[i] = try encodeNode(a, c);
-        try entries.append(a, .{ .key = .{ .int = NodeKey.CHILDREN }, .value = .{ .array = kids } });
+fn put(w: *Writer, comptime e: Entry, v: anytype) EncodeError!void {
+    const T = @TypeOf(v);
+    if (comptime Bits(T)) |B| {
+        const bits: B = switch (@typeInfo(T)) {
+            .bool => @intFromBool(v),
+            .@"enum" => @intCast(@intFromEnum(v)),
+            else => @bitCast(v),
+        };
+        return w.fieldFixed(e.id, std.mem.asBytes(&std.mem.nativeToLittle(B, bits)));
     }
-
-    return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-fn encodePatchOp(a: Allocator, op: types.PatchOp) EncodingError!Value {
-    var entries: std.ArrayList(Entry) = .empty;
-    try entries.append(a, .{ .key = .{ .int = PatchKey.TARGET }, .value = Value.int(op.target) });
-
-    if (op.set) |set_props| {
-        var set_entries: std.ArrayList(Entry) = .empty;
-        try props_mod.encode(a, &set_props, &set_entries);
-        try entries.append(a, .{ .key = .{ .int = PatchKey.SET }, .value = .{ .map = try set_entries.toOwnedSlice(a) } });
-    }
-    if (op.remove) try entries.append(a, .{ .key = .{ .int = PatchKey.REMOVE }, .value = .{ .boolean = true } });
-    if (op.replace) |node| try entries.append(a, .{ .key = .{ .int = PatchKey.REPLACE }, .value = try encodeNode(a, node) });
-
-    if (op.children_insert) |ci| {
-        const ci_entries = try a.alloc(Entry, 2);
-        ci_entries[0] = .{ .key = .{ .int = PatchKey.INDEX }, .value = Value.int(ci.index) };
-        ci_entries[1] = .{ .key = .{ .int = PatchKey.NODE }, .value = try encodeNode(a, ci.node) };
-        try entries.append(a, .{ .key = .{ .int = PatchKey.CHILDREN_INSERT }, .value = .{ .map = ci_entries } });
-    }
-    if (op.children_remove) |cr| {
-        const cr_entries = try a.alloc(Entry, 1);
-        cr_entries[0] = .{ .key = .{ .int = PatchKey.INDEX }, .value = Value.int(cr.index) };
-        try entries.append(a, .{ .key = .{ .int = PatchKey.CHILDREN_REMOVE }, .value = .{ .map = cr_entries } });
-    }
-    if (op.children_move) |cm| {
-        const cm_entries = try a.alloc(Entry, 2);
-        cm_entries[0] = .{ .key = .{ .int = PatchKey.FROM }, .value = Value.int(cm.from) };
-        cm_entries[1] = .{ .key = .{ .int = PatchKey.TO }, .value = Value.int(cm.to) };
-        try entries.append(a, .{ .key = .{ .int = PatchKey.CHILDREN_MOVE }, .value = .{ .map = cm_entries } });
-    }
-    if (op.transition_ref) |t| try entries.append(a, .{ .key = .{ .int = PatchKey.TRANSITION }, .value = Value.int(t) });
-
-    return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-fn encodeInputEvent(a: Allocator, e: types.InputEvent) Allocator.Error!Value {
-    // InputKey mapping mirrors prop-keys.ts's InputKey; kept local since
-    // OP_INPUT is decode-tolerance-only (retired message, §2 note).
-    var entries: std.ArrayList(Entry) = .empty;
-    if (e.target) |v| try entries.append(a, .{ .key = .{ .int = 0 }, .value = Value.int(v) });
-    try entries.append(a, .{ .key = .{ .int = 1 }, .value = .{ .string = e.kind.toString() } });
-    if (e.key_name) |v| try entries.append(a, .{ .key = .{ .int = 2 }, .value = .{ .string = v } });
-    if (e.value) |v| try entries.append(a, .{ .key = .{ .int = 3 }, .value = .{ .string = v } });
-    if (e.x) |v| try entries.append(a, .{ .key = .{ .int = 4 }, .value = Value.num(v) });
-    if (e.y) |v| try entries.append(a, .{ .key = .{ .int = 5 }, .value = Value.num(v) });
-    if (e.button) |v| try entries.append(a, .{ .key = .{ .int = 6 }, .value = Value.int(v) });
-    if (e.action) |v| try entries.append(a, .{ .key = .{ .int = 7 }, .value = .{ .string = v } });
-    if (e.scroll_top) |v| try entries.append(a, .{ .key = .{ .int = 8 }, .value = Value.num(v) });
-    if (e.scroll_left) |v| try entries.append(a, .{ .key = .{ .int = 9 }, .value = Value.num(v) });
-    return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-fn encodeSchemaColumn(a: Allocator, c: types.SchemaColumn) Allocator.Error!Value {
-    var entries: std.ArrayList(Entry) = .empty;
-    try entries.append(a, .{ .key = .{ .int = SchemaKey.ID }, .value = Value.int(c.id) });
-    try entries.append(a, .{ .key = .{ .int = SchemaKey.NAME }, .value = .{ .string = c.name } });
-    try entries.append(a, .{ .key = .{ .int = SchemaKey.TYPE }, .value = .{ .string = c.col_type.toString() } });
-    if (c.unit) |v| try entries.append(a, .{ .key = .{ .int = SchemaKey.UNIT }, .value = .{ .string = v } });
-    if (c.format) |v| try entries.append(a, .{ .key = .{ .int = SchemaKey.FORMAT }, .value = .{ .string = v } });
-    return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-fn encodeDataValue(v: types.DataValue) Value {
-    return switch (v) {
-        .string => |s| .{ .string = s },
-        .int => |i| Value.int(i),
-        .uint => |u| .{ .uint = u },
-        .float => |f| .{ .float = f },
-        .boolean => |b| .{ .boolean = b },
-        .null_val => .null_val,
-    };
-}
-
-/// A DATA row is either a positional array (`row_keys == null`, the
-/// common case) or a dict (string-keyed map, `row_keys` names each
-/// positional entry in `row`) — mirrors the TS reference's
-/// `DataMessage.row: unknown[] | Record<string, unknown>`. See
-/// `types.DataMessage.row_keys`'s doc comment for why field names live in
-/// a side array rather than widening `DataRow` itself.
-fn encodeDataRow(a: Allocator, row: types.DataRow, row_keys: ?[]const []const u8) Allocator.Error!Value {
-    if (row_keys) |keys| {
-        const entries = try a.alloc(Entry, row.len);
-        for (row, 0..) |v, i| entries[i] = .{ .key = .{ .str = keys[i] }, .value = encodeDataValue(v) };
-        return .{ .map = entries };
-    }
-    const items = try a.alloc(Value, row.len);
-    for (row, 0..) |v, i| items[i] = encodeDataValue(v);
-    return .{ .array = items };
-}
-
-fn encodeEnv(a: Allocator, env: types.EnvInfo) Allocator.Error!Value {
-    var entries: std.ArrayList(Entry) = .empty;
-    try entries.append(a, .{ .key = .{ .int = EnvKey.VIEWPORT_VERSION }, .value = Value.int(env.viewport_version) });
-    if (env.size_unit) |v| try entries.append(a, .{ .key = .{ .int = EnvKey.SIZE_UNIT }, .value = .{ .string = v } });
-    try entries.append(a, .{ .key = .{ .int = EnvKey.DISPLAY_WIDTH }, .value = Value.int(env.display_width) });
-    try entries.append(a, .{ .key = .{ .int = EnvKey.DISPLAY_HEIGHT }, .value = Value.int(env.display_height) });
-    try entries.append(a, .{ .key = .{ .int = EnvKey.PIXEL_DENSITY }, .value = Value.num(env.pixel_density) });
-    if (env.physical_width_mm) |v| try entries.append(a, .{ .key = .{ .int = EnvKey.PHYSICAL_WIDTH_MM }, .value = Value.num(v) });
-    if (env.physical_height_mm) |v| try entries.append(a, .{ .key = .{ .int = EnvKey.PHYSICAL_HEIGHT_MM }, .value = Value.num(v) });
-    try entries.append(a, .{ .key = .{ .int = EnvKey.GPU }, .value = .{ .boolean = env.gpu } });
-    if (env.gpu_api) |v| try entries.append(a, .{ .key = .{ .int = EnvKey.GPU_API }, .value = .{ .string = v } });
-    try entries.append(a, .{ .key = .{ .int = EnvKey.COLOR_DEPTH }, .value = Value.int(env.color_depth) });
-    if (env.video_decode) |vd| {
-        const items = try a.alloc(Value, vd.len);
-        for (vd, 0..) |s, i| items[i] = .{ .string = s };
-        try entries.append(a, .{ .key = .{ .int = EnvKey.VIDEO_DECODE }, .value = .{ .array = items } });
-    }
-    try entries.append(a, .{ .key = .{ .int = EnvKey.REMOTE }, .value = .{ .boolean = env.remote } });
-    try entries.append(a, .{ .key = .{ .int = EnvKey.LATENCY_MS }, .value = Value.num(env.latency_ms) });
-    if (env.text_metrics) |tm| try entries.append(a, .{ .key = .{ .int = EnvKey.TEXT_METRICS }, .value = .{ .string = tm.toString() } });
-    return .{ .map = try entries.toOwnedSlice(a) };
-}
-
-// ── String <-> enum tables (local to this codec) ────────────────────
-
-fn columnTypeFromString(s: []const u8) ?types.ColumnType {
-    const map = std.StaticStringMap(types.ColumnType).initComptime(.{
-        .{ "string", .string },   .{ "uint64", .uint64 }, .{ "int64", .int64 },
-        .{ "float64", .float64 }, .{ "bool", .bool },     .{ "timestamp", .timestamp },
+    if (T == []const u8) return w.fieldBlob(e.id, .varint, v);
+    if (T == types.Spacing) return w.fieldBlob(e.id, .varint, switch (v) {
+        .uniform => |n| std.mem.asBytes(&n),
+        inline else => |list| std.mem.asBytes(&list),
     });
-    return map.get(s);
+    if (comptime isSlice(T)) {
+        try w.beginList(e.id, .varint);
+        for (v) |item| switch (@TypeOf(item)) {
+            u32 => try w.itemVarint(4, item),
+            []const u8 => try w.itemBlob(e.prefix, item),
+            else => {
+                try w.beginItem(e.prefix);
+                try content(w, item);
+                try w.endItem();
+            },
+        };
+        return w.endList();
+    }
+    try w.beginBlob(e.id, .varint);
+    try content(w, v);
+    try w.endBlob();
 }
 
-fn inputKindFromString(s: []const u8) ?types.InputKind {
-    const map = std.StaticStringMap(types.InputKind).initComptime(.{
-        .{ "click", .click },                   .{ "hover", .hover },
-        .{ "focus", .focus },                   .{ "blur", .blur },
-        .{ "key", .key },                       .{ "value_change", .value_change },
-        .{ "canvas_pointer", .canvas_pointer }, .{ "canvas_key", .canvas_key },
-        .{ "scroll", .scroll },                 .{ "pointer_down", .pointer_down },
-        .{ "pointer_up", .pointer_up },         .{ "pointer_move", .pointer_move },
-    });
-    return map.get(s);
+/// Write everything in a message.
+fn content(w: *Writer, value: anytype) EncodeError!void {
+    const T = @TypeOf(value);
+    if (T == CellValue or T == DataValue) return putValue(w, value, 1);
+    return putFields(w, comptime fieldsOf(T), value, &.{}, 0);
 }
 
-// ── Decode: cbor.Value -> WireMessage ───────────────────────────────
-
-fn expectArr(v: Value) EncodingError![]const Value {
-    return v.asArray() catch error.InvalidVector;
-}
-
-pub fn valueToMessage(a: Allocator, value: Value) EncodingError!WireMessage {
-    const tuple = try expectArr(value);
-    if (tuple.len == 0) return error.InvalidVector;
-    const op = tuple[0].asI64() catch return error.InvalidVector;
-
-    const least: usize = switch (op) {
-        OP_TREE, OP_PATCH, OP_INPUT, OP_ENV, OP_UPDATE => 2,
-        else => 3,
-    };
-    if (tuple.len < least) return error.InvalidVector;
-
-    return switch (op) {
-        OP_SET => .{ .define = .{
-            .slot = try narrow(u32, tuple[1]),
-            .value = try decodeSlotValue(a, tuple[2]),
-        } },
-        OP_TREE => .{ .tree = .{ .root = try decodeNode(a, tuple[1]) } },
-        OP_PATCH => blk: {
-            const ops_arr = try expectArr(tuple[1]);
-            const ops = try a.alloc(types.PatchOp, ops_arr.len);
-            for (ops_arr, 0..) |ov, i| ops[i] = try decodePatchOp(a, ov);
-            break :blk .{ .patch = .{ .ops = ops } };
-        },
-        OP_DATA => blk: {
-            const row_decoded = try decodeDataRow(a, tuple[2]);
-            break :blk .{ .data = .{
-                .schema_ref = if (tuple[1].isNull()) null else try narrow(u32, tuple[1]),
-                .row = row_decoded.row,
-                .row_keys = row_decoded.keys,
-            } };
-        },
-        OP_SCHEMA => blk: {
-            const cols_arr = try expectArr(tuple[2]);
-            const cols = try a.alloc(types.SchemaColumn, cols_arr.len);
-            for (cols_arr, 0..) |cv, i| cols[i] = try decodeSchemaColumn(cv);
-            break :blk .{ .schema = .{ .slot = try narrow(u32, tuple[1]), .columns = cols } };
-        },
-        OP_INPUT => .{ .input_msg = .{ .event = try decodeInputEvent(tuple[1]) } },
-        OP_ENV => .{ .env = .{ .env_info = try decodeEnv(a, tuple[1]) } },
-        OP_ERROR => .{ .error_msg = .{
-            .code = try tuple[1].asString(),
-            .message = try tuple[2].asString(),
-            .slot = if (tuple.len > 3 and !tuple[3].isNull()) try narrow(u32, tuple[3]) else null,
-            .node = if (tuple.len > 4 and !tuple[4].isNull()) try narrow(u32, tuple[4]) else null,
-        } },
-        OP_UPDATE => blk: {
-            const updates_arr = try expectArr(tuple[1]);
-            const updates = try a.alloc(types.CellUpdateWire, updates_arr.len);
-            for (updates_arr, 0..) |uv, i| {
-                const ut = try expectArr(uv);
-                if (ut.len < 3) return error.InvalidVector;
-                const attach: []const types.AttachEntryWire = if (ut.len > 3 and !ut[3].isNull()) attach_blk: {
-                    const attach_map = try ut[3].asMap();
-                    const items = try a.alloc(types.AttachEntryWire, attach_map.len);
-                    for (attach_map, 0..) |e, j| {
-                        const slot_str = switch (e.key) {
-                            .str => |s| s,
-                            .int => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-                        };
-                        const slot = std.fmt.parseInt(u32, slot_str, 10) catch return error.InvalidVector;
-                        items[j] = .{ .slot = slot, .value = try decodeCellValue(a, e.value) };
-                    }
-                    break :attach_blk items;
-                } else &.{};
-                updates[i] = .{
-                    .slot = try narrow(u32, ut[0]),
-                    .value = try decodeCellValue(a, ut[1]),
-                    .seq = try narrow(u32, ut[2]),
-                    .attach = attach,
-                };
+/// Write the properties of `value` that are in `entries`, and between them
+/// those of `unknown` whose key has the same `bit`.
+fn putFields(w: *Writer, comptime entries: []const Entry, value: anytype, unknown: []const types.UnknownProp, bit: u32) EncodeError!void {
+    @setEvalBranchQuota(10_000);
+    var pass: Unknown = .{ .left = unknown, .bit = bit };
+    inline for (entries) |e| {
+        const v = @field(value, e.prop);
+        const T = @TypeOf(v);
+        const set = if (@typeInfo(T) == .optional) v else @as(?T, v);
+        if (set) |x| {
+            const skip = if (!e.omit) false else if (comptime isSlice(T)) v.len == 0 else std.meta.eql(v, comptime std.meta.fieldInfo(@TypeOf(value), @field(std.meta.FieldEnum(@TypeOf(value)), e.prop)).defaultValue().?);
+            const mine = if (e.tag) |tag| x == @field(std.meta.Tag(@TypeOf(x)), tag) else true;
+            if (mine and !skip) {
+                if (unknown.len > 0) try pass.until(w, e.id);
+                try put(w, e, if (e.tag) |tag| @field(x, tag) else x);
             }
-            break :blk .{ .update = .{ .updates = updates } };
-        },
-        OP_SUBSCRIBE => blk: {
-            const subs_arr = try expectArr(tuple[1]);
-            const subs = try a.alloc(types.CellSubscription, subs_arr.len);
-            for (subs_arr, 0..) |sv, i| {
-                const st = try expectArr(sv);
-                if (st.len < 1) return error.InvalidVector;
-                const max_rate: ?f64 = if (st.len > 1 and !st[1].isNull()) try st[1].asF64() else null;
-                const debounce: ?u32 = if (st.len > 2 and !st[2].isNull()) try narrow(u32, st[2]) else null;
-                const coalesce: types.CoalesceMode = if (st.len > 3 and !st[3].isNull()) blk2: {
-                    const s = try st[3].asString();
-                    break :blk2 if (std.mem.eql(u8, s, "batch")) .batch else .latest;
-                } else .latest;
-                const attach: []const u32 = if (st.len > 4 and !st[4].isNull()) attach_blk: {
-                    const attach_arr = try expectArr(st[4]);
-                    const items = try a.alloc(u32, attach_arr.len);
-                    for (attach_arr, 0..) |av, j| items[j] = try narrow(u32, av);
-                    break :attach_blk items;
-                } else &.{};
-                subs[i] = .{
-                    .slot = try narrow(u32, st[0]),
-                    .max_rate_hz = max_rate,
-                    .debounce_ms = debounce,
-                    .coalesce = coalesce,
-                    .attach = attach,
-                };
-            }
-            const unsub_arr = try expectArr(tuple[2]);
-            const unsub = try a.alloc(u32, unsub_arr.len);
-            for (unsub_arr, 0..) |uv, i| unsub[i] = try narrow(u32, uv);
-            break :blk .{ .subscribe = .{ .subscriptions = subs, .unsubscribe = unsub } };
-        },
-        else => error.UnknownOpcode,
-    };
+        }
+    }
+    if (unknown.len > 0) try pass.until(w, std.math.maxInt(u32));
 }
 
-fn decodeCellValue(a: Allocator, v: Value) EncodingError!CellValue {
-    return switch (v) {
-        .float => |f| .{ .number = f },
-        .uint => |u| .{ .number = @floatFromInt(u) },
-        .negint => |n| .{ .number = @floatFromInt(n) },
-        .string => |s| .{ .string = s },
-        .boolean => |b| .{ .boolean = b },
-        .array => |arr| blk: {
-            if (arr.len == 0 or arr[0] != .string) return error.InvalidVector;
-            const args = try a.alloc(CellValue, arr.len - 1);
-            for (arr[1..], 0..) |item, i| args[i] = try decodeCellValue(a, item);
-            break :blk .{ .expr = .{ .op = arr[0].string, .args = args } };
+/// Properties from a newer version, in the order of their numbers.
+const Unknown = struct {
+    left: []const types.UnknownProp,
+    bit: u32,
+
+    /// Write those before `id`. One with the same number has been replaced.
+    fn until(self: *Unknown, w: *Writer, id: u32) EncodeError!void {
+        while (self.left.len > 0) : (self.left = self.left[1..]) {
+            const p = self.left[0];
+            if (p.key & own_bit != self.bit) continue;
+            const number = p.key & ~@as(u32, own_bit);
+            if (number > id) return;
+            if (number == id) continue;
+            var r = Reader.init(p.raw, budgets) catch return error.UnsupportedValue;
+            const f = (r.next() catch null) orelse return error.UnsupportedValue;
+            try switch (f.hint) {
+                .fix1, .fix2, .fix4, .fix8 => w.fieldFixed(f.id, f.payload),
+                .len_varint => w.fieldBlob(f.id, .varint, f.payload),
+                .len_u16 => w.fieldBlob(f.id, .u16, f.payload),
+                .len_u32 => w.fieldBlob(f.id, .u32, f.payload),
+            };
+        }
+    }
+};
+
+fn putNodeProps(w: *Writer, comptime part: enum { look, own }, p: *const NodeProps) EncodeError!void {
+    return putFields(w, if (part == .look) &look_fields else &own_fields, p.*, p.unknown_props orelse &.{}, if (part == .look) 0 else own_bit);
+}
+
+/// The message Value: data of any shape.
+fn putValue(w: *Writer, value: anytype, depth: u32) EncodeError!void {
+    if (depth > max_value_depth) return error.TooDeep;
+    if (@TypeOf(value) == DataValue) return switch (value) {
+        .null_val => {},
+        .boolean => |b| w.fieldFixed(1, &.{@intFromBool(b)}),
+        .int => |n| putInteger(w, n),
+        .uint => |n| if (std.math.cast(i64, n)) |small| putInteger(w, small) else w.fieldFixed(3, std.mem.asBytes(&std.mem.nativeToLittle(u64, n))),
+        .float => |n| putNumber(w, n),
+        .string => |s| w.fieldBlob(5, .varint, s),
+    };
+    switch (value) {
+        .boolean => |b| try w.fieldFixed(1, &.{@intFromBool(b)}),
+        .number => |n| try putNumber(w, n),
+        .string => |s| try w.fieldBlob(5, .varint, s),
+        .expr => |x| {
+            try w.beginList(6, .varint);
+            try w.beginItem(.varint);
+            try w.fieldBlob(5, .varint, x.op);
+            try w.endItem();
+            for (x.args) |arg| {
+                try w.beginItem(.varint);
+                try putValue(w, arg, depth + 1);
+                try w.endItem();
+            }
+            try w.endList();
         },
-        .map => |entries| blk: {
-            // Only the `{states: {...}}` compound shape is supported —
-            // this is the only map-shaped CellValue the wire carries
-            // (see expr.ts's CompoundValue / expr.zig's Compound).
-            for (entries) |e| {
-                if (e.key == .str and std.mem.eql(u8, e.key.str, "states")) {
-                    const states_map = try e.value.asMap();
-                    const compound_entries = try a.alloc(expr_mod.CompoundEntry, states_map.len);
-                    for (states_map, 0..) |se, i| {
-                        const state_name = switch (se.key) {
-                            .str => |s| s,
-                            .int => return error.InvalidVector,
-                        };
-                        compound_entries[i] = .{ .state = state_name, .value = try decodeCellValue(a, se.value) };
-                    }
-                    break :blk .{ .compound = .{ .entries = compound_entries } };
+        .compound => |x| {
+            // {states: {...}}
+            try w.beginList(7, .varint);
+            try w.beginItem(.varint);
+            try w.fieldBlob(1, .varint, "states");
+            try w.beginBlob(2, .varint);
+            try w.beginList(7, .varint);
+            for (x.entries) |entry| {
+                try w.beginItem(.varint);
+                try w.fieldBlob(1, .varint, entry.state);
+                try w.beginBlob(2, .varint);
+                try putValue(w, entry.value, depth + 2);
+                try w.endBlob();
+                try w.endItem();
+            }
+            try w.endList();
+            try w.endBlob();
+            try w.endItem();
+            try w.endList();
+        },
+        .raw => return error.UnsupportedValue,
+    }
+}
+
+/// Whole numbers have only one form.
+fn putNumber(w: *Writer, n: f64) EncodeError!void {
+    if (@floor(n) == n and @abs(n) < 1 << 53) return putInteger(w, @intFromFloat(n));
+    const bits: u64 = @bitCast(n);
+    try w.fieldFixed(4, std.mem.asBytes(&std.mem.nativeToLittle(u64, bits)));
+}
+
+fn putInteger(w: *Writer, n: i64) EncodeError!void {
+    try w.beginList(2, .varint);
+    try w.itemZigzag(8, @bitCast(n));
+    try w.endList();
+}
+
+/// What one side of a connection sends. Remembers the looks sent.
+pub const Encoder = struct {
+    looks: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Holds the keys of `looks`.
+    arena: std.heap.ArenaAllocator,
+    /// The look being written, in the allocator of the current message.
+    scratch: std.ArrayList(u8) = .empty,
+    /// A message failed half way, so the other side may lack looks.
+    needs_tree: bool = false,
+
+    pub fn init(gpa: Allocator) Encoder {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Encoder) void {
+        self.arena.deinit();
+    }
+
+    /// A header and the message. The caller owns it.
+    pub fn frame(self: *Encoder, gpa: Allocator, msg: WireMessage, session: u64, seq: u64) EncodeError![]u8 {
+        var work: std.heap.ArenaAllocator = .init(gpa);
+        defer work.deinit();
+        return wire.encodeFrame(gpa, msg.messageType(), try self.encode(work.allocator(), msg), session, seq);
+    }
+
+    /// The message without a header. `a` should be an arena.
+    pub fn encode(self: *Encoder, a: Allocator, msg: WireMessage) EncodeError![]const u8 {
+        var w: Writer = .init(a);
+        switch (msg) {
+            .tree => |m| return self.tree(a, &m.root),
+            .patch => |m| return self.patch(a, m.ops),
+            .define => |m| {
+                try w.fieldFixed(1, std.mem.asBytes(&std.mem.nativeToLittle(u32, m.slot)));
+                // Viewers and apps in Zig know no other kind.
+                if (m.value != .cell) return error.UnsupportedMessage;
+                try w.beginBlob(2, .varint);
+                try putValue(&w, m.value.cell, 1);
+                try w.endBlob();
+            },
+            .env => |m| try content(&w, m.env_info),
+            .input_msg => return error.UnsupportedMessage,
+            inline .data, .schema, .error_msg, .update, .subscribe => |m| try content(&w, m),
+        }
+        return w.list.items;
+    }
+
+    /// The lists of a tree or patch, each being written by itself. Fields 1 to 7.
+    const Columns = struct {
+        w: [7]Writer,
+
+        fn init(a: Allocator) EncodeError!Columns {
+            var self: Columns = .{ .w = @splat(.init(a)) };
+            for (&self.w, 1..) |*w, id| try w.beginList(@intCast(id), .varint);
+            return self;
+        }
+
+        /// The lists that have items, one after the other.
+        fn finish(self: *Columns, a: Allocator) EncodeError![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (&self.w) |*w| {
+                // A field's number and size take a byte each until the list is closed.
+                if (w.list.items.len == 2) continue;
+                try w.endList();
+                try out.appendSlice(a, w.list.items);
+            }
+            return out.items;
+        }
+    };
+
+    fn tree(self: *Encoder, a: Allocator, root: *const types.VNode) EncodeError![]const u8 {
+        self.needs_tree = true;
+        self.looks = .empty;
+        self.scratch = .empty;
+        _ = self.arena.reset(.retain_capacity);
+        var out: Columns = try .init(a);
+        var expected: u32 = 0;
+        try self.add(a, &out, &expected, root, 1);
+        const bytes = try out.finish(a);
+        self.needs_tree = false;
+        return bytes;
+    }
+
+    fn patch(self: *Encoder, a: Allocator, ops: []const types.PatchOp) EncodeError![]const u8 {
+        if (self.needs_tree) return error.NeedsTree;
+        errdefer self.needs_tree = true;
+        self.scratch = .empty;
+        var out: Columns = try .init(a);
+        var expected: u32 = 0;
+        const w = &out.w[6];
+        for (ops) |*op| {
+            try w.beginItem(.varint);
+            try put(w, .{ .id = 1, .prop = "" }, op.target);
+            if (op.set) |*set| {
+                inline for (.{ .look, .own }, 2..) |part, id| {
+                    var inner: Writer = .init(a);
+                    try putNodeProps(&inner, part, set);
+                    if (inner.list.items.len > 0) try w.fieldBlob(id, .varint, inner.list.items);
                 }
             }
-            return error.InvalidVector;
-        },
-        .bytes, .null_val => error.UnsupportedValue,
-    };
-}
-
-fn decodeSlotValue(a: Allocator, v: Value) EncodingError!types.SlotValue {
-    const kind_val = v.mapGetInt(SlotKey.KIND) orelse return error.InvalidVector;
-    const kind = try kind_val.asString();
-    if (!std.mem.eql(u8, kind, "cell")) return error.UnsupportedMessage; // legacy kinds not carried over the wire yet
-    const value_val = v.mapGetStr("value") orelse return error.InvalidVector;
-    return .{ .cell = try decodeCellValue(a, value_val) };
-}
-
-fn decodeNode(a: Allocator, v: Value) EncodingError!types.VNode {
-    const entries = try v.asMap();
-    const id_val = v.mapGetInt(NodeKey.ID) orelse return error.InvalidVector;
-    const type_val = v.mapGetInt(NodeKey.TYPE) orelse return error.InvalidVector;
-    const type_str = try type_val.asString();
-    const node_type = types.NodeType.fromString(type_str) orelse return error.InvalidVector;
-
-    const props = try props_mod.decode(a, entries, &.{ NodeKey.ID, NodeKey.TYPE, NodeKey.CHILDREN });
-
-    var children: []types.VNode = &.{};
-    if (v.mapGetInt(NodeKey.CHILDREN)) |cv| {
-        const child_arr = try expectArr(cv);
-        const kids = try a.alloc(types.VNode, child_arr.len);
-        for (child_arr, 0..) |c, i| kids[i] = try decodeNode(a, c);
-        children = kids;
-    }
-
-    return .{
-        .id = try narrow(u32, id_val),
-        .node_type = node_type,
-        .props = props,
-        .children = children,
-    };
-}
-
-fn decodePatchOp(a: Allocator, v: Value) EncodingError!types.PatchOp {
-    const target_val = v.mapGetInt(PatchKey.TARGET) orelse return error.InvalidVector;
-    var op = types.PatchOp{ .target = try narrow(u32, target_val) };
-
-    if (v.mapGetInt(PatchKey.SET)) |set_val| {
-        op.set = try props_mod.decode(a, try set_val.asMap(), &.{});
-    }
-    if (v.mapGetInt(PatchKey.REMOVE)) |rv| op.remove = try rv.asBool();
-    if (v.mapGetInt(PatchKey.REPLACE)) |rv| op.replace = try decodeNode(a, rv);
-
-    if (v.mapGetInt(PatchKey.CHILDREN_INSERT)) |ci| {
-        const index_val = ci.mapGetInt(PatchKey.INDEX) orelse return error.InvalidVector;
-        const node_val = ci.mapGetInt(PatchKey.NODE) orelse return error.InvalidVector;
-        op.children_insert = .{ .index = try narrow(u32, index_val), .node = try decodeNode(a, node_val) };
-    }
-    if (v.mapGetInt(PatchKey.CHILDREN_REMOVE)) |cr| {
-        const index_val = cr.mapGetInt(PatchKey.INDEX) orelse return error.InvalidVector;
-        op.children_remove = .{ .index = try narrow(u32, index_val) };
-    }
-    if (v.mapGetInt(PatchKey.CHILDREN_MOVE)) |cm| {
-        const from_val = cm.mapGetInt(PatchKey.FROM) orelse return error.InvalidVector;
-        const to_val = cm.mapGetInt(PatchKey.TO) orelse return error.InvalidVector;
-        op.children_move = .{ .from = try narrow(u32, from_val), .to = try narrow(u32, to_val) };
-    }
-    if (v.mapGetInt(PatchKey.TRANSITION)) |tv| op.transition_ref = try narrow(u32, tv);
-
-    return op;
-}
-
-fn decodeInputEvent(v: Value) EncodingError!types.InputEvent {
-    const kind_val = v.mapGetInt(1) orelse return error.InvalidVector;
-    const kind = inputKindFromString(try kind_val.asString()) orelse return error.InvalidVector;
-    var e = types.InputEvent{ .kind = kind };
-    if (v.mapGetInt(0)) |tv| e.target = try narrow(u32, tv);
-    if (v.mapGetInt(2)) |kv| e.key_name = try kv.asString();
-    if (v.mapGetInt(3)) |vv| e.value = try vv.asString();
-    if (v.mapGetInt(4)) |xv| e.x = @floatCast(try xv.asF64());
-    if (v.mapGetInt(5)) |yv| e.y = @floatCast(try yv.asF64());
-    if (v.mapGetInt(6)) |bv| e.button = try narrow(u32, bv);
-    if (v.mapGetInt(7)) |av| e.action = try av.asString();
-    if (v.mapGetInt(8)) |stv| e.scroll_top = @floatCast(try stv.asF64());
-    if (v.mapGetInt(9)) |slv| e.scroll_left = @floatCast(try slv.asF64());
-    return e;
-}
-
-fn decodeSchemaColumn(v: Value) EncodingError!types.SchemaColumn {
-    const id_val = v.mapGetInt(SchemaKey.ID) orelse return error.InvalidVector;
-    const name_val = v.mapGetInt(SchemaKey.NAME) orelse return error.InvalidVector;
-    const type_val = v.mapGetInt(SchemaKey.TYPE) orelse return error.InvalidVector;
-    const col_type = columnTypeFromString(try type_val.asString()) orelse return error.InvalidVector;
-    var c = types.SchemaColumn{
-        .id = try narrow(u32, id_val),
-        .name = try name_val.asString(),
-        .col_type = col_type,
-    };
-    if (v.mapGetInt(SchemaKey.UNIT)) |uv| c.unit = try uv.asString();
-    if (v.mapGetInt(SchemaKey.FORMAT)) |fv| c.format = try fv.asString();
-    return c;
-}
-
-fn decodeDataValue(v: Value) EncodingError!types.DataValue {
-    return switch (v) {
-        .string => |s| .{ .string = s },
-        .uint => |u| .{ .uint = u },
-        .negint => |n| .{ .int = n },
-        .float => |f| .{ .float = f },
-        .boolean => |b| .{ .boolean = b },
-        .null_val => .{ .null_val = {} },
-        else => error.InvalidVector,
-    };
-}
-
-const DecodedDataRow = struct { row: types.DataRow, keys: ?[]const []const u8 };
-
-/// A DATA row is either a positional array (`keys == null`) or a
-/// string-keyed dict (CBOR map — see the golden vector's data-dict-row:
-/// `{id, name, ahead, behind}`), mirroring the TS reference's
-/// `DataMessage.row: unknown[] | Record<string, unknown>`. Field names for
-/// a dict row are returned alongside the row (see
-/// `types.DataMessage.row_keys`'s doc comment for why they live in a
-/// side array rather than widening `DataRow` itself).
-fn decodeDataRow(a: Allocator, v: Value) EncodingError!DecodedDataRow {
-    return switch (v) {
-        .array => |arr| blk: {
-            const row = try a.alloc(types.DataValue, arr.len);
-            for (arr, 0..) |item, i| row[i] = try decodeDataValue(item);
-            break :blk .{ .row = row, .keys = null };
-        },
-        .map => |entries| blk: {
-            const row = try a.alloc(types.DataValue, entries.len);
-            const keys = try a.alloc([]const u8, entries.len);
-            for (entries, 0..) |e, i| {
-                row[i] = try decodeDataValue(e.value);
-                keys[i] = switch (e.key) {
-                    .str => |s| s,
-                    .int => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-                };
+            if (op.children_insert) |*c| {
+                try put(w, .{ .id = 4, .prop = "" }, c.index);
+                try self.add(a, &out, &expected, &c.node, 1);
             }
-            break :blk .{ .row = row, .keys = keys };
-        },
-        else => error.InvalidVector,
-    };
-}
-
-fn decodeEnv(a: Allocator, v: Value) EncodingError!types.EnvInfo {
-    var env = types.EnvInfo{};
-    if (v.mapGetInt(EnvKey.VIEWPORT_VERSION)) |vv| env.viewport_version = try narrow(u32, vv);
-    if (v.mapGetInt(EnvKey.SIZE_UNIT)) |vv| env.size_unit = try vv.asString();
-    if (v.mapGetInt(EnvKey.DISPLAY_WIDTH)) |vv| env.display_width = try narrow(u32, vv);
-    if (v.mapGetInt(EnvKey.DISPLAY_HEIGHT)) |vv| env.display_height = try narrow(u32, vv);
-    if (v.mapGetInt(EnvKey.PIXEL_DENSITY)) |vv| env.pixel_density = @floatCast(try vv.asF64());
-    if (v.mapGetInt(EnvKey.PHYSICAL_WIDTH_MM)) |vv| env.physical_width_mm = @floatCast(try vv.asF64());
-    if (v.mapGetInt(EnvKey.PHYSICAL_HEIGHT_MM)) |vv| env.physical_height_mm = @floatCast(try vv.asF64());
-    if (v.mapGetInt(EnvKey.GPU)) |vv| env.gpu = try vv.asBool();
-    if (v.mapGetInt(EnvKey.GPU_API)) |vv| env.gpu_api = try vv.asString();
-    if (v.mapGetInt(EnvKey.COLOR_DEPTH)) |vv| env.color_depth = try narrow(u32, vv);
-    if (v.mapGetInt(EnvKey.VIDEO_DECODE)) |vv| {
-        const arr = try expectArr(vv);
-        const items = try a.alloc([]const u8, arr.len);
-        for (arr, 0..) |item, i| items[i] = try item.asString();
-        env.video_decode = items;
-    }
-    if (v.mapGetInt(EnvKey.REMOTE)) |vv| env.remote = try vv.asBool();
-    if (v.mapGetInt(EnvKey.LATENCY_MS)) |vv| env.latency_ms = @floatCast(try vv.asF64());
-    if (v.mapGetInt(EnvKey.TEXT_METRICS)) |vv| env.text_metrics = types.TextMetrics.fromString(try vv.asString());
-    return env;
-}
-
-// ── Tests ────────────────────────────────────────────────────────────
-
-test "encodeWireFrame/decodeWireFrame round trip through FrameReader" {
-    const allocator = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const msg = WireMessage{ .define = .{
-        .slot = 300,
-        .value = .{ .cell = .{ .number = 42 } },
-    } };
-
-    const frame_bytes = try encodeWireFrame(arena, msg, 0xdeadbeef, 7);
-
-    // Direct decode (no streaming).
-    const direct = try decodeWireFrame(arena, frame_bytes);
-    try std.testing.expectEqual(types.MessageType.define, direct.header.msg_type);
-    try std.testing.expectEqual(@as(u64, 0xdeadbeef), direct.header.session);
-    try std.testing.expectEqual(@as(u64, 7), direct.header.seq);
-    try std.testing.expectEqual(@as(u32, 300), direct.message.define.slot);
-    try std.testing.expectEqual(@as(f64, 42), direct.message.define.value.cell.number);
-
-    // Streamed through FrameReader, split mid-header to exercise buffering
-    // (same pattern as core/golden.zig's "golden frames" test).
-    var reader = wire.FrameReader.init(allocator);
-    defer reader.deinit();
-
-    const split = 5;
-    {
-        var frames = try reader.feed(frame_bytes[0..split]);
-        defer frames.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 0), frames.items.len);
-    }
-    {
-        var frames = try reader.feed(frame_bytes[split..]);
-        defer {
-            for (frames.items) |f| allocator.free(@constCast(f.payload));
-            frames.deinit(allocator);
+            if (op.children_remove) |c| try put(w, .{ .id = 5, .prop = "" }, c.index);
+            if (op.children_move) |c| {
+                try put(w, .{ .id = 6, .prop = "" }, c.from);
+                try put(w, .{ .id = 7, .prop = "" }, c.to);
+            }
+            if (op.remove) try put(w, .{ .id = 8, .prop = "" }, true);
+            if (op.replace) |*node| {
+                try put(w, .{ .id = 9, .prop = "" }, true);
+                try self.add(a, &out, &expected, node, 1);
+            }
+            if (op.transition_ref) |ref| try put(w, .{ .id = 10, .prop = "" }, ref);
+            try w.endItem();
         }
-        try std.testing.expectEqual(@as(usize, 1), frames.items.len);
-        const decoded = try decodeMessage(arena, frames.items[0].payload);
-        try std.testing.expectEqual(@as(u32, 300), decoded.define.slot);
-        try std.testing.expectEqual(@as(f64, 42), decoded.define.value.cell.number);
+        return out.finish(a);
     }
-}
 
-test "WireMessage.asProtocolMessage / fromProtocolMessage" {
-    const msg = WireMessage{ .env = .{ .env_info = .{} } };
-    const proto = msg.asProtocolMessage().?;
-    try std.testing.expectEqual(types.MessageType.env, proto.messageType());
+    fn add(self: *Encoder, a: Allocator, out: *Columns, expected: *u32, node: *const types.VNode, depth: u32) EncodeError!void {
+        if (depth > max_tree_depth) return error.TooDeep;
+        self.scratch.clearRetainingCapacity();
+        var w: Writer = .init(a);
+        w.list = self.scratch;
+        try putNodeProps(&w, .look, &node.props);
+        self.scratch = w.list;
+        const look = w.list.items;
+        var shown: u32 = 0;
+        if (look.len > 0) {
+            const known = try self.looks.getOrPut(self.arena.allocator(), look);
+            if (!known.found_existing) {
+                known.key_ptr.* = try self.arena.allocator().dupe(u8, look);
+                known.value_ptr.* = self.looks.count();
+                try out.w[0].itemBlob(.varint, look);
+            }
+            shown = known.value_ptr.*;
+        }
+        try out.w[1].itemZigzag(4, node.id -% expected.*);
+        expected.* = node.id +% 1;
+        try out.w[2].itemFixed(&.{@intFromEnum(node.node_type)});
+        try out.w[3].itemVarint(4, shown);
+        try out.w[4].itemVarint(4, node.children.len);
+        try out.w[5].beginItem(.varint);
+        try putNodeProps(&out.w[5], .own, &node.props);
+        try out.w[5].endItem();
+        for (node.children) |*child| try self.add(a, out, expected, child, depth + 1);
+    }
+};
 
-    const back = WireMessage.fromProtocolMessage(proto);
-    try std.testing.expectEqual(types.MessageType.env, back.messageType());
+// ── Decoding ───────────────────────────────────────────────────────
 
-    // ERROR/UPDATE have no ProtocolMessage representation (see this file's
-    // header comment on why: viewer.zig's exhaustive switch is out of
-    // ownership scope, so ProtocolMessage itself was not widened).
-    const err_msg = WireMessage{ .error_msg = .{ .code = "x", .message = "y" } };
-    try std.testing.expect(err_msg.asProtocolMessage() == null);
-}
-
-test "damaged frames are refused without a crash" {
-    var random = std.Random.DefaultPrng.init(7);
-    const r = random.random();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var kids = [_]types.VNode{.{ .id = 2, .node_type = .text, .props = .{
-        .runs = &.{.{ .text = "a", .weight = .semibold }},
-        .rules = &.{.{ .axis = .height, .source = .{ .height_of = 1 } }},
-        .range = .{ .value = 3, .split = .{ .track = 1, .stacked = true } },
-        .collection = .{ .rows = 9, .sort = .ascending },
-    }, .children = &.{} }};
-    const good = try a.dupe(u8, try encodeMessage(a, .{ .tree = .{ .root = .{ .id = 1, .node_type = .box, .props = .{
-        .padding = .{ .axis = .{ 1, 2 } },
-        .border = .{ .width = .{ .sides = .{ 0, 0, 1, 0 } }, .color = .{ .slot = 4 } },
-        .picture = .{ .icon = .check },
-    }, .children = &kids } } }));
-    _ = try decodeMessage(a, good);
-    var one = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer one.deinit();
-    for (0..20_000) |_| {
-        _ = one.reset(.retain_capacity);
-        const bytes = try one.allocator().dupe(u8, good);
-        for (0..r.intRangeAtMost(usize, 1, 4)) |_| bytes[r.uintLessThan(usize, bytes.len)] = r.int(u8);
-        const end = if (r.boolean()) bytes.len else r.uintLessThan(usize, bytes.len);
-        const got = decodeMessage(one.allocator(), bytes[0..end]) catch continue;
-        // What is accepted can be sent on.
-        _ = encodeMessage(one.allocator(), got) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {},
+fn get(comptime T: type, comptime e: Entry, a: Allocator, field: reader.Field) DecodeError!?T {
+    const bytes = field.payload;
+    if (comptime Bits(T)) |B| {
+        if (field.hint != comptime @field(reader.WireHint, std.fmt.comptimePrint("fix{d}", .{@sizeOf(B)}))) return error.WrongForm;
+        const bits = std.mem.readInt(B, bytes[0..@sizeOf(B)], .little);
+        return switch (@typeInfo(T)) {
+            .bool => bits != 0,
+            // A name this build does not know leaves the property unset.
+            .@"enum" => std.enums.fromInt(T, bits),
+            else => @bitCast(bits),
         };
     }
-    const deep = [_]u8{0x81} ** 100_000;
-    try std.testing.expectError(error.TooDeep, decodeMessage(one.allocator(), &deep));
-    const long = [_]u8{ 0x82, 0x03, 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-    try std.testing.expectError(error.Truncated, decodeMessage(one.allocator(), &long));
+    if (field.hint != .len_varint) return error.WrongForm;
+    if (T == types.Spacing) return switch (bytes.len) {
+        4 => .{ .uniform = float(bytes[0..4]) },
+        8 => .{ .axis = .{ float(bytes[0..4]), float(bytes[4..8]) } },
+        16 => .{ .sides = .{ float(bytes[0..4]), float(bytes[4..8]), float(bytes[8..12]), float(bytes[12..16]) } },
+        else => error.WrongForm,
+    };
+    if (T != []const u8 and comptime isSlice(T)) {
+        const Item = std.meta.Child(T);
+        var out: std.ArrayList(Item) = .empty;
+        if (Item == u32) {
+            var it: Numbers = .{ .bytes = bytes };
+            while (it.bytes.len > 0) try out.append(a, try it.next());
+        } else {
+            var it: Items = .{ .bytes = bytes, .prefix = e.prefix };
+            while (try it.next()) |item| try out.append(a, try read(Item, a, item));
+        }
+        return out.items;
+    }
+    return try read(T, a, bytes);
 }
+
+fn utf8(bytes: []const u8) DecodeError![]const u8 {
+    return if (std.unicode.utf8ValidateSlice(bytes)) bytes else error.WrongForm;
+}
+
+fn float(b: *const [4]u8) f32 {
+    return @bitCast(std.mem.readInt(u32, b, .little));
+}
+
+const Items = struct {
+    bytes: []const u8,
+    prefix: writer.ListItemPrefix = .varint,
+
+    fn next(self: *Items) DecodeError!?[]const u8 {
+        if (self.bytes.len == 0) return null;
+        const size: varint.Decoded = switch (self.prefix) {
+            else => .{ .value = self.bytes[0], .len = 1 },
+            .varint => try varint.decodeLength(self.bytes),
+        };
+        const rest = self.bytes[size.len..];
+        if (size.value > rest.len) return error.Truncated;
+        const n: usize = @intCast(size.value);
+        self.bytes = rest[n..];
+        return rest[0..n];
+    }
+};
+
+/// A list of 32-bit numbers, packed as varints.
+const Numbers = struct {
+    bytes: []const u8 = &.{},
+
+    /// The list must have another one.
+    fn next(self: *Numbers) DecodeError!u32 {
+        // Most are under 128.
+        if (self.bytes.len > 0 and self.bytes[0] < 0x80) {
+            defer self.bytes = self.bytes[1..];
+            return self.bytes[0];
+        }
+        const n = try varint.decodeHeader(self.bytes);
+        self.bytes = self.bytes[n.len..];
+        return n.value;
+    }
+};
+
+/// Set the property that `field` holds. False if the value is not known here.
+fn assign(comptime e: Entry, a: Allocator, out: anytype, field: reader.Field) DecodeError!bool {
+    const F = @FieldType(std.meta.Child(@TypeOf(out)), e.prop);
+    const V = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    if (e.tag) |tag| {
+        @field(out, e.prop) = @unionInit(V, tag, try get(@FieldType(V, tag), e, a, field) orelse return false);
+    } else @field(out, e.prop) = try get(V, e, a, field) orelse return false;
+    return true;
+}
+
+fn read(comptime T: type, a: Allocator, bytes: []const u8) DecodeError!T {
+    if (T == []const u8) return utf8(bytes);
+    if (T == CellValue or T == DataValue) return readValue(T, a, bytes, 1);
+    const entries = comptime fieldsOf(T);
+    var out: T = undefined;
+    inline for (std.meta.fields(T)) |f| if (f.defaultValue()) |v| {
+        @field(out, f.name) = v;
+    } else if (comptime isSlice(f.type)) {
+        @field(out, f.name) = &.{};
+    };
+    comptime var needed: u64 = 0;
+    comptime for (entries) |e| if (e.req) {
+        needed |= 1 << e.id;
+    };
+    var seen: u64 = 0;
+    var r = try Reader.init(bytes, budgets);
+    while (try r.next()) |field| switch (field.id) {
+        inline 1...entries.len => |id| {
+            if (try assign(entries[id - 1], a, &out, field)) seen |= 1 << id;
+        },
+        else => {},
+    };
+    if (seen & needed != needed) return error.Missing;
+    // One of the kinds of source.
+    if (T == types.SizeRule and seen & 0b111_1000 == 0) return error.Missing;
+    if (T == types.DataMessage) if (out.row_keys) |keys| if (keys.len != out.row.len) return error.WrongForm;
+    return out;
+}
+
+/// Set the properties that `bytes` holds, and keep those not known here.
+fn readNodeProps(a: Allocator, comptime entries: []const Entry, bit: u32, bytes: []const u8, p: *NodeProps) DecodeError!void {
+    var unknown: std.ArrayList(types.UnknownProp) = .empty;
+    var r = try Reader.init(bytes, budgets);
+    while (true) {
+        const start = r.pos;
+        const field = try r.next() orelse break;
+        const known = switch (field.id) {
+            inline 1...entries.len => |id| try assign(entries[id - 1], a, p, field),
+            else => false,
+        };
+        if (!known) try unknown.append(a, .{ .key = field.id | bit, .raw = bytes[start..r.pos] });
+    }
+    if (unknown.items.len > 0) {
+        if (p.unknown_props) |before| try unknown.insertSlice(a, 0, before);
+        p.unknown_props = unknown.items;
+    }
+}
+
+fn readValue(comptime T: type, a: Allocator, bytes: []const u8, depth: u32) DecodeError!T {
+    if (depth > max_value_depth) return error.TooDeep;
+    var r = try Reader.init(bytes, budgets);
+    const field = try r.next() orelse return if (T == DataValue) .null_val else error.UnsupportedValue;
+    if (try r.next() != null) return error.WrongForm;
+    const form: reader.WireHint = switch (field.id) {
+        1 => .fix1,
+        3, 4 => .fix8,
+        else => .len_varint,
+    };
+    if (field.hint != form) return error.WrongForm;
+    switch (field.id) {
+        1 => return .{ .boolean = field.payload[0] != 0 },
+        2 => {
+            const n = try varint.decodeLength(field.payload);
+            if (n.len != field.payload.len) return error.WrongForm;
+            const int: i64 = @bitCast(varint.zigzagDecode(n.value, 8));
+            if (T == CellValue) return .{ .number = @floatFromInt(int) };
+            return if (int >= 0) .{ .uint = @intCast(int) } else .{ .int = int };
+        },
+        3 => {
+            const n = std.mem.readInt(u64, field.payload[0..8], .little);
+            return if (T == CellValue) .{ .number = @floatFromInt(n) } else .{ .uint = n };
+        },
+        4 => {
+            const n: f64 = @bitCast(std.mem.readInt(u64, field.payload[0..8], .little));
+            if (@floor(n) == n and @abs(n) < 1 << 53) return error.WrongForm;
+            return if (T == CellValue) .{ .number = n } else .{ .float = n };
+        },
+        5 => return .{ .string = try utf8(field.payload) },
+        else => {},
+    }
+    if (T == DataValue) return error.UnsupportedValue;
+    if (field.id == 6) {
+        // An expression: its name, then the arguments.
+        var it: Items = .{ .bytes = field.payload };
+        const op = try readValue(CellValue, a, try it.next() orelse return error.UnsupportedValue, depth + 1);
+        if (op != .string) return error.UnsupportedValue;
+        var args: std.ArrayList(CellValue) = .empty;
+        while (try it.next()) |item| try args.append(a, try readValue(CellValue, a, item, depth + 1));
+        return .{ .expr = .{ .op = op.string, .args = args.items } };
+    }
+    if (field.id != 7) return error.UnsupportedValue;
+    // {states: {...}}, the only map that a cell can hold.
+    var outer: Items = .{ .bytes = field.payload };
+    const states = try readEntry(try outer.next() orelse return error.UnsupportedValue);
+    if (!std.mem.eql(u8, states.key, "states") or try outer.next() != null) return error.UnsupportedValue;
+    var inner = try Reader.init(states.value, budgets);
+    const map = try inner.next() orelse return error.UnsupportedValue;
+    if (map.id != 7 or try inner.next() != null) return error.UnsupportedValue;
+    if (map.hint != .len_varint) return error.WrongForm;
+    var entries: std.ArrayList(CompoundEntry) = .empty;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var it: Items = .{ .bytes = map.payload };
+    while (try it.next()) |item| {
+        const entry = try readEntry(item);
+        if ((try names.getOrPut(a, entry.key)).found_existing) return error.WrongForm;
+        try entries.append(a, .{ .state = entry.key, .value = try readValue(CellValue, a, entry.value, depth + 2) });
+    }
+    return .{ .compound = .{ .entries = entries.items } };
+}
+
+fn readEntry(bytes: []const u8) DecodeError!struct { key: []const u8, value: []const u8 } {
+    var r = try Reader.init(bytes, budgets);
+    const key = try r.next() orelse return error.Missing;
+    const value = try r.next() orelse return error.Missing;
+    if (key.id != 1 or value.id != 2) return error.Missing;
+    if (key.hint != .len_varint or value.hint != .len_varint) return error.WrongForm;
+    return .{ .key = try utf8(key.payload), .value = value.payload };
+}
+
+pub const Frame = struct { header: types.FrameHeader, message: WireMessage };
+
+/// What one side of a connection receives. Keeps the looks received.
+pub const Decoder = struct {
+    looks: std.ArrayList(*const NodeProps) = .empty,
+    /// An update could not be read, so looks may be missing until the next tree.
+    needs_tree: bool = false,
+
+    /// `a` also holds the looks, so its memory must last until the next tree,
+    /// and for as long as the message is used. The message's text is in `data`.
+    pub fn frame(self: *Decoder, a: Allocator, data: []const u8) DecodeError!Frame {
+        const parsed = wire.decodeFrame(data) orelse return error.BadFrame;
+        return .{ .header = parsed.header, .message = try self.decode(a, parsed.header.msg_type, parsed.payload) };
+    }
+
+    /// The same for a message without its header.
+    pub fn decode(self: *Decoder, a: Allocator, kind: types.MessageType, payload: []const u8) DecodeError!WireMessage {
+        return switch (kind) {
+            .tree => {
+                self.needs_tree = true;
+                self.looks = .empty;
+                var in = try self.columns(a, payload);
+                if (in.changes.len != 0) return error.WrongForm;
+                const root = try in.node(1);
+                try in.finish();
+                self.needs_tree = false;
+                return .{ .tree = .{ .root = root } };
+            },
+            .patch => {
+                if (self.needs_tree) return error.NeedsTree;
+                errdefer self.needs_tree = true;
+                var in = try self.columns(a, payload);
+                var ops: std.ArrayList(types.PatchOp) = .empty;
+                var it: Items = .{ .bytes = in.changes };
+                while (try it.next()) |bytes| try ops.append(a, try in.change(bytes));
+                try in.finish();
+                return .{ .patch = .{ .ops = ops.items } };
+            },
+            .define => {
+                var slot: ?u32 = null;
+                var value: ?CellValue = null;
+                var r = try Reader.init(payload, budgets);
+                while (try r.next()) |field| switch (field.id) {
+                    1 => slot = try get(u32, .{ .id = 1, .prop = "" }, a, field),
+                    2 => value = try get(CellValue, .{ .id = 2, .prop = "" }, a, field),
+                    3 => return error.UnsupportedMessage,
+                    else => {},
+                };
+                return .{ .define = .{ .slot = slot orelse return error.Missing, .value = .{ .cell = value orelse return error.Missing } } };
+            },
+            .env => .{ .env = .{ .env_info = try read(types.EnvInfo, a, payload) } },
+            inline .data, .schema, .error_msg, .update, .subscribe => |tag| @unionInit(WireMessage, @tagName(tag), try read(@FieldType(WireMessage, @tagName(tag)), a, payload)),
+            else => error.UnsupportedMessage,
+        };
+    }
+
+    fn columns(self: *Decoder, a: Allocator, payload: []const u8) DecodeError!Columns {
+        var out: Columns = .{ .a = a, .looks = &.{} };
+        var r = try Reader.init(payload, budgets);
+        while (try r.next()) |field| {
+            if (field.id <= 7 and field.hint != .len_varint) return error.WrongForm;
+            switch (field.id) {
+                1 => {
+                    var it: Items = .{ .bytes = field.payload };
+                    while (try it.next()) |bytes| {
+                        const look = try a.create(NodeProps);
+                        look.* = .{};
+                        try readNodeProps(a, &look_fields, 0, bytes, look);
+                        try self.looks.append(a, look);
+                    }
+                },
+                2 => out.ids.bytes = field.payload,
+                3 => out.node_types = field.payload,
+                4 => out.shown.bytes = field.payload,
+                5 => out.children.bytes = field.payload,
+                6 => out.own.bytes = field.payload,
+                7 => out.changes = field.payload,
+                else => {},
+            }
+        }
+        out.looks = self.looks.items;
+        return out;
+    }
+
+    /// Elements being taken from their columns, each followed by its children.
+    const Columns = struct {
+        a: Allocator,
+        looks: []const *const NodeProps,
+        node_types: []const u8 = &.{},
+        ids: Numbers = .{},
+        shown: Numbers = .{},
+        children: Numbers = .{},
+        own: Items = .{ .bytes = &.{} },
+        changes: []const u8 = &.{},
+        expected: u32 = 0,
+
+        fn node(self: *Columns, depth: u32) DecodeError!types.VNode {
+            if (depth > max_tree_depth) return error.TooDeep;
+            if (self.node_types.len == 0) return error.NoSuchElement;
+            const node_type = std.enums.fromInt(types.NodeType, self.node_types[0]) orelse return error.UnknownType;
+            self.node_types = self.node_types[1..];
+            const step = try self.ids.next();
+            const id = self.expected +% ((step >> 1) ^ (0 -% (step & 1)));
+            self.expected = id +% 1;
+            const shown = try self.shown.next();
+            if (shown > self.looks.len) return error.NoSuchLook;
+            var out: types.VNode = .{ .id = id, .node_type = node_type, .props = if (shown == 0) .{} else self.looks[shown - 1].*, .children = &.{} };
+            try readNodeProps(self.a, &own_fields, own_bit, try self.own.next() orelse return error.Missing, &out.props);
+            const count = try self.children.next();
+            // Before taking memory for them.
+            if (count > self.node_types.len) return error.NoSuchElement;
+            const kids = try self.a.alloc(types.VNode, count);
+            for (kids) |*kid| kid.* = try self.node(depth + 1);
+            out.children = kids;
+            return out;
+        }
+
+        fn finish(self: *const Columns) DecodeError!void {
+            // Lists of different lengths, or elements without a place.
+            if (self.node_types.len + self.ids.bytes.len + self.shown.bytes.len + self.children.bytes.len + self.own.bytes.len != 0) return error.WrongForm;
+        }
+
+        fn change(self: *Columns, bytes: []const u8) DecodeError!types.PatchOp {
+            const Raw = struct { target: u32, insert: ?u32 = null, remove_child: ?u32 = null, from: ?u32 = null, to: ?u32 = null, remove: bool = false, replace: bool = false, transition: ?u32 = null };
+            const plain = [_]Entry{
+                .{ .id = 1, .prop = "target" },
+                .{ .id = 4, .prop = "insert" },
+                .{ .id = 5, .prop = "remove_child" },
+                .{ .id = 6, .prop = "from" },
+                .{ .id = 7, .prop = "to" },
+                .{ .id = 8, .prop = "remove" },
+                .{ .id = 9, .prop = "replace" },
+                .{ .id = 10, .prop = "transition" },
+            };
+            var raw: Raw = .{ .target = 0 };
+            var set: ?NodeProps = null;
+            var target = false;
+            var r = try Reader.init(bytes, budgets);
+            while (try r.next()) |field| {
+                if (field.id == 1) target = true;
+                if (field.id == 2 or field.id == 3) {
+                    if (field.hint != .len_varint) return error.WrongForm;
+                    if (set == null) set = .{};
+                    if (field.id == 2) try readNodeProps(self.a, &look_fields, 0, field.payload, &set.?) else try readNodeProps(self.a, &own_fields, own_bit, field.payload, &set.?);
+                }
+                inline for (plain) |e| if (field.id == e.id) {
+                    _ = try assign(e, self.a, &raw, field);
+                };
+            }
+            if (!target or (raw.from == null) != (raw.to == null)) return error.Missing;
+            var op: types.PatchOp = .{ .target = raw.target, .set = set, .remove = raw.remove, .transition_ref = raw.transition };
+            if (raw.insert) |i| op.children_insert = .{ .index = i, .node = try self.node(1) };
+            if (raw.remove_child) |i| op.children_remove = .{ .index = i };
+            if (raw.from) |from| op.children_move = .{ .from = from, .to = raw.to.? };
+            if (raw.replace) op.replace = try self.node(1);
+            return op;
+        }
+    };
+};
+
+test {
+    _ = @import("encoding_test.zig");
+}
+
+pub const testing_tables = .{ .look = look_fields, .own = own_fields, .fieldsOf = fieldsOf, .Bits = Bits };

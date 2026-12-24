@@ -11,6 +11,7 @@
 
 import type { InputEvent } from '../core/types.js';
 import { ALL_APPS } from '../test-apps/index.js';
+import { createCanonicalBackend } from '../protocol/encoding.js';
 import { createTreePatchBackend } from '../protocol/variants/tree-patch/index.js';
 import { createSlotGraphBackend } from '../protocol/variants/slot-graph/index.js';
 import { createOpcodeBackend } from '../protocol/variants/opcodes/index.js';
@@ -171,7 +172,7 @@ function main(): void {
   const apps = appNames.map((name) => ALL_APPS[name]);
 
   // Protocol backends
-  const protocols = [createTreePatchBackend(), createSlotGraphBackend(), createOpcodeBackend()];
+  const protocols = [createCanonicalBackend(), createTreePatchBackend(), createSlotGraphBackend(), createOpcodeBackend()];
 
   // Viewer factories
   const viewers: ViewerFactory[] = [

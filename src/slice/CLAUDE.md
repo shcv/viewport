@@ -44,9 +44,8 @@ npx vitest run tests/integration/e2e-slice.test.ts   # deterministic proof
 ## Design notes / deliberate scope
 
 - **Encoder behind one boundary.** The wire encoding is used only through the
-  `ProtocolBackend` interface (currently the tree-patch CBOR backend). The planned
-  CBOR → custom-canonical-binary swap is a one-line change in `session.ts`. See
-  `specs/design-decisions.md` → Open Questions → *Payload encoding*.
+  `ProtocolBackend` interface (the canonical one, Isoform). One backend serves both ends here;
+  separate programs each have their own, because it remembers the looks sent. See `specs/protocol.md` §1.3.
 - **Seq semantics.** App frames carry a monotonic per-message seq; UPDATE frames
   carry the viewer's own session/seq. The viewer→app ordering contract is a known
   open question (see design-decisions.md) — the slice uses a sensible default.

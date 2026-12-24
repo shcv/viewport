@@ -1,25 +1,10 @@
 /**
- * Canonical CBOR payload golden-vector generator.
+ * Payloads of the wire format: `message` is a ProtocolMessage as JSON, and
+ * `payload` the exact bytes it must give on a new connection, in hex. The Zig
+ * implementation is tested against the same file.
  *
- * Extends the wire-format corpus (frame-headers.json, frames.json) to the
- * canonical encoder's payload bytes, now that its round-trip defects are
- * fixed (encoder-hygiene work, specs/roadmap.md §4/§8.2 item 5). Each
- * vector pins:
- *
- *   - `message`: the ProtocolMessage as plain JSON (bigints as decimal
- *     strings where they occur; none of the covered messages use bigint
- *     fields today, but the shape is reserved for when one does),
- *   - `cbor`: the exact bytes createCanonicalBackend().encode(message)
- *     must produce, as lowercase hex.
- *
- * A Zig CBOR implementation is written against these immediately after
- * this corpus lands — favor explicit, boring hex over cleverness.
- *
- * Regenerate with: npx tsx tests/golden/generate.ts (imports this module)
- * or directly:     npx tsx tests/golden/generate-payloads.ts
- *
- * Deterministic: regeneration must be byte-identical. Never hand-edit
- * payloads.json.
+ * Regenerate with `npx tsx tests/golden/generate-payloads.ts`. The bytes may
+ * change only with the format, which is a decision for specs/protocol.md.
  */
 
 import { writeFileSync } from 'node:fs';
@@ -30,7 +15,6 @@ import { MessageType } from '../../src/core/types.js';
 import type { ProtocolMessage } from '../../src/core/types.js';
 
 const OUT_DIR = dirname(fileURLToPath(import.meta.url));
-const backend = createCanonicalBackend();
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -39,7 +23,7 @@ function toHex(bytes: Uint8Array): string {
 interface PayloadVector {
   name: string;
   message: unknown;
-  cbor: string;
+  payload: string;
 }
 
 const cases: Array<{ name: string; message: ProtocolMessage }> = [
@@ -296,14 +280,24 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
       type: MessageType.SUBSCRIBE,
       subscriptions: [
         { slot: 130, attach: [140, 141] },
-        { slot: 150, maxRateHz: 30, coalesce: 'latest' },
+        { slot: 150, maxRateHz: 30 },
         { slot: 151, debounceMs: 150, coalesce: 'batch' },
       ],
       unsubscribe: [160, 161],
     },
   },
 
-  // ── RUNS (NodeKey 53) explicit round-trip ────────────────────────────
+  // The order of states says which wins, so it must survive.
+  {
+    name: 'define-ordered-states',
+    message: { type: MessageType.DEFINE, slot: 12, value: { kind: 'cell', value: { states: { selected: 1, hover: -2, default: 0.5 } } } },
+  },
+  {
+    name: 'data-kinds-of-value',
+    message: { type: MessageType.DATA, schema: 20, row: [null, false, 0, -1, 63, 64, 9007199254740991, -9007199254740991, 1.5, 1e300, '', '日本'] },
+  },
+
+  // ── Runs, explicit round-trip ────────────────────────────
   {
     // IDs out of order and up to the largest.
     name: 'tree-ids',
@@ -350,7 +344,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
 const vectors: PayloadVector[] = cases.map(({ name, message }) => ({
   name,
   message: message as unknown,
-  cbor: toHex(backend.encode(message)),
+  payload: toHex(createCanonicalBackend().encode(message)),
 }));
 
 const path = join(OUT_DIR, 'payloads.json');
@@ -359,13 +353,8 @@ writeFileSync(
   JSON.stringify(
     {
       description:
-        'Canonical CBOR payload vectors: [opcode, ...args] tuples with integer-keyed prop maps ' +
-        '(src/core/prop-keys.ts), produced by src/protocol/encoding.ts (CanonicalBackend). Each ' +
-        'vector pins `message` (ProtocolMessage as plain JSON) to exact `cbor` bytes (lowercase hex). ' +
-        'This is the cross-language contract for the canonical wire encoding — the Zig implementation ' +
-        'reproduces these bytes exactly. Regenerate with `npx tsx tests/golden/generate.ts`; ' +
-        'regeneration must be byte-identical unless the canonical encoding itself changes (a spec ' +
-        'decision recorded in specs/protocol.md). Never hand-edit this file.',
+        'Messages and their payloads as specs/schema/viewport.json describes them, each on a new connection. ' +
+        'Made by generate-payloads.ts. Never edit this file by hand.',
       vectors,
     },
     null,

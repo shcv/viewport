@@ -185,41 +185,6 @@ pub const FrameReader = struct {
     }
 };
 
-// ── CBOR stub ──────────────────────────────────────────────────────
-//
-// Full CBOR (RFC 8949) decoding is complex. This module provides the
-// binary frame header parsing; CBOR payload parsing is left as a
-// separate concern. For production use, integrate a Zig CBOR library
-// such as zig-cbor or implement the subset needed for the Viewport
-// protocol's message types.
-
-pub const CborError = error{
-    NotImplemented,
-    InvalidCbor,
-    UnexpectedType,
-    OutOfMemory,
-};
-
-/// Stub: decode a CBOR payload into a ProtocolMessage.
-/// This is a placeholder — real implementations should decode the CBOR
-/// bytes into the appropriate ProtocolMessage variant based on the
-/// message type from the frame header.
-pub fn decodeCborPayload(_msg_type: types.MessageType, _payload: []const u8) CborError!types.ProtocolMessage {
-    // TODO: Implement CBOR decoding for each message type.
-    // For now, the viewer operates in embeddable mode (direct function
-    // calls) which bypasses wire encoding entirely.
-    _ = _msg_type;
-    _ = _payload;
-    return CborError.NotImplemented;
-}
-
-/// Stub: encode a ProtocolMessage into CBOR bytes.
-pub fn encodeCborPayload(_allocator: Allocator, _msg: types.ProtocolMessage) CborError![]u8 {
-    _ = _allocator;
-    _ = _msg;
-    return CborError.NotImplemented;
-}
-
 // ── Tests ──────────────────────────────────────────────────────────
 
 test "encodeHeader produces correct bytes" {

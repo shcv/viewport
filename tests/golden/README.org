@@ -6,26 +6,19 @@ cross-language contract that pins them to identical wire behavior.
 
 * Files
 
-- =frame-headers.json= :: 24-byte v2 frame headers. Fields: message
+- =frame-headers.json= :: 24-byte frame headers. Fields: message
   type, payload length, session, seq (session/seq as =0x=-prefixed hex
   strings, since u64 exceeds JSON-safe integers) and the expected
   24-byte header as lowercase hex.
 - =frames.json= :: Full frames (header + opaque payload bytes). The
-  payloads here are arbitrary bytes, /not/ CBOR — this file predates the
-  canonical CBOR payload vectors below and stays scoped to opaque-payload
-  framing.
-- =payloads.json= :: Canonical CBOR *payload* vectors (encoder-hygiene
-  work, =specs/roadmap.md= §4/§8.2 item 5, done 2026-07-07). Each vector
-  is =\{name, message, cbor\}=: =message= is a =ProtocolMessage= as plain
-  JSON, =cbor= is the exact bytes
-  =src/protocol/encoding.ts='s =CanonicalBackend.encode(message)= must
-  produce (lowercase hex). Covers TREE (nested nodes, border/shadow/
-  padding/states props, text runs), PATCH (set + every structural op),
-  DEFINE (compound and expression cell values), DATA (positional and dict
-  rows), ENV (integer-keyed — see =EnvKey= below), ERROR, UPDATE (with
-  attach), SUBSCRIBE (with policy fields), and SCHEMA. This is the
-  cross-language contract for the *canonical* encoding specifically — a
-  Zig CBOR implementation is written against it next.
+  payloads here are arbitrary bytes, not messages.
+- =payloads.json= :: Messages and their exact payloads in Isoform's tagged
+  form (=specs/protocol.md= §1.3). Each vector is =\{name, message, payload\}=:
+  =message= is a =ProtocolMessage= as plain JSON, =payload= the bytes in
+  lowercase hex, as sent first on a new connection. Every message type
+  that can be sent is covered. =isoc decode specs/schema/viewport.isf
+  FILE --type NAME= reads one, with the name of the message's content in
+  the schema (=Elements= for TREE and PATCH).
 - =pixels.json= :: Cross-implementation *pixel*-parity vectors (Zig
   phase 4). Each scene is a small, viewer-neutral tree — a JSON shape
   mirroring TypeScript's =VNode= (=id=/=type=/=props=/=children=), using
@@ -73,11 +66,10 @@ cross-language contract that pins them to identical wire behavior.
   under =npm test=)
 - TypeScript canonical payload vectors:
   =tests/unit/golden-payloads.test.ts= — verifies both directions
-  (=encode(message) === cbor= and =decode(cbor) equals message=) for
-  every vector, plus additional hand-built cases exercising every
-  =ProtocolMessage= variant, structural-key safety, and unknown-field
-  passthrough that don't need pinned bytes to be worth checking. A Zig
-  consumer is expected next.
+  (=encode(message)= and =decode(payload)=) for
+  every vector, plus unknown fields, values, looks, failures and damaged
+  input.
+- Zig payload vectors: =zig/src/core/encoding_test.zig=, both directions.
 - TypeScript pixel vectors: =tests/unit/golden-pixels.test.ts= — guards
   against regressions/nondeterminism in the TS native viewer itself (it
   re-renders from =pixel-scenes.ts= and compares to the checked-in
@@ -92,9 +84,6 @@ cross-language contract that pins them to identical wire behavior.
   framebuffer against the corpus's RGBA bytes, reporting the first
   mismatching pixel's (x, y, expected, actual) on failure. This is the
   actual cross-implementation parity check.
-- Go: not yet wired in — the Go implementation is still on the v1
-  8-byte header (see =specs/roadmap.md= §6) and has no native pixel
-  viewer
 
 * Adding vectors
 

@@ -22,7 +22,8 @@ Every message uses a fixed 24-byte binary header followed by an encoded payload
 - **Magic bytes:** `0x5650` (ASCII 'VP'). Detects accidental raw text on the protocol
   channel. Also serves as the delimiter when Tier 1 programs embed structured frames
   in PTY output.
-- **Version:** Protocol version (currently `2`).
+- **Version:** Protocol version (currently `4`; 2 added sessions, 3 the reviewed
+  element properties, 4 Isoform).
 - **Type byte:** Message type for fast dispatch without deserializing the payload.
 - **Length:** Payload size in bytes (little-endian u32, max ~4GB per message).
 - **Session:** 64-bit session ID (little-endian). See §1.2.
@@ -59,140 +60,57 @@ within a single logical frame may share the same seq.
 
 ### 1.3 Payload Encoding
 
-> **Status — under reconsideration.** The payload encoding is being re-evaluated and
-> is not frozen. CBOR was chosen partly to obtain a canonical/deterministic wire form,
-> which it does not reliably provide (see design-decisions.md → Open Questions →
-> *Payload encoding*). The current implementations use CBOR and the description below
-> is that baseline. The 24-byte frame header, message-type set, tree/patch model, and
-> integer property-key scheme are all independent of this choice.
+The payload is a message in **Isoform's tagged form**. `specs/schema/viewport.json` describes every message and is the
+source; `viewport.isf` and `src/protocol/schema.ts` are made from it by `tools/build-schema.sh`. Adopted 2026-12-24 in
+place of CBOR; see design-decisions.md → *Payload encoding* for the reasons and measurements.
 
-CBOR (RFC 8949) is the current payload encoding format.
+- A message is a sequence of fields in ascending order of number, each with its size, so every message has exactly one
+  encoding and unknown fields can be skipped.
+- The schema's top message, `Message`, has one field for each message type of §2, with the same number. It is never sent
+  itself: the payload is the content of that field, because the frame header already has the type and the length.
+- INPUT, REGION, AUDIO and CANVAS have no field and cannot be sent.
+- An empty list is left out. So is `coalesce` when it is `latest`.
 
-**Why CBOR:**
+**Elements.** TREE and PATCH share one message, `Elements`, that holds elements as columns:
 
-- Compact, self-describing binary format. Smaller than JSON, no schema compilation step.
-- Trivial to implement. Libraries in every language. A minimal encoder/decoder is ~200 lines.
-- Sufficient performance. Protocol messages are typically hundreds of bytes to low
-  kilobytes. Deserialization cost is noise at this scale.
-- Compatibility with other binary protocol layers in the stack.
-- Integer-keyed maps are natural in CBOR, enabling compact wire representation without
-  sacrificing structure.
+| Field | Holds |
+|---|---|
+| `looks` | Looks not sent before, each a set of appearance properties |
+| `ids` | For each element, the difference between its ID and the one before plus 1, modulo 2^32 |
+| `types` | Its type |
+| `shown` | The number of its look; 0 is a look with nothing set |
+| `children` | How many children it has |
+| `own` | What belongs to it alone, such as its text |
+| `changes` | The operations of a PATCH |
 
-**Rejected alternatives:**
+Children follow their parent directly. An operation that inserts or replaces takes the next element and all that is in
+it; if one does both, the insertion comes first.
 
-- **msgpack:** Similar capabilities but CBOR has better standardization (RFC) and
-  integer-key support is more natural.
-- **Cap'n Proto / FlatBuffers:** Zero-copy formats require a verification pass at
-  trust boundaries anyway, negating the benefit for small messages. Narrower ecosystem.
-- **JSON:** Too verbose for a binary protocol. No binary data support without base64.
+**Looks are state of the connection.** They are numbered from 1 in the order sent, and a TREE starts over. So each
+direction of a connection needs its own encoder and decoder. If a TREE or PATCH cannot be read, later PATCHes are refused until a TREE
+arrives, since their numbers might name other looks.
 
-### 1.4 Canonical Encoding (`src/protocol/encoding.ts`)
+**Values** of cells and app data use the message `Value`: nothing, a boolean, a number, text, bytes, a list or a map.
 
-The canonical encoding wraps each payload in a `[opcode, ...args]` CBOR tuple, with
-nested property maps keyed by the integer registries in `src/core/prop-keys.ts`
-(`NodeKey`, `PatchKey`, `InputKey`, `SchemaKey`, `SlotKey`, `EnvKey`). This section
-records the encoder-hygiene decisions (`specs/roadmap.md` §4/§8.2 item 5, closed
-2026-07-07) that make it round-trip exactly; a canonical CBOR payload golden-vector
-corpus (`tests/golden/payloads.json`) pins the exact bytes for every message type,
-consumed by both the TypeScript and (upcoming) Zig implementations.
+- A whole number has one form. Within 2^53 it must be sent as an integer, and a decoder refuses it as a float.
+- A map keeps the order it was written in, and no key may occur twice. Order matters: it decides which state of a
+  compound value wins. CBOR sorted the keys and so changed the meaning.
+- An expression is a list that starts with its name. A compound value is a map with the one key `states`.
 
-**Opcode table.** Payload opcodes are their own numbering — never the raw
-`MessageType` byte from §2's table. Every message type constructible in the
-`ProtocolMessage` union has an explicit, exhaustive encode/decode case (enforced at
-compile time by a `never` check); no message type falls through to a generic
-"pass the type through" branch. This matters because a previous revision *did* pass
-`msg.type` straight through for any unhandled case, and `MessageType.REGION` (`0x07`)
-happened to equal the opcode used for `ENV` (`7`) — an encoded `REGION` silently
-decoded as `ENV`. Fixing this by construction (exhaustiveness, no passthrough
-default) rather than by picking fresh non-colliding numbers means the same class of
-bug can't recur when a new message type is added later.
+**Limits.** 64 MiB for a message, 64 levels in a value, 256 levels of elements.
 
-| Opcode | Constant       | Message type (§2) | Payload shape |
-|--------|----------------|--------------------|---------------|
-| 0      | `OP_SET`       | DEFINE (0x01)      | `[slot, value]` |
-| 1      | `OP_DEL`       | *(reserved)*       | future slot deletion |
-| 2      | `OP_PATCH`     | PATCH (0x03)       | `[ops[]]` |
-| 3      | `OP_TREE`      | TREE (0x02)        | `[root]` |
-| 4      | `OP_DATA`      | DATA (0x04)        | `[schema?, row]` |
-| 5      | `OP_SCHEMA`    | SCHEMA (0x0a)      | `[slot, columns[]]` |
-| 6      | `OP_INPUT`     | INPUT (0x05, retired) | `[event]` — decode tolerance only |
-| 7      | `OP_ENV`       | ENV (0x06)         | `[env]` |
-| 8      | `OP_ERROR`     | ERROR (0x0b)       | `[code, message, slot?, node?]` |
-| 9      | `OP_UPDATE`    | UPDATE (0x0c)      | `[[slot, value, seq, attach?], ...]` |
-| 10     | `OP_SUBSCRIBE` | SUBSCRIBE (0x0d)   | `[subscriptions[], unsubscribe[]]` |
+### 1.4 Changing the Schema
 
-REGION/AUDIO/CANVAS have no `ProtocolMessage` payload shape yet (see §8, §9's status
-notes and design-decisions.md); they gain an opcode here when one is designed.
+- Fields and enum values are only ever added. A number is never used again.
+- **Element properties** that a build does not know, and unknown values of known enums, are kept and sent on unchanged,
+  so that a proxy can stand between newer programs. TypeScript keeps them under `` `$unknown:<message>:<field>` ``, Zig in
+  `unknown_props`. Setting the property replaces what was kept.
+- **Elsewhere** Zig ignores unknown fields; it does not relay other messages. An unknown value of a required enum is an
+  error.
+- A property with no field in the schema is not sent. The type system prevents this unless it is bypassed.
 
-**`EnvKey` registry.** ENV previously encoded as a raw string-keyed object — the one
-message type with no integer-key scheme at all, and consequently the one place the
-`useMaps: true` decode defect was directly visible (an ENV round trip produced a
-JS `Map`, not an `EnvInfo`). `EnvKey` (in `prop-keys.ts`) now covers every field of
-`EnvInfo` (§10):
-
-| Key | Field |
-|-----|-------|
-| 0   | `viewportVersion` |
-| 1   | `sizeUnit` |
-| 2   | `displayWidth` |
-| 3   | `displayHeight` |
-| 4   | `pixelDensity` |
-| 5   | `physicalWidthMm` |
-| 6   | `physicalHeightMm` |
-| 7   | `gpu` |
-| 8   | `gpuApi` |
-| 9   | `colorDepth` |
-| 10  | `videoDecode` |
-| 11  | `remote` |
-| 12  | `latencyMs` |
-| 13  | `textMetrics` |
-
-`textMetrics` (`'canonical' | 'platform'`, default `canonical` when absent)
-declares which text stack the viewer's layout/measurement runs on — see
-design-decisions.md → *Text metrics & shaping* (adopted 2026-07-07).
-
-**Map-vs-object round-tripping.** `cborg`'s `useMaps: true` decode mode (required to
-read integer-keyed maps at all) produces a `Map` at *every* nesting level, not just
-the top one — nested props (`border`, `shadow`), dict-shaped DATA rows, nested/
-compound DEFINE slot values, and ENV all decoded as JS `Map`s rather than plain
-objects. Earlier fixes patched this per-prop (e.g. only `runs` and UPDATE values were
-converted back). The encoder now applies one recursive Map→object pass across the
-entire decoded tuple before any message-specific decoding touches it, so every
-message type gets full-depth plain objects uniformly — no per-prop whack-a-mole, no
-remaining Map-shaped field to discover later.
-
-**Structural-key safety.** `NodeProps` is an open `[key: string]: unknown` bag, and
-`NodeKey`'s structural slots (`ID=0`, `TYPE=1`, `CHILDREN=2`, `TEXT_ALT=3`) share the
-same integer-keyed map as ordinary props. A prop literally named `id`/`type`/
-`children`/`textAlt` used to be looked up in the same registry used for structural
-encoding and would silently overwrite the node's actual id/type/children on the wire.
-Fixed by construction: those four names are excluded from the prop-name registry
-entirely (`STRUCTURAL_PROP_NAMES` in `prop-keys.ts`) — they are simply unrepresentable
-as a `NodeProps` key, not merely "discouraged."
-
-**Unknown-field passthrough policy.** §1's append-only forward-compat claim requires
-that a decode→re-encode round trip (e.g. a proxy relaying frames between a newer
-source and an older viewer, or vice versa) reproduce fields it doesn't understand,
-rather than silently drop them:
-
-- **Unknown *integer* keys** (a `NodeKey`/`PatchKey`/etc. value added by a later
-  protocol revision that this build doesn't recognize) **survive decode and
-  re-encode exactly.** They are stashed under a reserved prop name
-  (`` `$unknown:<n>` ``, disjoint from every registered name and from
-  `STRUCTURAL_PROP_NAMES` since real prop names never start with `$`) and re-emitted
-  at their original integer key on encode. This is the append-only contract's
-  concrete mechanism.
-- **Unknown *string* keys** — a `NodeProps`/`EnvInfo` field with no registered
-  integer key at all — are **dropped on encode**, explicitly and by design: only
-  registered names get a wire representation. This is not a gap in the append-only
-  story, because append-only evolution always adds a new *integer* key here first
-  (that's what makes it forward-compatible); an unregistered string key can only
-  arise from code bypassing the type system, which the wire format has no obligation
-  to preserve.
-- `EnvInfo` (unlike `NodeProps`) is a closed interface with no open extension point,
-  so unknown `EnvKey` integers are dropped on decode rather than stashed — there is
-  nowhere on `EnvInfo` to reversibly hold them. If ENV needs forward-compatible
-  passthrough later, that requires widening `EnvInfo` itself, not an encoder change.
+`tests/golden/payloads.json` has the exact bytes of messages of every type. TypeScript and Zig are both tested against
+it, and Isoform's own tool, `isoc`, reads and writes the same bytes.
 
 ---
 
@@ -504,10 +422,8 @@ align to a word or wrap boundary.
 ]}
 ```
 
-Wire encoding: `runs` has its own integer property key in the canonical scheme
-(`NodeKey.RUNS`, `src/core/prop-keys.ts`) alongside `content`; each `TextRun` object
-rides opaque past that key, the same precedent as the existing `border`/`shadow`
-structured props — no per-field integer sub-schema. `PATCH {set: {runs: [...]}}`
+Wire encoding: `runs` is a field of `Own` in the schema, a list of `TextRun` messages.
+`PATCH {set: {runs: [...]}}`
 replaces the whole array atomically, like any other prop.
 
 ### 4.2 Virtual Node (VNode)
@@ -568,10 +484,10 @@ Removed: `margin` (use `gap` and `padding`), `fontFamily` (use `face: 'mono'`), 
 `extent`), `disabled`, `altText`, `data` and `format` (use `picture`), `mode` (a canvas is always drawn by the
 app), and `opacity` and `transition` until animation exists.
 
-**Wire.** The keys are in `src/core/prop-keys.ts` and `zig/src/core/props.zig`. Retired numbers are listed there and
-are never used again. Structured values are maps with camelCase string keys; names that are values use hyphens
-(`at-least`). A viewer that does not know a property, or a new name for one, ignores it and passes it on unchanged. In
-Zig, encoding, decoding and copying are derived from the types, so a new property needs one key and one field.
+**Wire.** The field numbers are in `specs/schema/viewport.json`, under `Look` and `Own`. Names that are values are
+numbers on the wire; the schema lists them. A viewer that does not know a property, or a new name for one, ignores it and passes it on unchanged. In
+Zig, encoding, decoding and copying are derived from the types, so a new property needs one line in the table of
+`core/encoding.zig`, one field, and its place in the schema.
 Numbers that cannot be right, such as a negative slot, make the message invalid. These changes make this protocol
 version 3.
 

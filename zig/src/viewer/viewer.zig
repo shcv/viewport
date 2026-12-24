@@ -175,7 +175,7 @@ pub const Viewer = struct {
     platform_backing: ?text_stack_mod.PlatformStack = null,
 
     /// Backing storage for messages decoded from wire bytes by
-    /// `processWireFrame`. Lazily created on first use; freed in
+    /// `processFrame`. Lazily created on first use; freed in
     /// `deinit()`. An arena (rather than per-frame free) because
     /// `processMessage` does not deep-copy everything it retains — DATA
     /// rows in particular alias the message memory — so decoded messages
@@ -184,6 +184,8 @@ pub const Viewer = struct {
     /// needs tighter bounds should decode with its own allocator via
     /// `core/encoding.zig` and manage message lifetimes itself.
     wire_arena: ?std.heap.ArenaAllocator = null,
+    /// What the other side has sent before.
+    decoder: encoding.Decoder = .{},
 
     /// Create a new viewer in headless mode.
     pub fn init(allocator: Allocator) !Viewer {
@@ -512,7 +514,7 @@ pub const Viewer = struct {
         self.metrics.recordFrameTime(timer.read()) catch {};
     }
 
-    /// Process a raw wire frame (24-byte header + canonical CBOR payload)
+    /// Process a raw wire frame (24-byte header + payload)
     /// end-to-end: decode via `core/encoding.zig`, then route through
     /// `processMessage`. Decoded message memory lives in `wire_arena` (see
     /// its doc comment for why per-frame freeing is not possible).
@@ -522,7 +524,8 @@ pub const Viewer = struct {
     pub fn processFrame(self: *Viewer, frame_data: []const u8) !void {
         self.metrics.bytes_received += frame_data.len;
         if (self.wire_arena == null) self.wire_arena = std.heap.ArenaAllocator.init(self.allocator);
-        const decoded = try encoding.decodeWireFrame(self.wire_arena.?.allocator(), frame_data);
+        const arena = self.wire_arena.?.allocator();
+        const decoded = try self.decoder.frame(arena, try arena.dupe(u8, frame_data));
         const msg = decoded.message.asProtocolMessage() orelse return error.UnsupportedWireMessage;
         try self.processMessage(msg);
     }
@@ -1027,6 +1030,8 @@ test "Viewer processFrame: wire bytes end-to-end (TREE then PATCH)" {
     var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
+    var encoder: encoding.Encoder = .init(allocator);
+    defer encoder.deinit();
     const tree_msg = ProtocolMessage{
         .tree = .{
             .root = .{
@@ -1037,7 +1042,7 @@ test "Viewer processFrame: wire bytes end-to-end (TREE then PATCH)" {
             },
         },
     };
-    const tree_frame = try encoding.encodeWireFrame(allocator, encoding.WireMessage.fromProtocolMessage(tree_msg), 42, 1);
+    const tree_frame = try encoder.frame(allocator, encoding.WireMessage.fromProtocolMessage(tree_msg), 42, 1);
     defer allocator.free(tree_frame);
     try viewer.processFrame(tree_frame);
 
@@ -1049,7 +1054,7 @@ test "Viewer processFrame: wire bytes end-to-end (TREE then PATCH)" {
         .{ .target = 1, .set = .{ .content = "patched over the wire" } },
     };
     const patch_msg = ProtocolMessage{ .patch = .{ .ops = &ops } };
-    const patch_frame = try encoding.encodeWireFrame(allocator, encoding.WireMessage.fromProtocolMessage(patch_msg), 42, 2);
+    const patch_frame = try encoder.frame(allocator, encoding.WireMessage.fromProtocolMessage(patch_msg), 42, 2);
     defer allocator.free(patch_frame);
     try viewer.processFrame(patch_frame);
 
@@ -1065,7 +1070,9 @@ test "Viewer processFrame: viewer-emitted message types are rejected" {
     var viewer = try Viewer.init(allocator);
     defer viewer.deinit();
 
-    const err_frame = try encoding.encodeWireFrame(allocator, .{ .error_msg = .{
+    var encoder: encoding.Encoder = .init(allocator);
+    defer encoder.deinit();
+    const err_frame = try encoder.frame(allocator, .{ .error_msg = .{
         .code = "define_invalid",
         .message = "not for viewers",
         .slot = null,

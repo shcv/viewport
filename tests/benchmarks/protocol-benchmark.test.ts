@@ -40,7 +40,7 @@ function benchMessage(backend: ProtocolBackend, msg: ProtocolMessage, iterations
   // Warm up
   for (let i = 0; i < 10; i++) {
     const encoded = backend.encode(msg);
-    backend.decode(encoded);
+    backend.decode(encoded, msg.type);
   }
 
   // Measure encode
@@ -56,7 +56,7 @@ function benchMessage(backend: ProtocolBackend, msg: ProtocolMessage, iterations
   const encoded = backend.encode(msg);
   const decodeStart = performance.now();
   for (let i = 0; i < iterations; i++) {
-    backend.decode(encoded);
+    backend.decode(encoded, msg.type);
   }
   const decodeTime = performance.now() - decodeStart;
 
@@ -89,7 +89,7 @@ describe('Protocol benchmarks', () => {
         expect(result.encodedSize).toBeGreaterThan(0);
         // Verify round-trip fidelity
         const encoded = backend.encode(msg);
-        const decoded = backend.decode(encoded);
+        const decoded = backend.decode(encoded, msg.type);
         expect(decoded.type).toBe(MessageType.TREE);
       });
     }
@@ -182,7 +182,7 @@ describe('Protocol benchmarks', () => {
           };
           const encoded = backend.encode(msg);
           totalBytes += encoded.length;
-          backend.decode(encoded);
+          backend.decode(encoded, msg.type);
         }
 
         const elapsed = performance.now() - start;

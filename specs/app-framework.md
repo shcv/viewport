@@ -6,7 +6,7 @@
 ## 1. Direction (adopted)
 
 Viewport should be a good framework for building real applications, not only a protocol. **A large desktop application is its first real application and sets priorities for now.** App-drawn areas, text editing and
-desktop controls come before Go realignment and further wire-format work.
+desktop controls come before further wire-format work.
 
 The application needs one interface for desktop and browser, without Qt's window layer or Electron. It
 embeds the viewer and calls it directly, so the unfinished wire format does not block it.

@@ -1,7 +1,99 @@
 {
-  "top": "Update",
+  "top": "Message",
   "messages": [
-    {"name": "Update", "unknown_policy": "skip", "doc": "A TREE or PATCH message. A tree replaces the page: its elements are the whole page and its looks count from 0 again.", "fields": [
+    {"name": "Message", "unknown_policy": "reject", "doc": "Never sent as it is. Each field is a message type, numbered as in the frame header, which also gives the length. So a frame carries only the content of one field.", "fields": [
+      {"id": 1, "name": "define", "kind": {"type": "message", "message": "Define", "length_encoding": "varint"}, "optional": true},
+      {"id": 2, "name": "tree", "kind": {"type": "message", "message": "Elements", "length_encoding": "varint"}, "optional": true, "doc": "The whole page. Its looks count from 0 again."},
+      {"id": 3, "name": "patch", "kind": {"type": "message", "message": "Elements", "length_encoding": "varint"}, "optional": true},
+      {"id": 4, "name": "data", "kind": {"type": "message", "message": "Data", "length_encoding": "varint"}, "optional": true},
+      {"id": 6, "name": "env", "kind": {"type": "message", "message": "Env", "length_encoding": "varint"}, "optional": true},
+      {"id": 10, "name": "schema", "kind": {"type": "message", "message": "Schema", "length_encoding": "varint"}, "optional": true},
+      {"id": 11, "name": "error", "kind": {"type": "message", "message": "Error", "length_encoding": "varint"}, "optional": true},
+      {"id": 12, "name": "update", "kind": {"type": "message", "message": "Update", "length_encoding": "varint"}, "optional": true},
+      {"id": 13, "name": "subscribe", "kind": {"type": "message", "message": "Subscribe", "length_encoding": "varint"}, "optional": true}
+    ]},
+    {"name": "Value", "unknown_policy": "skip", "doc": "Data of any shape. Without a field: null. Whole numbers up to 2^53 are always integers, never numbers.", "fields": [
+      {"id": 1, "name": "flag", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true},
+      {"id": 2, "name": "integer", "bind_type": 9, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 8}}, "element_packing": "zigzag", "optional": true, "doc": "One number."},
+      {"id": 3, "name": "unsigned", "kind": {"type": "fixed", "width": 8}, "bind_type": 5, "optional": true, "doc": "Only above 2^63 - 1."},
+      {"id": 4, "name": "number", "kind": {"type": "fixed", "width": 8}, "bind_type": 11, "optional": true},
+      {"id": 5, "name": "text", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
+      {"id": 6, "name": "list", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Value", "size_prefix": 4}}, "element_packing": "varint", "optional": true},
+      {"id": 7, "name": "map", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Entry", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "In order, which can have a meaning. No key twice."},
+      {"id": 8, "name": "bytes", "kind": {"type": "bytes", "length_encoding": "varint"}, "optional": true}
+    ]},
+    {"name": "Entry", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "key", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": false},
+      {"id": 2, "name": "value", "kind": {"type": "message", "message": "Value", "length_encoding": "varint"}, "optional": false}
+    ]},
+    {"name": "Define", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "cell", "kind": {"type": "message", "message": "Value", "length_encoding": "varint"}, "optional": true},
+      {"id": 3, "name": "other", "kind": {"type": "message", "message": "Value", "length_encoding": "varint"}, "optional": true, "doc": "A map with a kind. For kinds other than cells."}
+    ]},
+    {"name": "Data", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
+      {"id": 2, "name": "row", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Value", "size_prefix": 4}}, "element_packing": "varint", "optional": true},
+      {"id": 3, "name": "names", "bind_type": 12, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "bytes", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each value, if the row has names of its own."}
+    ]},
+    {"name": "Column", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "id", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "name", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": false},
+      {"id": 3, "name": "type", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": false},
+      {"id": 4, "name": "unit", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
+      {"id": 5, "name": "format", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true}
+    ]},
+    {"name": "Schema", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "columns", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Column", "size_prefix": 4}}, "element_packing": "varint", "optional": true}
+    ]},
+    {"name": "Env", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "viewportVersion", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "sizeUnit", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true},
+      {"id": 3, "name": "displayWidth", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 4, "name": "displayHeight", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 5, "name": "pixelDensity", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": false},
+      {"id": 6, "name": "physicalWidthMm", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
+      {"id": 7, "name": "physicalHeightMm", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
+      {"id": 8, "name": "gpu", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": false},
+      {"id": 9, "name": "gpuApi", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
+      {"id": 10, "name": "colorDepth", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 11, "name": "videoDecode", "bind_type": 12, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "bytes", "size_prefix": 1}}, "optional": true},
+      {"id": 12, "name": "remote", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": false},
+      {"id": 13, "name": "latencyMs", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": false},
+      {"id": 14, "name": "textMetrics", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true}
+    ]},
+    {"name": "Error", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "code", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": false},
+      {"id": 2, "name": "message", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": false},
+      {"id": 3, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
+      {"id": 4, "name": "node", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true}
+    ]},
+    {"name": "Written", "unknown_policy": "skip", "doc": "A value written to a cell.", "fields": [
+      {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "value", "kind": {"type": "message", "message": "Value", "length_encoding": "varint"}, "optional": false},
+      {"id": 3, "name": "seq", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 4, "name": "attach", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Attached", "size_prefix": 4}}, "element_packing": "varint", "optional": true}
+    ]},
+    {"name": "Attached", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "value", "kind": {"type": "message", "message": "Value", "length_encoding": "varint"}, "optional": false}
+    ]},
+    {"name": "Update", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "updates", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Written", "size_prefix": 4}}, "element_packing": "varint", "optional": true}
+    ]},
+    {"name": "Subscription", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "maxRateHz", "kind": {"type": "fixed", "width": 8}, "bind_type": 11, "optional": true},
+      {"id": 3, "name": "debounceMs", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
+      {"id": 4, "name": "coalesce", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Latest if absent, which is the only way to say so."},
+      {"id": 5, "name": "attach", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "varint", "optional": true}
+    ]},
+    {"name": "Subscribe", "unknown_policy": "skip", "fields": [
+      {"id": 1, "name": "subscriptions", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Subscription", "size_prefix": 4}}, "element_packing": "varint", "optional": true},
+      {"id": 2, "name": "unsubscribe", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "varint", "optional": true}
+    ]},
+    {"name": "Elements", "unknown_policy": "skip", "doc": "The content of a tree or patch. A tree has only looks and elements, and one element is the root.", "fields": [
       {"id": 1, "name": "looks", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Look", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "New looks, numbered in the order sent."},
       {"id": 2, "name": "ids", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "zigzag", "optional": true, "doc": "One for each new element, each followed by its children. As the difference from the ID before it plus 1, or from 0 for the first, modulo 2^32."},
       {"id": 3, "name": "types", "bind_type": 2, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 1}}, "optional": true, "doc": "One for each new element."},
@@ -153,6 +245,8 @@
       "Align": {"width": 1, "signed": false, "open": true, "variants": {"start": 0, "end": 1, "center": 2, "stretch": 3, "baseline": 4}},
       "Axis": {"width": 1, "signed": false, "open": true, "variants": {"width": 0, "height": 1}},
       "Bound": {"width": 1, "signed": false, "open": true, "variants": {"at-least": 0, "at-most": 1, "equal": 2}},
+      "Coalesce": {"width": 1, "signed": false, "open": true, "variants": {"latest": 0, "batch": 1}},
+      "ColumnType": {"width": 1, "signed": false, "open": true, "variants": {"string": 0, "uint64": 1, "int64": 2, "float64": 3, "bool": 4, "timestamp": 5}},
       "Cursor": {"width": 1, "signed": false, "open": true, "variants": {"default": 0, "pointer": 1, "text": 2, "crosshair": 3, "grab": 4, "grabbing": 5, "move": 6, "ew-resize": 7, "ns-resize": 8, "nwse-resize": 9, "nesw-resize": 10, "not-allowed": 11, "wait": 12, "none": 13}},
       "Direction": {"width": 1, "signed": false, "open": true, "variants": {"row": 0, "column": 1}},
       "Fit": {"width": 1, "signed": false, "open": true, "variants": {"contain": 0, "cover": 1, "fill": 2}},
@@ -162,13 +256,16 @@
       "Justify": {"width": 1, "signed": false, "open": true, "variants": {"start": 0, "end": 1, "center": 2, "between": 3, "around": 4, "evenly": 5}},
       "NodeType": {"width": 1, "signed": false, "open": true, "variants": {"box": 0, "text": 1, "scroll": 2, "input": 3, "image": 4, "canvas": 5, "separator": 6}},
       "Role": {"width": 1, "signed": false, "open": true, "variants": {"button": 0, "textbox": 1, "checkbox": 2, "radio": 3, "combobox": 4, "listbox": 5, "option": 6, "tab": 7, "tablist": 8, "group": 9, "heading": 10, "img": 11, "dialog": 12, "status": 13, "slider": 14, "separator": 15, "menu": 16, "menuitem": 17, "grid": 18, "rowgroup": 19, "row": 20, "columnheader": 21, "rowheader": 22, "gridcell": 23, "tree": 24, "treeitem": 25, "list": 26, "listitem": 27}},
+      "SizeUnit": {"width": 1, "signed": false, "open": true, "variants": {"px": 0, "cell": 1}},
       "Sort": {"width": 1, "signed": false, "open": true, "variants": {"ascending": 0, "descending": 1}},
       "TextAlign": {"width": 1, "signed": false, "open": true, "variants": {"left": 0, "center": 1, "right": 2}},
       "TextDecoration": {"width": 1, "signed": false, "open": true, "variants": {"none": 0, "underline": 1, "strikethrough": 2}},
+      "TextMetrics": {"width": 1, "signed": false, "open": true, "variants": {"canonical": 0, "platform": 1}},
       "TextOverflow": {"width": 1, "signed": false, "open": true, "variants": {"wrap": 0, "clip": 1, "ellipsis": 2, "shrink": 3, "scroll": 4}}
     },
     "oneofs": [
       {"message": "Border", "name": "colorKind", "required": false, "fields": [2, 3]},
+      {"message": "Define", "name": "value", "required": true, "fields": [2, 3]},
       {"message": "Look", "name": "backgroundKind", "required": false, "fields": [6, 8]},
       {"message": "Look", "name": "colorKind", "required": false, "fields": [7, 9]},
       {"message": "Look", "name": "heightKind", "required": false, "fields": [13, 31]},
@@ -176,10 +273,15 @@
       {"message": "Own", "name": "pictureKind", "required": false, "fields": [7, 8]},
       {"message": "Rule", "name": "source", "required": true, "fields": [3, 4, 5, 6]},
       {"message": "Run", "name": "colorKind", "required": false, "fields": [2, 3]},
-      {"message": "Shadow", "name": "colorKind", "required": false, "fields": [4, 5]}
+      {"message": "Shadow", "name": "colorKind", "required": false, "fields": [4, 5]},
+      {"message": "Value", "name": "kind", "required": false, "fields": [1, 2, 3, 4, 5, 6, 7, 8]}
     ],
     "fields": [
       {"message": "Collection", "field_id": 10, "enum": "Sort"},
+      {"message": "Column", "field_id": 3, "enum": "ColumnType"},
+      {"message": "Elements", "field_id": 3, "enum": "NodeType"},
+      {"message": "Env", "field_id": 2, "enum": "SizeUnit"},
+      {"message": "Env", "field_id": 14, "enum": "TextMetrics"},
       {"message": "Look", "field_id": 1, "enum": "Direction"},
       {"message": "Look", "field_id": 2, "enum": "Align"},
       {"message": "Look", "field_id": 3, "enum": "Justify"},
@@ -195,7 +297,7 @@
       {"message": "Rule", "field_id": 1, "enum": "Axis"},
       {"message": "Rule", "field_id": 2, "enum": "Bound"},
       {"message": "Run", "field_id": 6, "enum": "TextDecoration"},
-      {"message": "Update", "field_id": 3, "enum": "NodeType"}
+      {"message": "Subscription", "field_id": 4, "enum": "Coalesce"}
     ]
   }
 }

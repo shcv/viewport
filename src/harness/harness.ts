@@ -262,7 +262,7 @@ export class TestHarness {
 
     // Decode
     const decodeStart = performance.now();
-    const decoded = this.protocol.decode(encoded);
+    const decoded = this.protocol.decode(encoded, msg.type);
     const decodeTime = performance.now() - decodeStart;
 
     // Process in viewer with seq for per-node/slot version tracking

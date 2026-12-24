@@ -122,26 +122,6 @@ pub fn build(b: *std.Build) void {
     const run_t = b.addRunArtifact(t);
     test_step.dependOn(&run_t.step);
 
-    // ── Isoform, for comparison ─────────────────────────────────────
-
-    // Not a dependency yet: only with a checkout beside this repository, or
-    // at ISOFORM_DIR.
-    const isoform_root = b.pathJoin(&.{ b.graph.environ_map.get("ISOFORM_DIR") orelse b.pathFromRoot("../../isoform"), "zig/src/isoform.zig" });
-    if (std.Io.Dir.accessAbsolute(b.graph.io, isoform_root, .{})) |_| {
-        const imports = [_]std.Build.Module.Import{
-            .{ .name = "viewport", .module = viewport_mod },
-            .{ .name = "isoform", .module = b.createModule(.{ .root_source_file = .{ .cwd_relative = isoform_root }, .target = target, .optimize = optimize }) },
-        };
-        const elements = b.createModule(.{ .root_source_file = b.path("isoform/elements.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &imports });
-        elements.addOptions("golden_paths", golden_opts);
-        const run_elements = b.addRunArtifact(b.addTest(.{ .use_llvm = system_linker, .use_lld = system_linker, .root_module = elements }));
-        test_step.dependOn(&run_elements.step);
-        b.step("test-isoform", "Test the Isoform encoding of elements").dependOn(&run_elements.step);
-
-        const bench = b.addExecutable(.{ .use_llvm = system_linker, .use_lld = system_linker, .name = "bench-isoform", .root_module = b.createModule(.{ .root_source_file = b.path("isoform/bench.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &imports }) });
-        b.step("bench-isoform", "Compare Isoform and CBOR").dependOn(&b.addRunArtifact(bench).step);
-    } else |_| {}
-
     // ── Example / smoke test binary ─────────────────────────────────
 
     const exe = b.addExecutable(.{

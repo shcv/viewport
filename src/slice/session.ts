@@ -31,7 +31,7 @@
 import { createDefaultRegistry } from '../transports/index.js';
 import { coalesceEnv, type EnvSender } from '../viewer/env-coalesce.js';
 import { createHeadlessViewer } from '../viewer/headless/index.js';
-import { createTreePatchBackend } from '../protocol/variants/tree-patch/index.js';
+import { createCanonicalBackend } from '../protocol/encoding.js';
 import { SourceState } from '../source/state.js';
 import { createSourceConnection, SourceConnection } from '../source/connection.js';
 import { walkTree } from '../core/tree.js';
@@ -56,7 +56,7 @@ export interface E2EOptions {
   listenUri?: string;
   width?: number;
   height?: number;
-  /** Override the wire encoding (defaults to the tree-patch CBOR backend). */
+  /** Override the wire encoding (defaults to the canonical encoding). */
   backend?: ProtocolBackend;
   /** Override the viewer (defaults to headless). */
   viewer?: ViewerBackend;
@@ -108,7 +108,7 @@ export class E2ESession {
 
   constructor(private readonly app: AppFactory, opts: E2EOptions = {}) {
     this.viewer = opts.viewer ?? createHeadlessViewer();
-    this.backend = opts.backend ?? createTreePatchBackend();
+    this.backend = opts.backend ?? createCanonicalBackend();
     this.width = opts.width ?? 800;
     this.height = opts.height ?? 600;
     this.listenUri =

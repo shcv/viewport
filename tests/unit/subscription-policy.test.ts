@@ -234,9 +234,9 @@ describe('policy fields survive the wire (backends)', () => {
       updates: [{ slot: 131, value: { target: 3, seq: 1 }, seq: 1, attach: { 130: { x: 4 } } }],
     };
     for (const backend of [createOpcodeBackend(), new CanonicalBackend()]) {
-      const sub2 = backend.decode(backend.encode(sub));
+      const sub2 = backend.decode(backend.encode(sub), sub.type);
       expect(sub2).toEqual(sub);
-      const upd2 = backend.decode(backend.encode(upd)) as UpdateMessage;
+      const upd2 = backend.decode(backend.encode(upd), upd.type) as UpdateMessage;
       expect(upd2.updates[0].attach?.[130]).toEqual({ x: 4 });
     }
   });

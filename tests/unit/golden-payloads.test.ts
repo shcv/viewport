@@ -1,34 +1,25 @@
 /**
- * Golden-vector conformance for the canonical CBOR payload encoding
- * (src/protocol/encoding.ts). Extends golden-vectors.test.ts's frame-level
- * corpus to payload bytes, now that the encoder's round-trip defects are
- * fixed (encoder-hygiene work, specs/roadmap.md §4/§8.2 item 5).
- *
- * Two things are verified per vector:
- *   - encode(message) produces the pinned `cbor` bytes exactly
- *   - decode(cbor) deep-equals the pinned `message` exactly
- *
- * If this test fails, either the canonical encoding changed intentionally
- * (record the decision in specs/protocol.md and regenerate with
- * `npx tsx tests/golden/generate.ts`) or a regression broke wire
- * compatibility with the Zig implementation that consumes this same corpus.
+ * The wire format (src/protocol/encoding.ts): the shared payloads of
+ * tests/golden/payloads.json, which Zig is tested against too, and every kind
+ * of message there and back.
  */
 
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encode as cborEncode } from 'cborg';
+import { TaggedWriter } from '../../src/vendor/isoform/tagged.js';
+import { SCHEMA } from '../../src/protocol/schema.js';
 import { createCanonicalBackend } from '../../src/protocol/encoding.js';
 import { MessageType } from '../../src/core/types.js';
-import type { ProtocolMessage } from '../../src/core/types.js';
+import type { ProtocolMessage, VNode } from '../../src/core/types.js';
 
 const GOLDEN_DIR = join(dirname(fileURLToPath(import.meta.url)), '../golden');
 
 interface PayloadVector {
   name: string;
   message: ProtocolMessage;
-  cbor: string;
+  payload: string;
 }
 
 function loadVectors(): PayloadVector[] {
@@ -48,9 +39,10 @@ function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-const backend = createCanonicalBackend();
+const encode = (m: ProtocolMessage) => createCanonicalBackend().encode(m);
+const decode = (b: Uint8Array, type: MessageType) => createCanonicalBackend().decode(b, type);
 
-describe('golden canonical CBOR payloads', () => {
+describe('golden payloads', () => {
   const vectors = loadVectors();
 
   it('has vectors', () => {
@@ -59,34 +51,26 @@ describe('golden canonical CBOR payloads', () => {
 
   for (const v of vectors) {
     it(`encodes ${v.name}`, () => {
-      expect(toHex(backend.encode(v.message))).toBe(v.cbor);
+      expect(toHex(encode(v.message))).toBe(v.payload);
     });
 
     it(`decodes ${v.name}`, () => {
-      expect(backend.decode(fromHex(v.cbor))).toEqual(v.message);
+      expect(decode(fromHex(v.payload), v.message.type)).toEqual(v.message);
     });
   }
 
-  it('covers RUNS (NodeKey 53)', () => {
-    expect(vectors.some((v) => v.name === 'tree-runs-only')).toBe(true);
-  });
-
-  it('covers ENV with integer keys', () => {
-    expect(vectors.some((v) => v.name.startsWith('env-'))).toBe(true);
+  it('uses the schema in specs', () => {
+    const strip = (k: string, v: unknown) => (['doc', 'unknown_policy', 'signed', 'open'].includes(k) ? undefined : v);
+    const { messages, profile } = JSON.parse(readFileSync(join(GOLDEN_DIR, '../../specs/schema/viewport.json'), 'utf8'), strip);
+    expect(SCHEMA.messages).toEqual(messages);
+    expect(SCHEMA.profile.fields).toEqual(profile.fields);
+    for (const [name, e] of Object.entries(SCHEMA.profile.enums)) expect(e.variants).toEqual(profile.enums[name].variants);
   });
 });
 
-describe('canonical encoder — full message-type round-trip (deep-equal)', () => {
-  // Beyond the pinned golden vectors: every ProtocolMessage variant
-  // (including ERROR/UPDATE/SUBSCRIBE) must round-trip exactly. These
-  // cases specifically probe the fixed defects: Map-vs-object at every
-  // nesting depth, EnvKey coverage, structural-key safety, and the
-  // opcode/MessageType collision (REGION used to decode as ENV).
-
+describe('every kind of message, there and back', () => {
   function roundTrip(message: ProtocolMessage): void {
-    const encoded = backend.encode(message);
-    const decoded = backend.decode(encoded);
-    expect(decoded).toEqual(message);
+    expect(decode(encode(message), message.type)).toEqual(message);
   }
 
   it('DEFINE — style slot with nested object value', () => {
@@ -177,30 +161,6 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
     });
   });
 
-  it('ENV — REGION does not leak through as ENV (opcode collision fixed)', () => {
-    // REGION (MessageType 0x07) previously collided with the canonical
-    // encoder's OP_ENV (7) via the old `default: return [msg.type, msg]`
-    // fallback. REGION has no ProtocolMessage payload shape yet (see
-    // core/types.ts), so this asserts the *other* half of the fix: a real
-    // ENV message must still decode as ENV, never anything else, and the
-    // MessageType numeric value (6) must not be confused with the opcode.
-    const env = {
-      type: MessageType.ENV,
-      env: {
-        viewportVersion: 2,
-        displayWidth: 80,
-        displayHeight: 24,
-        pixelDensity: 1,
-        gpu: false,
-        colorDepth: 8,
-        remote: false,
-        latencyMs: 0,
-      },
-    } as ProtocolMessage;
-    const decoded = backend.decode(backend.encode(env));
-    expect(decoded.type).toBe(MessageType.ENV);
-  });
-
   it('ERROR — full fields', () => {
     roundTrip({
       type: MessageType.ERROR,
@@ -248,7 +208,7 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
     });
   });
 
-  it('RUNS (NodeKey 53) round trips through PATCH set as well as TREE', () => {
+  it('runs round trip through PATCH set as well as TREE', () => {
     roundTrip({
       type: MessageType.PATCH,
       ops: [
@@ -266,10 +226,6 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
   });
 
   it('node props named id/type/children/textAlt do not corrupt structure', () => {
-    // NodeProps is an open `[key: string]: unknown` bag; STRUCTURAL_PROP_NAMES
-    // (prop-keys.ts) makes these four names unrepresentable as props by
-    // construction — encodeNode skips them rather than clobbering the
-    // structural NodeKey.ID/TYPE/CHILDREN/TEXT_ALT map slots.
     const message: ProtocolMessage = {
       type: MessageType.TREE,
       root: {
@@ -279,7 +235,7 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
         children: [{ id: 78, type: 'text', props: { content: 'child' } }],
       },
     };
-    const decoded = backend.decode(backend.encode(message)) as any;
+    const decoded = decode(encode(message), message.type) as any;
     expect(decoded.root.id).toBe(77);
     expect(decoded.root.type).toBe('box');
     expect(decoded.root.children).toHaveLength(1);
@@ -291,29 +247,124 @@ describe('canonical encoder — full message-type round-trip (deep-equal)', () =
     expect(decoded.root.props.content).toBe('safe');
   });
 
-  it('unknown integer NodeKey survives decode and re-encode (passthrough)', () => {
-    // Simulate a message from a newer peer carrying a NodeKey this build
-    // doesn't recognize (append-only forward-compat, specs/protocol.md).
-    const rawTuple = [3, new Map<number, unknown>([[0, 5], [1, 'box'], [777, { future: 'field' }]])];
-    const rawBytes = cborEncode(rawTuple) as Uint8Array;
-
-    const decoded = backend.decode(rawBytes) as any;
-    expect(decoded.type).toBe(MessageType.TREE);
-    expect(decoded.root.id).toBe(5);
-    expect(decoded.root.props['$unknown:777']).toEqual({ future: 'field' });
-
-    // Re-encoding must put the unrecognized field back at its original key.
-    const reEncoded = backend.encode(decoded);
-    const reDecoded = backend.decode(reEncoded) as any;
-    expect(reDecoded.root.props['$unknown:777']).toEqual({ future: 'field' });
+  it('passes on fields and names that a newer version sends', () => {
+    // Field 200 of a look, and a cursor and a role with no name here yet.
+    const look = new TaggedWriter().fixed(4, new Uint8Array([0, 0, 128, 64])).fixed(33, Uint8Array.of(99)).blob(200, 0, Uint8Array.of(1, 2, 3)).finish();
+    const own = new TaggedWriter().fixed(5, Uint8Array.of(250)).fixed(300, Uint8Array.of(7, 0)).finish();
+    const bytes = new TaggedWriter()
+      .beginList(1, 0, { kind: 'varint', maxWidth: 4 }).itemBlob(look).endList()
+      .blob(2, 0, Uint8Array.of(10)).blob(3, 0, Uint8Array.of(0)).blob(4, 0, Uint8Array.of(1)).blob(5, 0, Uint8Array.of(0))
+      .beginList(6, 0, { kind: 'varint', maxWidth: 4 }).itemBlob(own).endList()
+      .finish();
+    const message = decode(bytes, MessageType.TREE);
+    const { props } = (message as { root: VNode }).root;
+    expect(props.gap).toBe(4);
+    expect(props.cursor).toBeUndefined();
+    expect(encode(message)).toEqual(bytes);
+    // Setting the property here replaces the value that was not understood.
+    props.cursor = 'text';
+    const again = decode(encode(message), MessageType.TREE) as { root: VNode };
+    expect(again.root.props.cursor).toBe('text');
   });
 
-  it('unrecognized string prop names (no NodeKey) are dropped on encode', () => {
+  it('DEFINE — kinds other than cells', () => {
+    roundTrip({ type: MessageType.DEFINE, slot: 5, value: { kind: 'color', value: '#fff' } as any });
+  });
+
+  it('data of any shape, with keys in their order', () => {
+    const row = [2n ** 63n, 2n ** 64n - 1n, -(2n ** 63n), 2 ** 53, 0.1, NaN, Infinity, new Uint8Array([1, 2]), [[], {}], { z: 1, a: [null, { b: true }] }];
+    roundTrip({ type: MessageType.DATA, row });
+    const back = decode(encode({ type: MessageType.DATA, row: [{ z: 1, a: 2, m: 3 }] }), MessageType.DATA) as { row: unknown[] };
+    expect(Object.keys(back.row[0] as object)).toEqual(['z', 'a', 'm']);
+    expect(() => encode({ type: MessageType.DATA, row: [2n ** 64n] })).toThrow();
+    const nested = (n: number): unknown => (n ? [nested(n - 1)] : 1);
+    roundTrip({ type: MessageType.DATA, row: [nested(60)] });
+    expect(() => encode({ type: MessageType.DATA, row: [nested(70)] })).toThrow('too deep');
+  });
+
+  it('refuses a required value that it does not know', () => {
+    const column = new TaggedWriter().fixed(1, new Uint8Array(4)).blob(2, 0, Uint8Array.of(120)).fixed(3, Uint8Array.of(99)).finish();
+    const schema = new TaggedWriter().fixed(1, Uint8Array.of(5, 0, 0, 0)).beginList(2, 0, { kind: 'varint', maxWidth: 4 }).itemBlob(column).endList().finish();
+    expect(() => decode(schema, MessageType.SCHEMA)).toThrow('not known here');
+  });
+
+  it('after an update that it cannot read, waits for a tree', () => {
+    const app = createCanonicalBackend();
+    const viewer = createCanonicalBackend();
+    const root = (id: number, gap: number): VNode => ({ id, type: 'box', props: { gap } });
+    const tree = app.encode({ type: MessageType.TREE, root: root(1, 1) });
+    const insert = (id: number) => app.encode({ type: MessageType.PATCH, ops: [{ target: 1, childrenInsert: { index: 0, node: root(id, id) } }] });
+    viewer.decode(tree, MessageType.TREE);
+    expect(() => viewer.decode(insert(2).subarray(0, -1), MessageType.PATCH)).toThrow();
+    const good = insert(3);
+    expect(() => viewer.decode(good, MessageType.PATCH)).toThrow('new tree is needed');
+    viewer.decode(app.encode({ type: MessageType.TREE, root: root(1, 1) }), MessageType.TREE);
+    viewer.decode(insert(2), MessageType.PATCH);
+  });
+
+  it('trees nest 256 deep at most', () => {
+    const deep = (n: number): VNode => ({ id: n, type: 'box', props: {}, ...(n > 1 ? { children: [deep(n - 1)] } : {}) });
+    roundTrip({ type: MessageType.TREE, root: deep(256) });
+    expect(() => encode({ type: MessageType.TREE, root: deep(257) })).toThrow('too deep');
+  });
+
+  it('refuses a whole number written as a fraction', () => {
+    const three = new TaggedWriter().fixed(4, new Uint8Array(new Float64Array([3]).buffer)).finish();
+    const row = new TaggedWriter().beginList(2, 0, { kind: 'varint', maxWidth: 4 }).itemBlob(three).endList().finish();
+    expect(() => decode(row, MessageType.DATA)).toThrow('integer');
+  });
+
+  it('properties without a field are dropped on encode', () => {
     const message: ProtocolMessage = {
       type: MessageType.TREE,
       root: { id: 1, type: 'box', props: { totallyMadeUpProp: 'nope' } as any },
     };
-    const decoded = backend.decode(backend.encode(message)) as any;
+    const decoded = decode(encode(message), message.type) as any;
     expect(decoded.root.props.totallyMadeUpProp).toBeUndefined();
   });
+});
+
+describe('looks', () => {
+  const row = (id: number): VNode => ({ id, type: 'text', props: { content: `row ${id}`, size: 15, color: '#1c3650' } });
+  const tree: ProtocolMessage = { type: MessageType.TREE, root: { id: 1, type: 'box', props: {}, children: [row(2), row(3)] } };
+  const insert = (node: VNode): ProtocolMessage => ({ type: MessageType.PATCH, ops: [{ target: 1, childrenInsert: { index: 0, node } }] });
+
+  it('are sent once, and start over with a new tree', () => {
+    const [app, viewer] = [createCanonicalBackend(), createCanonicalBackend()];
+    const sizes = [tree, insert(row(4)), tree, insert(row(5))].map((m) => {
+      const frame = app.encodeFrame(m);
+      expect(viewer.decodeFrame(frame).message).toEqual(m);
+      return frame.length;
+    });
+    expect(sizes[2]).toBe(sizes[0]);
+    expect(sizes[1]).toBeLessThan(24 + 45);
+  });
+
+  it('a message that cannot be sent changes nothing', () => {
+    const [app, viewer] = [createCanonicalBackend(), createCanonicalBackend()];
+    viewer.decodeFrame(app.encodeFrame(tree));
+    const bad: VNode = { id: 9, type: 'box', props: { gap: 3 }, children: [{ id: -1, type: 'box', props: {} }] };
+    expect(() => app.encodeFrame(insert(bad))).toThrow();
+    expect(() => app.encodeFrame({ type: MessageType.TREE, root: bad })).toThrow();
+    for (const m of [insert({ id: 10, type: 'box', props: { gap: 5 } }), insert(row(11))]) expect(viewer.decodeFrame(app.encodeFrame(m)).message).toEqual(m);
+  });
+});
+
+it('damaged frames are errors or messages, never anything worse', () => {
+  const frames = loadVectors().map((v) => createCanonicalBackend().encodeFrame(v.message));
+  let seed = 7;
+  const random = (n: number) => (seed = (seed * 48271) % 0x7fffffff) % n;
+  let refused = 0;
+  for (let i = 0; i < 10_000; i++) {
+    const frame = frames[random(frames.length)].slice();
+    for (let k = random(3); k >= 0; k--) frame[24 + random(frame.length - 24)] = random(256);
+    try {
+      const { message } = createCanonicalBackend().decodeFrame(frame);
+      expect(message.type).toBe(frame[3]);
+    } catch (e) {
+      refused++;
+      expect((e as Error).message).not.toMatch(/undefined|not a function|call stack|BigInt|Cannot/i);
+    }
+  }
+  expect(refused).toBeGreaterThan(3000);
 });

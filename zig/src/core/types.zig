@@ -11,7 +11,7 @@ const expr_mod = @import("expr.zig");
 // ── Wire format constants ──────────────────────────────────────────
 
 pub const MAGIC: u16 = 0x5650; // ASCII 'VP'
-pub const PROTOCOL_VERSION: u8 = 3;
+pub const PROTOCOL_VERSION: u8 = 4;
 
 /// Session ID for messages outside any session (e.g. viewer-initiated).
 pub const SESSION_NONE: u64 = 0;
@@ -457,16 +457,8 @@ pub const NodeProps = struct {
     /// here. See core/slots.zig for the standard state vocabulary.
     states: ?[]const []const u8 = null,
 
-    /// Unknown-integer-key passthrough (additive, 2026-07-07 — see
-    /// specs/protocol.md §1.4 "Unknown-field passthrough policy" and
-    /// src/core/prop-keys.ts). A NodeKey/PatchKey integer this build
-    /// doesn't recognize (added by a later protocol revision) is stashed
-    /// here on decode, reversibly, so a decode→re-encode round trip (e.g.
-    /// a proxy relaying between a newer source and this older viewer)
-    /// reproduces it exactly instead of silently dropping it. Mirrors the
-    /// TS reference's `` `$unknown:<n>` `` prop-name convention, but as a
-    /// typed side-list rather than a string-keyed bag, since NodeProps
-    /// here is a closed struct (not TS's open `[key: string]: unknown`).
+    /// Properties from a newer version, in the order they came. They are sent
+    /// on as they are, and otherwise ignored.
     unknown_props: ?[]const UnknownProp = null,
 };
 
@@ -532,10 +524,8 @@ pub fn sets(comptime T: type, props: *const NodeProps) bool {
     return false;
 }
 
-/// One passthrough entry for an unrecognized integer NodeKey. `raw` holds
-/// the still-undecoded CBOR bytes for that single value (opaque to this
-/// build) so re-encoding can copy them back verbatim without needing to
-/// understand the value's shape.
+/// The number of a field, with the highest bit set if it belongs to the element
+/// and not to its look. `raw` is the whole record from the message.
 pub const UnknownProp = struct {
     key: u32,
     raw: []const u8,
@@ -983,6 +973,8 @@ pub const InputEvent = struct {
 /// `viewer/text_stack.zig`'s `Kind`, which this is kept in sync with (an
 /// additive `core/` mirror of that `viewer/`-layer enum: `core/` stays free
 /// of any `viewer/` import).
+pub const SizeUnit = enum { px, cell };
+
 pub const TextMetrics = enum {
     canonical,
     platform,
@@ -1003,7 +995,7 @@ pub const TextMetrics = enum {
 
 pub const EnvInfo = struct {
     viewport_version: u32 = 1,
-    size_unit: ?[]const u8 = null,
+    size_unit: ?SizeUnit = null,
     display_width: u32 = 800,
     display_height: u32 = 600,
     pixel_density: f32 = 1.0,
@@ -1243,7 +1235,7 @@ test "FrameHeader size" {
     // The wire header is 24 bytes:
     // 2 magic + 1 version + 1 type + 4 length + 8 session + 8 seq
     try std.testing.expectEqual(@as(u16, 0x5650), MAGIC);
-    try std.testing.expectEqual(@as(u8, 3), PROTOCOL_VERSION);
+    try std.testing.expectEqual(@as(u8, 4), PROTOCOL_VERSION);
 }
 
 test "default NodeProps" {

@@ -9,6 +9,9 @@ For atomic decisions see `design-decisions.md`; wire/model in `protocol.md`;
 system/architecture in `architecture.md`; transport in `transport.md`. This file is
 the map that ties them together and records *why*.
 
+> **2026-12-24:** the wire format is now Isoform in TypeScript and Zig, for all messages, and the Go port was dropped
+> until the design is stable. Mentions of CBOR and Go below are history. See design-decisions.md → *Payload encoding*.
+
 ---
 
 ## 1. Where the project is (one paragraph)

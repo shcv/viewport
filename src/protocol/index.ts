@@ -1,9 +1,9 @@
 /**
  * Protocol module — canonical encoding and comparison variants.
  *
- * The canonical encoding uses integer-keyed CBOR maps with opcode tuples.
- * Comparison variants (tree-patch, slot-graph, opcodes) are preserved
- * under variants/ for benchmarking.
+ * The canonical encoding is Isoform's tagged form, described by
+ * specs/schema/viewport.json. Comparison variants in CBOR (tree-patch,
+ * slot-graph, opcodes) are preserved under variants/ for benchmarking.
  */
 
 export { CanonicalBackend, createCanonicalBackend } from './encoding.js';
