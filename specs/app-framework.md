@@ -121,9 +121,9 @@ and on WebGPU with a WebGL2 fallback in browsers. The application's 3D view move
 
 Found on the way:
 
-- `Viewer` cannot be built for the browser, because it still contains the older desktop-only wgpu
-  bindings. Embedded apps use `embedded.Viewer` instead, which has no platform code. The older window
-  and graphics code is to be retired.
+- `Viewer` could not be built for the browser, because it contained the older desktop-only wgpu
+  bindings. Embedded apps use `embedded.Viewer`, which has no platform code. The older window and
+  graphics code was removed the same day.
 - The interface ignored display scaling, so it was half size on a double-density screen. Fixed the same
   day in the demo: layout uses logical units, and drawing scales them to whole pixels.
 - Text used the bitmap test font. Replaced the same day by the text engine in §10. With it and the built-in

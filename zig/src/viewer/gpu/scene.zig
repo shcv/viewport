@@ -26,7 +26,7 @@
 // Clipping matches `Framebuffer`'s clip-rect stack (`raster.zig`) exactly:
 // scroll regions and wrapped text push an intersected clip rect; each
 // primitive carries the clip rect active when it was emitted, so the GPU
-// fragment shader can discard outside it (see wgpu_renderer.zig) the same
+// fragment shader can discard outside it (see rect.wgsl) the same
 // way `Framebuffer.blend` silently no-ops outside its clip.
 
 const std = @import("std");
@@ -87,8 +87,8 @@ pub const RectPrimitive = struct {
     w: f32,
     h: f32,
     color: Color,
-    /// Outer corner radius for the rounded-rect SDF (see wgpu_renderer.zig's
-    /// rect shader). `0` = plain rectangle, rendered identically to before
+    /// Outer corner radius for the rounded-rect SDF (see
+    /// rect.wgsl). `0` = plain rectangle, rendered identically to before
     /// this field existed (the shader's SDF degenerates to a plain box test
     /// at `corner_radius = 0`, but see the CPU-parity note below).
     corner_radius: f32 = 0,

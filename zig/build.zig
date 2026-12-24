@@ -2,8 +2,8 @@ const std = @import("std");
 
 /// FreeType/HarfBuzz include-path discovery for `viewer/ft_hb.zig`'s
 /// `@cImport` (types only — the libraries themselves are dlopen'd at
-/// runtime, never linked here; see that file's doc comment). Unlike
-/// wgpu-native, these headers are *not* vendored — they come from whatever
+/// runtime, never linked here; see that file's doc comment). These headers
+/// are *not* vendored — they come from whatever
 /// FreeType2/HarfBuzz development package is on the machine. Resolution
 /// order:
 ///
@@ -52,25 +52,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true, // needed by gpu/wgpu_native.zig and viewer/ft_hb.zig's @cImport + std.DynLib (dlopen)
+        .link_libc = true, // needed by viewer/ft_hb.zig's @cImport + std.DynLib (dlopen)
     });
-
-    // wgpu-native's C headers (vendored — see vendor/wgpu-native/VERSION.md)
-    // are @cImport-ed by gpu/wgpu_native.zig for correct descriptor-struct
-    // layouts; the actual .so is resolved at *runtime* via std.DynLib, not
-    // linked here, so its absence doesn't fail the build (see that file's
-    // doc comment and zig/CLAUDE.md's GPU section).
-    viewport_mod.addIncludePath(b.path("vendor/wgpu-native/include"));
-    viewport_mod.addIncludePath(b.path("vendor/wgpu-native/include/webgpu"));
 
     // FreeType/HarfBuzz headers (system, not vendored — see
     // discoverIncludePath's doc comment); same dlopen-at-runtime pattern.
     viewport_mod.addIncludePath(.{ .cwd_relative = freetype_include });
     viewport_mod.addIncludePath(.{ .cwd_relative = harfbuzz_include });
-
-    const wgpu_opts = b.addOptions();
-    wgpu_opts.addOption([]const u8, "lib_path", b.pathFromRoot("vendor/wgpu-native/lib/libwgpu_native.so"));
-    viewport_mod.addOptions("wgpu_paths", wgpu_opts);
 
     // ── Library ──────────────────────────────────────────────────────
 
@@ -82,7 +70,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib);
 
     // Standalone C interface for hosts with their own rendering loop.
-    // No FreeType, window system or wgpu-native link dependencies.
+    // No FreeType, window system or GPU link dependencies.
     const ui_mod = b.createModule(.{
         .root_source_file = b.path("src/embedded_c.zig"),
         .target = target,
@@ -123,9 +111,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     test_mod.addOptions("golden_paths", golden_opts);
-    test_mod.addIncludePath(b.path("vendor/wgpu-native/include"));
-    test_mod.addIncludePath(b.path("vendor/wgpu-native/include/webgpu"));
-    test_mod.addOptions("wgpu_paths", wgpu_opts);
     test_mod.addIncludePath(.{ .cwd_relative = freetype_include });
     test_mod.addIncludePath(.{ .cwd_relative = harfbuzz_include });
 
@@ -183,53 +168,4 @@ pub fn build(b: *std.Build) void {
 
     const demo_step = b.step("demo", "Render a counter-like tree to zig-out/demo.png");
     demo_step.dependOn(&demo_cmd.step);
-
-    // ── GPU demo: render the same tree through the wgpu render path ──
-
-    const gpu_demo_exe = b.addExecutable(.{
-        .use_llvm = system_linker,
-        .use_lld = system_linker,
-        .name = "viewport-gpu-demo",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/viewer/gpu/demo.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "viewport", .module = viewport_mod },
-            },
-        }),
-    });
-    b.installArtifact(gpu_demo_exe);
-
-    const gpu_demo_cmd = b.addRunArtifact(gpu_demo_exe);
-    gpu_demo_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| gpu_demo_cmd.addArgs(args);
-
-    const gpu_demo_step = b.step("gpu-demo", "Render the same demo tree through the wgpu (GPU) render path to zig-out/gpu-demo.png");
-    gpu_demo_step.dependOn(&gpu_demo_cmd.step);
-
-    // ── Windowed viewer: a real on-screen window (GLFW + wgpu surface) ──
-
-    const window_exe = b.addExecutable(.{
-        .use_llvm = system_linker,
-        .use_lld = system_linker,
-        .name = "viewport-window",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/viewer/window/demo.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "viewport", .module = viewport_mod },
-            },
-        }),
-    });
-    b.installArtifact(window_exe);
-
-    const window_cmd = b.addRunArtifact(window_exe);
-    window_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| window_cmd.addArgs(args);
-
-    const window_step = b.step("window", "Open a real on-screen window (GLFW + wgpu surface) showing an interactive counter demo");
-    window_step.dependOn(&window_cmd.step);
 }

@@ -49,14 +49,10 @@ pub const Dropdown = @import("source/dropdown.zig").Dropdown;
 pub const Dialog = @import("source/dialog.zig").Dialog;
 pub const gpu_scene = @import("viewer/gpu/scene.zig");
 pub const gpu_atlas = @import("viewer/gpu/atlas.zig");
-pub const gpu_wgpu_native = @import("viewer/gpu/wgpu_native.zig");
-pub const gpu_wgpu_renderer = @import("viewer/gpu/wgpu_renderer.zig");
 pub const ft_hb = @import("viewer/ft_hb.zig");
 pub const text_stack = @import("viewer/text_stack.zig");
 pub const faces = @import("viewer/faces.zig");
 pub const shared_text = @import("viewer/shared_text.zig");
-pub const window_glfw = @import("viewer/window/glfw.zig");
-pub const window_viewer = @import("viewer/window/window_viewer.zig");
 
 // ── Convenience re-exports ─────────────────────────────────────────
 
@@ -157,12 +153,8 @@ test {
     _ = Dialog;
     _ = gpu_scene;
     _ = gpu_atlas;
-    _ = gpu_wgpu_native;
-    _ = gpu_wgpu_renderer;
     _ = ft_hb;
     _ = text_stack;
-    _ = window_glfw;
-    _ = window_viewer;
     _ = @import("core/golden.zig");
     _ = @import("core/golden_payloads.zig");
     _ = @import("viewer/golden_pixels.zig");

@@ -19,9 +19,7 @@
 //     only gets this stack via an explicit `Viewer.setTextStack(.platform)`
 //     call (see `viewer.zig`), and construction fails with a distinct,
 //     documented error (`error.PlatformUnavailable`) if the shared
-//     libraries can't be dlopen'd or no usable font file can be found,
-//     mirroring `gpu/wgpu_renderer.zig`'s `UnavailableError` latch pattern
-//     one layer up in `viewer.zig`.
+//     libraries can't be dlopen'd or no usable font file can be found.
 //
 // Both stacks measure/shape/rasterize through the same three-method shape
 // (`measureLine`, `shapeLine`, `rasterizeGlyph`), dispatched through a

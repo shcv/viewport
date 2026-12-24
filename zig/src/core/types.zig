@@ -1032,7 +1032,6 @@ pub const ViewerMetrics = struct {
 pub const RenderTarget = union(enum) {
     ansi: AnsiTarget,
     framebuffer: FramebufferTarget,
-    texture: void,
     headless: void,
     html: HtmlTarget,
 };

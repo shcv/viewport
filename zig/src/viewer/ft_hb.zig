@@ -7,9 +7,7 @@
 // basis; this module is only ever touched when a viewer explicitly opts
 // into `.platform` text metrics.
 //
-// Same two deliberate choices as `gpu/wgpu_native.zig` (see that file's
-// doc comment for the full rationale), applied to two libraries instead
-// of one:
+// Two deliberate choices:
 //
 //  1. Types come from `@cImport`-ing the real system headers (FreeType's
 //     `FT_Face`/`FT_GlyphSlot`/`FT_Bitmap`, HarfBuzz's `hb_buffer_t`/
@@ -20,12 +18,11 @@
 //  2. Function *pointers* are resolved at runtime via `std.DynLib`, not
 //     linked at build time — `zig build`/`zig build test` never depend on
 //     libfreetype.so.6/libharfbuzz.so.0 existing. Only actually
-//     constructing a `PlatformStack` does, and it fails the same
-//     documented way GPU init does: a distinct error
+//     constructing a `PlatformStack` does, and it fails with
+//     a distinct error
 //     (`error.PlatformUnavailable`), never a build failure or a crash.
 //
-// System headers aren't vendored (unlike wgpu-native's, which shipped no
-// system package) — see zig/CLAUDE.md's text-stack section for how build.zig
+// System headers aren't vendored — see zig/CLAUDE.md's text-stack section for how build.zig
 // locates FreeType/HarfBuzz include paths (pkg-config-style env override,
 // falling back to common system locations) and why that's safe even when
 // neither library is installed (the include path is only used to resolve
@@ -48,9 +45,7 @@ pub const c = @cImport({
 
 /// System-conventional sonames, resolved via `std.DynLib.open` (which
 /// consults the normal runtime linker search path — LD_LIBRARY_PATH,
-/// ld.so.cache, DT_RUNPATH, …). No absolute path is hardcoded, unlike
-/// wgpu-native's vendored `.so` (there is no vendored copy here — see
-/// module doc comment).
+/// ld.so.cache, DT_RUNPATH, …). No absolute path is hardcoded.
 pub const FREETYPE_SONAME = "libfreetype.so.6";
 pub const HARFBUZZ_SONAME = "libharfbuzz.so.0";
 
@@ -70,10 +65,8 @@ pub const Freetype = struct {
     loadGlyph: *const fn (c.FT_Face, c.FT_UInt, c.FT_Int32) callconv(.c) c.FT_Error,
     renderGlyph: *const fn (c.FT_GlyphSlot, c.FT_Render_Mode) callconv(.c) c.FT_Error,
 
-    /// FT symbol names don't follow one mechanical case rule (unlike wgpu's
-    /// uniform `wgpu` + PascalCase field name), so this is an explicit table
-    /// (field name -> C symbol) rather than `wgpu_native.zig`'s comptime
-    /// name-derivation.
+    /// FT symbol names don't follow one mechanical case rule, so this is an explicit table
+    /// (field name -> C symbol).
     const symbol_names = .{
         .{ "initFreeType", "FT_Init_FreeType" },
         .{ "doneFreeType", "FT_Done_FreeType" },

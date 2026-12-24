@@ -622,6 +622,7 @@ Display scaling and a shared text engine work in the demo (§10 there).
 Named faces and width rules work in Zig (§10 and §11 there).
 The common controls, text editing, keyboard focus, height rules, a C interface and hosts for desktop
 and browsers were built the same day (§3 there). Apps can draw their own 3D view (§5 there).
+The first Zig GPU backend and GLFW window (Phase 4 above) were removed; `gfx/` and `host/` replace them.
 **Next step:** find out whether the application's Qt-based core can run in a browser beside Viewport, then
 connect that core in place of the stand-in.
 
