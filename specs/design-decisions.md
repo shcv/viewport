@@ -967,8 +967,8 @@ built using the Viewport protocol, not a feature of the viewer.
 
 ### Payload encoding (reopened)
 
-The payload encoding is **no longer settled.** CBOR (RFC 8949) is the current
-implementation choice, selected partly to get a canonical/deterministic wire form
+**Settled 2026-12-24: Isoform, see the end of this section.** CBOR (RFC 8949) is the current
+implementation choice until the switch, selected partly to get a canonical/deterministic wire form
 "for free." In practice CBOR does not reliably provide that:
 
 - "Canonical CBOR" is not one thing. RFC 7049 canonical, CTAP2 canonical, and
@@ -1013,7 +1013,7 @@ two known CBOR round-trip defects (nested-prop / dict-row `Map`-vs-object under
 near-term work; the unknown-field-passthrough policy chosen there should carry forward
 into the custom format (see *Extensibility & forward-compatibility* above).
 
-**Leading candidate (2026-12-23, not adopted): Isoform's tagged form** (`~/projects/isoform`, Apache-2.0,
+**Adopted 2026-12-24 (first assessed 2026-12-23): Isoform's tagged form** (`~/projects/isoform`, Apache-2.0,
 release candidate 0.1.0). The user suggested it. It meets the requirements above: one encoding per value,
 simple length-prefixed fields with integer IDs, budgets for hostile input, recursive messages, and a
 schema shared by all languages. It has C, Zig, Rust, Python and Guile runtimes.
@@ -1058,7 +1058,7 @@ those bytes unchanged. Its shape differs from the CBOR messages:
 | Bytes | CBOR now | CBOR, new shape | Isoform |
 |---|---|---|---|
 | Table, 1,000 rows of 5 elements | 303,540 | 74,891 | 74,934 |
-| Same, deflated | 24,418 | | 8,157 |
+| Same, deflated | 24,418 | 8,160 | 8,157 |
 | One more row | 317 | 97 | 102 |
 | New text in one cell | 18 | 17 | 19 |
 | Table example app | 4,228 | 2,052 | 2,044 |
@@ -1066,6 +1066,11 @@ those bytes unchanged. Its shape differs from the CBOR messages:
 
 - The savings come from the shape. With the same shape, Isoform is the same size as CBOR on large pages and up to
   20% larger on small ones, where looks weigh most: their numbers still have fixed widths.
+- Compression does not favor either. In the same shape, the example apps come out 5 to 12% larger in Isoform when
+  deflated, and the table the same. An earlier layout, one record for each element, deflated to 19,728 bytes in
+  Isoform and 24,814 in CBOR. That came from byte order: CBOR with its IDs as 4 little-endian bytes gave 18,570, and
+  big-endian 24,454. With zstd it was the reverse, 15,917 against 12,547. Sending differences removes it, 8,465 even
+  in rows.
 - Against CBOR now, the example apps are 15 to 54% smaller, and all are smaller deflated too.
 - Zig, 5,001 elements, to and from the viewer's own types: encoding 0.51 ms against 1.52, decoding 0.11 against 1.36.
   Part of this is our CBOR decoder building a generic value first.
@@ -1079,8 +1084,19 @@ on a page here, and nothing on the table.
 Rejected: Isoform's positioned form for large trees. A tagged list is already one block to read in place, and text
 already points into the message.
 
-Recommended: adopt it for the wire. Not decided. Before that: a released Isoform with `element_packing`, the other
-messages, passing on fields that a build does not know, and a Go runtime or dropping Go.
+**Decided 2026-12-24: Isoform's tagged form becomes the wire format, with this shape.** Reasons: one schema shared by
+every language and checked by a tool, one valid encoding for each message, and sizes equal to CBOR on large pages. CBOR
+stays the default until the switch is done. Rejected: CBOR in the same shape, which matches the size but neither of the
+other two.
+
+Left to do:
+- Schemas for the other messages. A schema may only hold messages reachable from its top one, so the top will have one
+  field for each message type. The payload is that field's content, since the frame header already has type and length.
+- A generic value for slots and app data: nothing, a boolean, a number, text, a list or a map. Apps may also use schemas
+  of their own (settled 2026-12-23).
+- Passing on fields that a build does not know.
+- An Isoform release to depend on.
+- Go: a runtime for it, or dropping it. Open.
 
 ### Extensibility & forward-compatibility
 

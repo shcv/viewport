@@ -136,10 +136,10 @@ The two published states (source-side "what I've sent" and viewer-side
 ## Wire Format
 
 All protocol messages currently use **CBOR** (RFC 8949) as the payload encoding,
-wrapped in a 24-byte binary frame header. The payload encoding is **under
-reconsideration** (long-term direction: a custom canonical binary format — see
-`specs/design-decisions.md` → Open Questions → *Payload encoding*); the header is
-independent of that choice:
+wrapped in a 24-byte binary frame header. **Isoform will replace it** (decided
+2026-12-24, see `specs/design-decisions.md` → *Payload encoding*); so far TREE and
+PATCH have a schema and codecs (`specs/schema/`, `src/protocol/variants/isoform/`,
+`zig/isoform/`). The header stays:
 
 ```
 ┌─────────┬─────────┬────────┬─────────────┬──────────────┬──────────────┬──────────────────┐
