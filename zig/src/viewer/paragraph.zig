@@ -82,7 +82,7 @@ pub const Paragraph = struct {
 
 pub fn withRun(base: Options, run: types.TextRun) Options {
     var out = base;
-    if (run.weight) |w| out.bold = w.heavy();
+    if (run.weight) |w| out.weight = w;
     if (run.italic) |v| out.italic = v;
     return out;
 }
@@ -121,7 +121,7 @@ fn wrap(a: Allocator, stack: ?*const Stack, content: []const u8, opts: Options, 
                 var end: usize = 0;
                 for (styled, weights) |run, *weight| {
                     end += run.text.len;
-                    weight.* = .{ .end = end, .bold = @intFromBool(withRun(opts, run).bold) };
+                    weight.* = .{ .end = end, .look = withRun(opts, run).look() };
                 }
                 const ranges = try measure(s.ptr, a, content, opts, weights, limit);
                 const lines = try a.alloc(layout.WrappedLine, ranges.len);
@@ -129,7 +129,9 @@ fn wrap(a: Allocator, stack: ?*const Stack, content: []const u8, opts: Options, 
                 return lines;
             }
             // Conservative fallback for custom engines without styled wrapping.
-            for (styled) |run| base.bold = base.bold or (run.weight orelse types.FontWeight.normal).heavy();
+            for (styled) |run| if (run.weight) |w| {
+                if (@intFromEnum(w) > @intFromEnum(base.weight)) base.weight = w;
+            };
         }
     }
     return layout.wrapLines(a, stack, content, limit, base);

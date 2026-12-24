@@ -7,7 +7,7 @@
  */
 
 import type { RenderNode, RenderTree, SchemaColumn } from './types.js';
-import { textOf } from './text-runs.js';
+import { textOf, shownValue } from './text-runs.js';
 
 export interface TextProjectionOptions {
   /** Separator between box children. Defaults to '\n' for column, '\t' for row. */
@@ -86,7 +86,7 @@ export function projectNode(
     }
 
     case 'input':
-      return indent + (node.props.value ?? node.props.placeholder ?? '');
+      return indent + (shownValue(node.props) ?? node.props.placeholder ?? '');
 
     case 'image':
     case 'canvas':

@@ -40,7 +40,10 @@ const SLACK: f32 = 0.01;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Style {
     pub size: f32,
-    pub bold: bool,
+    /// 100 (thin) to 900 (black). A font gives the nearest it has.
+    pub weight: u16,
+    /// Slants the upright letters. The width does not change.
+    pub italic: bool,
     /// Font to try first, from `find`. The others fill in missing characters.
     pub font: u32,
 }
@@ -78,10 +81,11 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
-/// One font at the two weights in use.
 struct Face {
     name: String,
-    weights: [Font; 2],
+    font: Font,
+    /// Made when first used, in steps of 50.
+    weights: RefCell<Vec<(u16, Rc<Font>)>>,
     /// Per em, positive.
     ascent: f32,
     descent: f32,
@@ -90,8 +94,26 @@ struct Face {
     scale: f32,
 }
 
-fn weight(bold: bool) -> f32 {
-    if bold { 700. } else { 400. }
+pub const NORMAL: u16 = 400;
+/// How far a slanted letter leans per unit of height: 12 degrees.
+const SLANT: f32 = 0.2126;
+
+/// In steps, so that an animated weight cannot fill the caches.
+fn step(weight: u16) -> u16 {
+    (weight.clamp(100, 900) + 25) / 50 * 50
+}
+
+impl Face {
+    fn at(&self, weight: u16) -> Rc<Font> {
+        let weight = step(weight);
+        let mut made = self.weights.borrow_mut();
+        if let Some((_, font)) = made.iter().find(|(w, _)| *w == weight) {
+            return font.clone();
+        }
+        let font = Rc::new(self.font.instance_builder().variations([(Tag::new(b"wght"), f32::from(weight))]).build());
+        made.push((weight, font.clone()));
+        font
+    }
 }
 
 /// Text between two possible line breaks, trailing space included.
@@ -177,7 +199,8 @@ impl Prepared {
 struct DrawKey {
     id: u32,
     size: u32,
-    bold: bool,
+    weight: u16,
+    italic: bool,
     quarter: u8,
 }
 
@@ -187,13 +210,14 @@ struct DrawKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct WeightRun {
     pub end: usize,
-    pub bold: u32,
+    /// The weight in the low 16 bits. Bit 16 is set for italic.
+    pub look: u32,
 }
 
 #[derive(PartialEq, Eq, Hash)]
 struct LayoutStyle {
     font: u32,
-    bold: bool,
+    weight: u16,
     runs: Box<[WeightRun]>,
 }
 
@@ -250,9 +274,7 @@ impl Engine {
             .filter(|v| (0.25..=0.9).contains(v));
         let scale = self.fonts.first().and_then(|f| f.x_height)
             .zip(x_height).map_or(1., |(reference, actual)| (reference / actual).clamp(0.75, 1.5));
-        let weights =
-            [false, true].map(|b| font.instance_builder().variations([(Tag::new(b"wght"), weight(b))]).build());
-        self.fonts.push(Face { name: name.into(), weights, ascent, descent, units, x_height, scale });
+        self.fonts.push(Face { name: name.into(), font, weights: RefCell::default(), ascent, descent, units, x_height, scale });
         *self.prepared.get_mut() = LayoutCache::default();
         Ok(())
     }
@@ -274,7 +296,7 @@ impl Engine {
 
     /// Splits text into runs of one direction, script and font.
     fn runs(&self, text: &str, bidi: &BidiInfo, first: u32) -> Vec<(Range<usize>, u8, Script, usize)> {
-        let charmaps: Vec<_> = self.fonts.iter().map(|f| f.weights[0].charmap()).collect();
+        let charmaps: Vec<_> = self.fonts.iter().map(|f| f.font.charmap()).collect();
         let mut runs: Vec<(Range<usize>, u8, Script, usize)> = Vec::new();
         for (at, ch) in text.char_indices() {
             let (level, end) = (bidi.levels[at].number(), at + ch.len_utf8());
@@ -300,14 +322,14 @@ impl Engine {
     }
 
     /// Shapes one run. Glyphs come out in visual order, per em.
-    fn shape_run(&self, text: &str, run: &(Range<usize>, u8, Script, usize), bold: bool, out: &mut Vec<Glyph>) {
+    fn shape_run(&self, text: &str, run: &(Range<usize>, u8, Script, usize), weight: u16, out: &mut Vec<Glyph>) {
         let (range, level, _, index) = run;
         let face = &self.fonts[*index];
         let mut buffer = Buffer::new();
         buffer.push_str(&text[range.clone()]);
         buffer.set_direction(if level % 2 == 1 { Direction::RightToLeft } else { Direction::LeftToRight });
         buffer.guess_segment_properties();
-        if harfrust::shape(&ShaperFont::new(&face.weights[bold as usize]), &mut buffer, ShapeOptions::new()).is_err() {
+        if harfrust::shape(&ShaperFont::new(&face.at(weight)), &mut buffer, ShapeOptions::new()).is_err() {
             return;
         }
         for (info, at) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
@@ -321,28 +343,28 @@ impl Engine {
         }
     }
 
-    pub fn prepare(&self, text: &str, bold: bool, font: u32) -> Rc<Prepared> {
-        self.prepare_runs(text, bold, font, &[])
+    pub fn prepare(&self, text: &str, weight: u16, font: u32) -> Rc<Prepared> {
+        self.prepare_runs(text, weight, font, &[])
     }
 
     /// The painter emits one run at a time. Measure those exact runs, then
     /// derive break opportunities over the whole Unicode paragraph. This
     /// avoids accidental breaks at color/weight boundaries within a word.
-    pub fn prepare_runs(&self, text: &str, bold: bool, font: u32, runs: &[WeightRun]) -> Rc<Prepared> {
+    pub fn prepare_runs(&self, text: &str, weight: u16, font: u32, runs: &[WeightRun]) -> Rc<Prepared> {
         let font = if (font as usize) < self.fonts.len() { font } else { 0 };
         if !runs.is_empty() {
             let mut start = 0;
             for r in runs {
                 if r.end < start || !text.is_char_boundary(r.end) {
-                    return self.prepare(text, bold, font);
+                    return self.prepare(text, weight, font);
                 }
                 start = r.end;
             }
             if start != text.len() {
-                return self.prepare(text, bold, font);
+                return self.prepare(text, weight, font);
             }
         }
-        let key = LayoutStyle { font, bold, runs: runs.into() };
+        let key = LayoutStyle { font, weight: step(weight), runs: runs.into() };
         if let Some(found) = self.prepared.borrow().entries.get(&key).and_then(|c| c.get(text)) {
             return found.clone();
         }
@@ -352,12 +374,12 @@ impl Engine {
             let runs = self.runs(text, &bidi, font);
             let levels: Vec<_> = runs.iter().map(|r| bidi.levels[r.0.start]).collect();
             for i in BidiInfo::reorder_visual(&levels) {
-                self.shape_run(text, &runs[i], bold, &mut glyphs);
+                self.shape_run(text, &runs[i], weight, &mut glyphs);
             }
         } else {
             let mut start = 0;
             for r in runs {
-                let segment = self.prepare(&text[start..r.end], r.bold != 0, font);
+                let segment = self.prepare(&text[start..r.end], r.look as u16, font);
                 glyphs.extend(segment.glyphs.iter().map(|g| Glyph { cluster: g.cluster + start as u32, ..*g }));
                 start = r.end;
             }
@@ -413,16 +435,16 @@ impl Engine {
     }
 
     pub fn measure(&mut self, text: &str, style: Style) -> f32 {
-        self.prepare(text, style.bold, style.font).width() * style.size
+        self.prepare(text, style.weight, style.font).width() * style.size
     }
 
     pub fn wrap(&mut self, text: &str, style: Style, max_width: f32) -> Vec<Line> {
-        self.prepare(text, style.bold, style.font).wrap(style.size, max_width)
+        self.prepare(text, style.weight, style.font).wrap(style.size, max_width)
     }
 
     /// Glyphs of one line, left to right.
     pub fn shape(&self, text: &str, style: Style) -> Vec<Glyph> {
-        let mut glyphs = self.prepare(text, style.bold, style.font).glyphs.clone();
+        let mut glyphs = self.prepare(text, style.weight, style.font).glyphs.clone();
         for g in &mut glyphs {
             for v in [&mut g.x_offset, &mut g.y_offset, &mut g.advance] {
                 *v *= style.size;
@@ -434,7 +456,7 @@ impl Engine {
     /// Draws a glyph `quarter` quarters of a pixel right of a whole pixel.
     /// The style's size is in pixels here.
     pub fn draw(&mut self, id: u32, style: Style, quarter: u8) -> Option<Rc<Image>> {
-        let key = DrawKey { id, size: style.size.to_bits(), bold: style.bold, quarter };
+        let key = DrawKey { id, size: style.size.to_bits(), weight: step(style.weight), italic: style.italic, quarter };
         if let Some(found) = self.drawn.get(&key) {
             return Some(found.clone());
         }
@@ -442,9 +464,9 @@ impl Engine {
             return None;
         }
         let face = self.fonts.get((id >> 24) as usize)?;
-        let font = &face.weights[style.bold as usize];
+        let font = face.at(style.weight);
         let outline = font.outline_glyphs().get(GlyphId::new(id & 0xff_ffff))?;
-        let mut path = Path { commands: vec![], x: f32::from(quarter.min(3)) / 4. };
+        let mut path = Path { commands: vec![], x: f32::from(quarter.min(3)) / 4., slant: if style.italic { SLANT } else { 0. } };
         outline.draw(&DrawOptions::new().with_ppem(Some(style.size * face.scale)), DrawMemory::Scratch, &mut path).ok()?;
         let mut mask = zeno::Mask::new(&path.commands[..]);
         let mut fits = false;
@@ -468,11 +490,12 @@ impl Engine {
 struct Path {
     commands: Vec<zeno::Command>,
     x: f32,
+    slant: f32,
 }
 
 impl Path {
     fn at(&self, x: f32, y: f32) -> zeno::Vector {
-        zeno::Vector::new(x + self.x, -y)
+        zeno::Vector::new(x + self.x + y * self.slant, -y)
     }
 }
 

@@ -212,6 +212,73 @@ static int check_library(const VpTextTable *table) {
     return 0;
 }
 
+/* Text styles, wrapping, shadows, scrolling and passwords, down to pixels. */
+static int check_looks(const VpTextTable *table) {
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    CHECK(ui);
+    uint32_t card = 0, last = 0, secret = 0, small = 0, large = 0, area = 0;
+    VpEvent hover = {.kind = BYTES("move"), .x = 60, .y = 60};
+    for (int pass = 0; pass < 2; ++pass) {
+        CHECK(!vp_begin(ui, pass ? &hover : NULL, 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            vp_open(ui, NULL, &(VpNode){.kind = VP_COLUMN, .padding_x = 40, .padding_y = 40, .gap = 24, .background = "#ffffff"});
+            card = vp_open(ui, "card", &(VpNode){.kind = VP_ROW, .flags = VP_WRAP_ROW, .width = 200, .gap = 6, .padding_x = 10, .padding_y = 10,
+                .background = "#ffffff", .radius = 8, .cursor = VP_CURSOR_MOVE,
+                .shadow = "#000000", .shadow_y = 6, .shadow_blur = 16});
+            for (int i = 0; i < 5; ++i)
+                last = vp_add(ui, names[i], &(VpNode){.kind = VP_TEXT, .label = names[i], .width = 50, .weight = 400 + 75 * (uint32_t)i, .flags = i & 1 ? VP_ITALIC : 0});
+            vp_close(ui);
+            vp_open(ui, NULL, &(VpNode){.kind = VP_ROW, .flags = VP_BASELINE, .gap = 8});
+            large = vp_add(ui, "large", &(VpNode){.kind = VP_TEXT, .label = "Total", .size = 28});
+            small = vp_add(ui, "small", &(VpNode){.kind = VP_TEXT, .label = "in metres", .size = 13});
+            secret = vp_add(ui, "secret", &(VpNode){.kind = VP_FIELD, .label = "Password", .value = "hunter2", .flags = VP_SECRET, .max_length = 12, .width = 120});
+            vp_close(ui);
+            area = vp_open(ui, "area", &(VpNode){.kind = VP_SCROLL, .height = 60, .width = 200, .content_height = 6000, .content_y = 3000,
+                .border = "#8499b4", .border_width = {2, 0, 2, 0}});
+            vp_add(ui, NULL, &(VpNode){.kind = VP_TEXT, .label = "Row 100"});
+            vp_close(ui);
+            vp_close(ui);
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        if (!pass) continue;
+        VpRect a, b;
+        CHECK(!vp_ui_bounds(ui, card, &a) && !vp_ui_bounds(ui, last, &b));
+        CHECK(b.y > a.y + 20 && b.y + b.height <= a.y + a.height);
+        CHECK(!vp_ui_bounds(ui, large, &a) && !vp_ui_bounds(ui, small, &b));
+        CHECK(b.y > a.y && b.y + b.height < a.y + a.height);
+        char *state = (char *)calloc(frame.state.len + 1, 1);
+        CHECK(state);
+        memcpy(state, frame.state.ptr, frame.state.len);
+        CHECK(strstr(state, "\"cursor\":\"move\"") && strstr(state, "\"secret\":true"));
+        free(state);
+        VpDevice *device = vp_device_new(400, 300, VP_AUTO);
+        uint8_t *pixels = (uint8_t *)malloc(400 * 300 * 4);
+        CHECK(device && pixels && secret && area);
+        CHECK(!vp_device_render(device, &frame.scene) && !vp_device_read(device, pixels, 400 * 300 * 4));
+        const char *path = getenv("VIEWPORT_CHECK_IMAGE");
+        FILE *out = path ? fopen(path, "wb") : NULL;
+        if (out) {
+            fprintf(out, "P6 400 300 255\n");
+            for (size_t i = 0; i < 400 * 300; ++i) fwrite(pixels + i * 4, 1, 3, out);
+            fclose(out);
+        }
+        CHECK(!vp_ui_bounds(ui, card, &a));
+#define DARK(px, py) (255 - pixels[((int)(py) * 400 + (int)(px)) * 4])
+        float middle = a.x + 100, below = a.y + a.height;
+        CHECK(DARK(middle, below + 2) > DARK(middle, below + 10) && DARK(middle, below + 10) > DARK(middle, below + 18));
+        CHECK(DARK(middle, below + 18) > 0 && !DARK(middle, below + 23) && !DARK(middle, a.y + 4));
+        CHECK(!vp_ui_bounds(ui, area, &a));
+        /* The bar's thumb, halfway down. */
+        CHECK(DARK(a.x + a.width - 5, a.y + 30) > 40 && !DARK(a.x + a.width - 5, a.y + 6));
+#undef DARK
+        free(pixels);
+        vp_device_free(device);
+    }
+    vp_ui_free(ui);
+    return 0;
+}
+
 /* Drive the same callback without a window manager. */
 static int check_panel(Panel *app) {
     VpView view = {640, 400, 1};
@@ -278,7 +345,10 @@ static int check_panel(Panel *app) {
 }
 
 int main(int argc, char **argv) {
-    if (vp_runtime_version() != VP_ABI_VERSION) return 1;
+    if (vp_runtime_version() != VP_ABI_VERSION) {
+        fprintf(stderr, "viewport.h is version %u, the runtime is %u\n", VP_ABI_VERSION, vp_runtime_version());
+        return 1;
+    }
     VpTextTable table;
     VpText *text = vp_text_new(&table);
     if (!text) return 1;
@@ -288,6 +358,7 @@ int main(int argc, char **argv) {
     int status;
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
+        if (!status) status = check_looks(&table);
         if (!status) status = check_panel(app);
     } else {
         VpWindow options = {.title = "Viewport C example", .width = 640, .height = 400};

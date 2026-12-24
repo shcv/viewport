@@ -58,6 +58,12 @@ pub const Ctx = struct {
     /// `Framebuffer.drawGlyphBitmap`.
     text_stack: ?*const TextStack = null,
 
+    pub fn scrollBarColor(self: *Ctx) RGBA {
+        var c = self.resolveToken(.text_secondary, &.{}) orelse FALLBACK_MUTED;
+        c.a *= 0.5;
+        return c;
+    }
+
     pub fn statesFor(self: *Ctx, node: *const RenderNode) []const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         self.core.statesFor(node.id, node.props.states orelse &.{}, &out, self.arena) catch return &.{};
@@ -154,6 +160,9 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
 
     const radius = node.look.border_radius orelse 0;
     const states = ctx.statesFor(node);
+    if (node.look.shadow) |shadow| if (ctx.resolveColorRef(shadow.color, states)) |c| {
+        fb.fillShadow(rect.x + shadow.x, rect.y + shadow.y, rect.width, rect.height, radius, shadow.blur, c);
+    };
     if (node.look.background) |ref| {
         if (ctx.resolveColorRef(ref, states)) |bg| {
             if (node.stroke_axis) |axis| {
@@ -208,6 +217,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     if (node.node_type == .scroll or node.node_type == .canvas) {
         fb.pushClip(rect.x, rect.y, rect.width, rect.height);
         for (node.children.items) |child| try paintNode(ctx, child, fb);
+        for (layout_mod.scrollBars(node)) |bar| if (bar) |b| fb.fillRoundedRect(b.x, b.y, b.width, b.height, layout_mod.SCROLL_BAR / 2, ctx.scrollBarColor());
         fb.popClip();
     } else {
         for (node.children.items) |child| try paintNode(ctx, child, fb);
@@ -219,7 +229,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     }
 }
 
-pub const RunStyle = struct { color: RGBA, bold: bool, underline: bool, strikethrough: bool };
+pub const RunStyle = struct { color: RGBA, underline: bool, strikethrough: bool };
 
 /// Style for one run, falling back to the node's own text props for
 /// anything the run doesn't override (mirrors ../../../src/viewer/native/
@@ -235,11 +245,9 @@ pub fn runPaint(ctx: *Ctx, node: *const RenderNode, run: TextRun) RunStyle {
     else
         null;
 
-    const weight = run.weight orelse node.look.weight;
     const decoration = run.decoration orelse node.look.decoration;
     return .{
         .color = color orelse FALLBACK_TEXT,
-        .bold = if (weight) |w| w.heavy() else false,
         .underline = decoration == .underline,
         .strikethrough = decoration == .strikethrough,
     };
@@ -266,7 +274,7 @@ fn paintText(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayou
                 x += w;
             } else {
                 x += fb.drawText(x, y, seg.text, opts.size, style.color, .{
-                    .bold = opts.bold,
+                    .bold = opts.weight.heavy(),
                     .underline = style.underline,
                     .strikethrough = style.strikethrough,
                 });
@@ -321,9 +329,9 @@ fn paintInput(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer, rect: ComputedLayo
     for (view.lines) |line| {
         if (line.y + view.line_height <= clip.y or line.y >= clip.y + clip.height) continue;
         if (ctx.text_stack) |stack| {
-            _ = try drawTextThroughStack(ctx, stack, fb, view.x, line.y, line.value, opts, color);
+            _ = try drawTextThroughStack(ctx, stack, fb, view.x, line.y, line.shown(), opts, color);
         } else {
-            _ = fb.drawText(view.x, line.y, line.value, node.look.size, color, .{});
+            _ = fb.drawText(view.x, line.y, line.shown(), node.look.size, color, .{});
         }
     }
 }

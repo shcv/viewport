@@ -155,7 +155,7 @@ export const fileBrowserApp = defineApp({
           scroll({
             id: ID.FILE_LIST,
             flex: 1,
-            contentSize: [0, files.length * 24],
+            extent: { width: 0, height: files.length * 24, x: 0, y: 0 },
             schema: SCHEMA_SLOT,
           }, files.map((file, i) => buildFileRow(file, i))),
 

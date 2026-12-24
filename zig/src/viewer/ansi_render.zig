@@ -416,7 +416,7 @@ fn renderScroll(ctx: *Ctx, node: *RenderNode, buf: *TerminalBuffer, rect: Rect, 
 }
 
 fn renderInput(node: *RenderNode, buf: *TerminalBuffer, rect: Rect, style: []const u8) void {
-    const value = node.props.value orelse "";
+    const value = text_runs.shownValue(node) orelse "";
     const placeholder = node.props.placeholder orelse "";
     const display = if (value.len > 0) value else placeholder;
     const display_style = if (value.len > 0) style else DIM;

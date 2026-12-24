@@ -13,6 +13,7 @@
 // font settings pass it by. A user who names the face still replaces it.
 
 const std = @import("std");
+const types = @import("../core/types.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Face = struct {
@@ -22,7 +23,7 @@ pub const Face = struct {
     families: ?[]const []const u8 = null,
     size: ?f32 = null,
     line_height: ?f32 = null,
-    bold: ?bool = null,
+    weight: ?types.FontWeight = null,
     /// Another font would break it, as with icons.
     exact: bool = false,
 };
@@ -45,10 +46,10 @@ pub const Resolved = struct {
     size: f32 = DEFAULT_SIZE,
     line_height: ?f32 = null,
     line_height_from: Layer = .viewer,
-    bold: bool = false,
+    weight: types.FontWeight = .normal,
     family_from: Layer = .viewer,
     size_from: Layer = .viewer,
-    bold_from: Layer = .viewer,
+    weight_from: Layer = .viewer,
 };
 
 pub const DEFAULT_SIZE: f32 = 14;
@@ -103,7 +104,7 @@ fn resolve(app: []const Face, user: User, fonts: Fonts, start: []const u8, scale
     var out: Resolved = .{ .size = DEFAULT_SIZE * scale };
     var got_family = false;
     var got_size = false;
-    var got_bold = false;
+    var got_weight = false;
     // Set by the face that supplies the family, for the user's general font.
     var exact = false;
     var name = start;
@@ -134,10 +135,10 @@ fn resolve(app: []const Face, user: User, fonts: Fonts, start: []const u8, scale
                 out.line_height = v;
                 out.line_height_from = layer[1];
             };
-            if (!got_bold) if (f.bold) |b| {
-                out.bold = b;
-                out.bold_from = layer[1];
-                got_bold = true;
+            if (!got_weight) if (f.weight) |w| {
+                out.weight = w;
+                out.weight_from = layer[1];
+                got_weight = true;
             };
         };
         const parent = (ours orelse break).parent orelse break;
@@ -166,7 +167,7 @@ const test_fonts: Fonts = .{ .context = &{}, .find = testFind };
 
 const app_faces = [_]Face{
     .{ .name = "body", .families = &.{"Inter"} },
-    .{ .name = "heading", .parent = "body", .size = 20, .bold = true },
+    .{ .name = "heading", .parent = "body", .size = 20, .weight = .bold },
     .{ .name = "code", .parent = "body", .families = &.{ "Missing", "Mono" } },
     .{ .name = "icon", .families = &.{"Icons"}, .exact = true },
 };
@@ -179,7 +180,7 @@ test "faces inherit, and skip fonts that are missing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const t = try testTable(&arena, .{});
-    try testing.expectEqual(Resolved{ .family_from = .app, .size = 20, .bold = true, .size_from = .app, .bold_from = .app }, t.get("heading"));
+    try testing.expectEqual(Resolved{ .family_from = .app, .size = 20, .weight = .bold, .size_from = .app, .weight_from = .app }, t.get("heading"));
     try testing.expectEqual(@as(u32, 1), t.get("code").family);
     try testing.expectEqual(@as(f32, 14), t.get("code").size);
     try testing.expectEqual(t.get("body"), t.get(null));
@@ -203,11 +204,11 @@ test "a user who names a face replaces it, exact or not" {
     defer arena.deinit();
     const t = try testTable(&arena, .{ .family = "Comic", .faces = &.{
         .{ .name = "icon", .families = &.{"Mono"} },
-        .{ .name = "heading", .bold = false },
+        .{ .name = "heading", .weight = .normal },
     } });
     try testing.expectEqual(@as(u32, 1), t.get("icon").family);
     try testing.expectEqual(Layer.user_face, t.get("icon").family_from);
-    try testing.expect(!t.get("heading").bold);
+    try testing.expectEqual(.normal, t.get("heading").weight);
     try testing.expectEqual(@as(f32, 20), t.get("heading").size);
     try testing.expectEqual(@as(u32, 3), t.get("heading").family);
 }

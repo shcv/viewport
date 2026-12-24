@@ -29,6 +29,7 @@
 // style already used for `Viewer.MessageHandler`.
 
 const std = @import("std");
+const types = @import("../core/types.zig");
 const platform = @import("../core/platform.zig");
 const Allocator = std.mem.Allocator;
 const font = @import("font.zig");
@@ -112,7 +113,7 @@ pub const RasterizedGlyph = struct {
     bearing_y: f32 = 0,
 };
 
-pub const WeightRun = extern struct { end: usize, bold: u32 };
+pub const WeightRun = extern struct { end: usize, look: u32 };
 
 pub const ShapeOptions = struct {
     /// A face can supply its own leading, as a multiple of the type size.
@@ -120,8 +121,13 @@ pub const ShapeOptions = struct {
     size: ?f32 = null,
     /// The engine's font number, from `faces.zig`. Other stacks ignore it.
     family: u32 = 0,
-    bold: bool = false,
+    weight: types.FontWeight = .normal,
     italic: bool = false,
+
+    /// Weight and italic as the engine takes them.
+    pub fn look(o: ShapeOptions) u32 {
+        return @intFromEnum(o.weight) | @as(u32, @intFromBool(o.italic)) << 16;
+    }
 };
 
 /// Subpixel x-offset variant, quantized to quarter-pixel steps (0, 1/4,
@@ -640,8 +646,7 @@ const LineCache = struct {
     const Key = struct {
         content: []const u8,
         size_bits: u32, // f32 bitcast, so f32 equality works as an exact hash key
-        bold: bool,
-        italic: bool,
+        look: u32,
     };
 
     const KeyContext = struct {
@@ -649,12 +654,11 @@ const LineCache = struct {
             var h = std.hash.Wyhash.init(0);
             h.update(k.content);
             h.update(std.mem.asBytes(&k.size_bits));
-            h.update(std.mem.asBytes(&k.bold));
-            h.update(std.mem.asBytes(&k.italic));
+            h.update(std.mem.asBytes(&k.look));
             return h.final();
         }
         pub fn eql(_: KeyContext, a: Key, b: Key) bool {
-            return a.size_bits == b.size_bits and a.bold == b.bold and a.italic == b.italic and std.mem.eql(u8, a.content, b.content);
+            return a.size_bits == b.size_bits and a.look == b.look and std.mem.eql(u8, a.content, b.content);
         }
     };
 
@@ -676,7 +680,7 @@ const LineCache = struct {
 
     fn keyFor(text: []const u8, opts: ShapeOptions) Key {
         const size = opts.size orelse font.BASE_SIZE;
-        return .{ .content = text, .size_bits = @bitCast(size), .bold = opts.bold, .italic = opts.italic };
+        return .{ .content = text, .size_bits = @bitCast(size), .look = opts.look() };
     }
 
     fn get(self: *LineCache, text: []const u8, opts: ShapeOptions) ?[]const ShapedGlyph {

@@ -45,6 +45,22 @@ try {
   await page.setViewportSize({ width: 800, height: 600 });
   await page.keyboard.press("Home");
   assert(await blue(await picture()) > 0.02);
+  // A password field is a real one to the browser, and cannot be copied.
+  const code = page.getByLabel("Passcode");
+  assert.equal(await code.getAttribute("type"), "password");
+  await code.focus();
+  await page.keyboard.type("12345678");
+  assert.equal(await code.inputValue(), "123456");
+  const copied = await code.evaluate(el => {
+    el.select();
+    const clipboardData = new DataTransfer();
+    el.dispatchEvent(new ClipboardEvent("copy", { clipboardData, bubbles: true, cancelable: true }));
+    return clipboardData.getData("text/plain");
+  });
+  assert.equal(copied, "");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Backspace");
+  assert.equal(await code.inputValue().then(v => v.length), 5);
   assert.deepEqual(errors, []);
   console.log("PASS  C app with its own 3D view in the browser");
 } finally { await close(); }

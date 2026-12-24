@@ -260,7 +260,7 @@ function renderNodeToHtml(node: RenderNode): string {
 
     case 'input': {
       const style = inputStyle(node.props);
-      if (node.props.multiline) {
+      if (node.props.multiline && !node.props.secret) {
         return `<textarea class="vp-input" ${dataAttr} style="${style}" placeholder="${escapeAttr(node.props.placeholder ?? '')}">${escapeHtml(node.props.value ?? '')}</textarea>`;
       }
       return `<input class="vp-input" ${dataAttr} style="${style}" type="${node.props.secret ? 'password' : 'text'}"${node.props.maxLength ? ` maxlength="${Number(node.props.maxLength)}"` : ''} value="${escapeAttr(node.props.value ?? '')}" placeholder="${escapeAttr(node.props.placeholder ?? '')}"${node.props.states?.includes('disabled') ? ' disabled' : ''}>`;

@@ -158,7 +158,7 @@ fn projectScroll(
 }
 
 fn projectInput(allocator: Allocator, node: *const RenderNode, indent: []const u8) ![]u8 {
-    const display = node.props.value orelse (node.props.placeholder orelse "");
+    const display = text_runs.shownValue(node) orelse (node.props.placeholder orelse "");
     return try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, display });
 }
 

@@ -32,6 +32,9 @@ fn vs_main(
     let offset = (corner - vec2f(0.5)) * (rect.zw + vec2f(2.0));
     px = rect.xy + rect.zw * 0.5 + axis * offset.x + vec2f(-axis.y, axis.x) * offset.y;
   }
+  if (style.y < 0.0) {
+    px = px + (corner * 2.0 - vec2f(1.0)) * -style.y;
+  }
   let ndc = vec2f(
     (px.x / uniforms.viewport_size.x) * 2.0 - 1.0,
     1.0 - (px.y / uniforms.viewport_size.y) * 2.0,
@@ -62,7 +65,7 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
   }
   let corner_radius = in.style.x;
   let border_width = in.style.y;
-  if (corner_radius <= 0.0 && border_width <= 0.0) {
+  if (corner_radius <= 0.0 && border_width == 0.0) {
     return vec4f(in.color.rgb, in.color.a);
   }
   let half = in.rect.zw * 0.5;
@@ -71,6 +74,13 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
   let axis = in.style.zw;
   if (any(axis != vec2f(0.0))) {
     p = vec2f(dot(p, axis), dot(p, vec2f(-axis.y, axis.x)));
+  }
+  if (border_width < 0.0) {
+    // A shadow. Same as raster.zig's fillShadow.
+    let blur = -border_width;
+    let corner = min(max(corner_radius, blur * 0.5), min(half.x, half.y));
+    let d = roundedBoxSdf(p, half, corner);
+    return vec4f(in.color.rgb, in.color.a * smoothstep(0.0, 1.0, (blur - d) / (2.0 * blur)));
   }
   let r = min(corner_radius, min(half.x, half.y));
   var coverage = 1.0;

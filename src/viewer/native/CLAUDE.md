@@ -69,3 +69,5 @@ the regenerated PNGs before committing them.
   determinism the reflow-only design relies on (roadmap §5.5).
 - No incremental repaint yet: every `render()` repaints the full framebuffer.
   Fine at these sizes; revisit if profiling says otherwise.
+- Not drawn or laid out here, only in the Zig viewer: `wrap`, `shadow`,
+  `align: 'baseline'`, `scrollLeft`, scroll bars and `rules`.

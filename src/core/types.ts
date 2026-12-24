@@ -261,8 +261,11 @@ export interface NodeProps {
   // Scroll
   scrollTop?: number;
   scrollLeft?: number;
-  /** Width and height of everything, when only a part is built. */
-  contentSize?: [number, number];
+  /**
+   * Everything a scroll area could show, and where the part that is built
+   * starts, when that is not all of it. `scrollTop` counts from that part.
+   */
+  extent?: { width: number; height: number; x: number; y: number };
   schema?: number; // slot ref for data schema (display hints for data rows)
 
   // Input

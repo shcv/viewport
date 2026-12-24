@@ -21,6 +21,12 @@ pub const Line = struct {
     value: []const u8,
     spans: []const Span,
     y: f32,
+    /// Dots, in a password field. Offsets are always in the real value.
+    dots: ?[]const u8 = null,
+
+    pub fn shown(self: Line) []const u8 {
+        return self.dots orelse self.value;
+    }
 
     pub fn end(self: Line) usize {
         return self.start + self.value.len;
@@ -122,9 +128,11 @@ pub const View = struct {
         var start: usize = 0;
         while (parts.next()) |part| {
             const content = if (multiline) part else value;
-            const spans = if (editor != null) try caretSpans(a, stack, content, opts) else &.{};
+            const hide = (node.props.secret orelse false) and content.len > 0;
+            const dots: ?[]const u8 = if (hide) try dotsFor(a, stack, content) else null;
+            const spans = if (editor == null) &.{} else if (dots) |d| try dotSpans(a, stack, content, d, opts) else try caretSpans(a, stack, content, opts);
             const row: f32 = @floatFromInt(lines.items.len);
-            try lines.append(a, .{ .start = start, .value = if (value.len == 0) node.props.placeholder orelse "" else content, .spans = spans, .y = y + row * line_height });
+            try lines.append(a, .{ .start = start, .value = if (value.len == 0) node.props.placeholder orelse "" else content, .spans = spans, .y = y + row * line_height, .dots = dots });
             if (!multiline) break;
             start += part.len + 1;
         }
@@ -188,6 +196,29 @@ pub const View = struct {
         return view;
     }
 };
+
+/// One for each character. The bitmap font has only ASCII.
+fn dotsFor(a: Allocator, stack: ?*const text.TextStack, value: []const u8) ![]const u8 {
+    const dot = if (stack == null) "*" else "•";
+    const out = try a.alloc(u8, dot.len * try std.unicode.utf8CountCodepoints(value));
+    for (out, 0..) |*b, i| b.* = dot[i % dot.len];
+    return out;
+}
+
+/// Caret stops at the dots, for offsets in the value. All of it is one word,
+/// so that a double-click does not show where the spaces are.
+fn dotSpans(a: Allocator, stack: ?*const text.TextStack, value: []const u8, dots: []const u8, opts: text.ShapeOptions) ![]const Span {
+    const out = try a.dupe(Span, try caretSpans(a, stack, dots, opts));
+    var it = (try std.unicode.Utf8View.init(value)).iterator();
+    var at: usize = 0;
+    for (out) |*s| {
+        s.start = at;
+        at += (it.nextCodepointSlice() orelse break).len;
+        s.end = at;
+        s.word = 0;
+    }
+    return out;
+}
 
 /// Stacks without Unicode segmentation get a codepoint fallback. Keep
 /// combining accents, variation selectors and joined emoji together.

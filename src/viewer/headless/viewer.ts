@@ -28,7 +28,7 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
-import { textOf } from '../../core/text-runs.js';
+import { textOf, shownValue } from '../../core/text-runs.js';
 import { ViewerCore } from '../viewer-core.js';
 
 export class HeadlessViewer implements ViewerBackend {
@@ -207,7 +207,7 @@ export class HeadlessViewer implements ViewerBackend {
           lines.push(`${indent}[scroll${idStr}]`);
           break;
         case 'input':
-          lines.push(`${indent}[input${idStr}: ${node.props.value ?? node.props.placeholder ?? ''}]`);
+          lines.push(`${indent}[input${idStr}: ${shownValue(node.props) ?? node.props.placeholder ?? ''}]`);
           break;
         case 'separator':
           lines.push(`${indent}────────────────`);

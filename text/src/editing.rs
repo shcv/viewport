@@ -18,7 +18,7 @@ pub struct Span {
 
 impl Engine {
     pub fn spans(&self, text: &str, style: Style) -> Vec<Span> {
-        let prepared = self.prepare(text, style.bold, style.font);
+        let prepared = self.prepare(text, style.weight, style.font);
         let mut spans = prepared.spans.get_or_init(|| positions(text, &prepared.glyphs)).clone();
         for s in &mut spans {
             s.leading *= style.size;
@@ -87,7 +87,7 @@ mod tests {
 
     const STYLE: Style = Style {
         size: 14.,
-        bold: false,
+        weight: crate::NORMAL, italic: false,
         font: 0,
     };
 

@@ -161,7 +161,7 @@ export const tableViewApp = defineApp({
           scroll({
             id: ID.TABLE_BODY,
             flex: 1,
-            contentSize: [0, filtered.length * 28],
+            extent: { width: 0, height: filtered.length * 28, x: 0, y: 0 },
           },
             filtered.map((dataRow, i) =>
               clickable({

@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 1u
+#define VP_ABI_VERSION 2u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -24,7 +24,7 @@ typedef struct VpGlyph {
     uint32_t id, cluster;
     float x_offset, y_offset, advance;
 } VpGlyph;
-typedef struct VpWeightRun { size_t end; uint32_t bold; } VpWeightRun;
+typedef struct VpWeightRun { size_t end; uint32_t look; } VpWeightRun;
 typedef struct VpLine { size_t start, end; float width; } VpLine;
 typedef struct VpSpan { size_t start, end; float leading, trailing; size_t word; } VpSpan;
 typedef struct VpMetrics { float width, line_height, baseline; } VpMetrics;
@@ -34,9 +34,10 @@ typedef struct VpBitmap {
     int32_t left, top;
 } VpBitmap;
 
-/* A custom engine may implement this table. The flags after size are
- * bold and family index (or subpixel quarter for draw). The engine owns
- * the arrays until the next call to the same function. */
+/* A custom engine may implement this table. The numbers after size are
+ * the look and the family index (or subpixel quarter for draw). A look has
+ * the weight, 100 to 900, in its low 16 bits, and bit 16 set for italic.
+ * The engine owns the arrays until the next call to the same function. */
 typedef struct VpTextTable {
     VpText *context;
     void (*measure)(VpText *, const uint8_t *, size_t, float, uint32_t, uint32_t, VpMetrics *);
@@ -87,7 +88,10 @@ enum VpFlags {
     VP_KEEP_FOCUS = 1u << 12, /* pointer presses preserve keyboard focus */
     VP_ACTIVATABLE = 1u << 13, VP_FOCUSABLE = 1u << 14,
     VP_SKIP_TAB = 1u << 15, VP_BRANCH = 1u << 16,
-    VP_PRECISE_HIT = 1u << 17
+    VP_PRECISE_HIT = 1u << 17, VP_ITALIC = 1u << 18,
+    VP_WRAP_ROW = 1u << 19, /* VP_ROW: continue on more lines */
+    VP_SECRET = 1u << 20,   /* VP_FIELD: a password, shown as dots */
+    VP_BASELINE = 1u << 21  /* VP_ROW: align the children's first lines of text */
 };
 /* Collection roles are independent of presentation. A VP_ROW container
  * can be a VP_ROLE_ROW and a VP_TEXT or VP_BUTTON can be its header.
@@ -122,6 +126,14 @@ enum VpTextOverflow {
     VP_WRAP = 0, VP_CLIP, VP_ELLIPSIS, VP_SHRINK, VP_SCROLL_TEXT
 };
 
+/* The pointer's shape, as in CSS. */
+enum VpCursor {
+    VP_CURSOR_AUTO, VP_CURSOR_DEFAULT, VP_CURSOR_POINTER, VP_CURSOR_TEXT,
+    VP_CURSOR_CROSSHAIR, VP_CURSOR_GRAB, VP_CURSOR_GRABBING, VP_CURSOR_MOVE,
+    VP_CURSOR_EW_RESIZE, VP_CURSOR_NS_RESIZE, VP_CURSOR_NWSE_RESIZE,
+    VP_CURSOR_NESW_RESIZE, VP_CURSOR_NOT_ALLOWED, VP_CURSOR_WAIT, VP_CURSOR_NONE
+};
+
 /* A parent precedes its children. The first node is the root (parent 0).
  * IDs 1..0x7fffffff are app-owned and must be unique across all layers.
  * Use the same IDs on the next frame to preserve focus and local history.
@@ -154,6 +166,18 @@ typedef struct VpNode {
     uint32_t input_mode; /* VP_FIELD keyboard hint. Never restricts input. */
     const VpCollection *collection;
     const char *border; /* A color. Draws a line one unit wide around it. */
+    /* Top, right, bottom, left. All zero means 1 on every side. */
+    float border_width[4];
+    /* 100 to 900. Zero means normal, or bold with VP_BOLD. */
+    uint32_t weight;
+    uint32_t max_length; /* VP_FIELD: most characters a person can enter */
+    uint32_t cursor;     /* VpCursor. Zero follows what the element does. */
+    /* A soft shadow under it. No color means none. */
+    const char *shadow;
+    float shadow_x, shadow_y, shadow_blur;
+    /* VP_SCROLL whose app builds only the part on screen: the full size,
+     * and where that part starts. scroll_top and scroll_left count from there. */
+    float content_width, content_height, content_x, content_y;
 } VpNode;
 
 enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };

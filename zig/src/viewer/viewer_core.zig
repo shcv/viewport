@@ -196,6 +196,8 @@ pub const ViewerCore = struct {
     /// nodeId → bitmask of active viewer-set states.
     viewer_states: std.AutoHashMap(u32, u8),
     hover_node: ?u32 = null,
+    /// Where the pointer was last seen, for its shape.
+    pointer: ?[2]f32 = null,
     focus_node: ?u32 = null,
     pressed_node: ?u32 = null,
     modality: Modality = .keyboard,

@@ -22,6 +22,7 @@ typedef struct App {
     VpUi *ui;
     Cube *cube;
     float angle; /* Degrees. */
+    char code[25];
     int ready;
 } App;
 
@@ -30,11 +31,17 @@ static int32_t update(void *user, const VpView *view, const VpEvent *event, VpFr
     VpResult result = {0};
     if (app->ready) CHECK(!vp_ui_event(app->ui, event, &result));
     if (result.adjusted == 3) app->angle = result.number;
+    if (result.edited == 5) {
+        size_t n = result.value.len < sizeof(app->code) ? result.value.len : 0;
+        for (size_t i = 0; i < n; ++i) app->code[i] = (char)result.value.ptr[i];
+        app->code[n] = 0;
+    }
     VpNode nodes[] = {
         {.id = 1, .kind = VP_COLUMN, .gap = 12, .padding_x = 16, .padding_y = 16,
          .background = "#00000000"}, /* Otherwise the page covers the cube. */
         {.id = 2, .parent = 1, .kind = VP_HEADING, .label = "Cube", .size = 19},
         {.id = 3, .parent = 1, .kind = VP_SLIDER, .label = "Angle", .range_max = 90, .range_value = app->angle},
+        {.id = 5, .parent = 1, .kind = VP_FIELD, .label = "Passcode", .value = app->code, .flags = VP_SECRET, .max_length = 6},
         {.id = 4, .parent = 1, .kind = VP_SURFACE, .label = "3D view",
          .description = "A cube that turns with the slider", .flex = 1},
     };

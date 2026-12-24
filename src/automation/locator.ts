@@ -7,7 +7,7 @@
 
 import type { RenderNode, RenderTree } from '../core/types.js';
 import { findNodes, walkTree } from '../core/tree.js';
-import { textOf, isBold } from '../core/text-runs.js';
+import { textOf, isBold, shownValue } from '../core/text-runs.js';
 
 export type LocatorStrategy =
   | { type: 'id'; id: number }
@@ -190,6 +190,6 @@ function describeStrategy(strategy: LocatorStrategy): string {
 
 function getTextContent(node: RenderNode): string {
   if (node.type === 'text') return textOf(node.props);
-  if (node.type === 'input') return node.props.value as string ?? '';
+  if (node.type === 'input') return shownValue(node.props) ?? '';
   return node.children.map(getTextContent).join('');
 }

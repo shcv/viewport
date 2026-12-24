@@ -40,7 +40,7 @@ pub const Window = struct {
         if (std.math.isFinite(delta)) self.offset = std.math.clamp(self.offset + delta, 0, self.limit());
     }
 
-    fn y(self: Window, row: u32) f64 {
+    pub fn y(self: Window, row: u32) f64 {
         return @as(f64, @floatFromInt(row)) * self.pitch;
     }
 

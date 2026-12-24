@@ -440,8 +440,8 @@ below are the standard ones themes can target.
 - **box** — Flex/grid container. Properties: direction, wrap, justify, align, gap,
   border, padding, background, border-radius, shadow. §4.2a lists every property.
 - **scroll** — A box that clips content and is natively scrollable. The viewer handles
-  scroll input, inertia, scroll bars. `contentSize` gives the full size when
-  the app builds only the part on screen.
+  scroll input, inertia, scroll bars. `extent` gives the full size and the
+  place of the built part, when the app builds only what is on screen.
 
 **Content:**
 
@@ -540,7 +540,7 @@ evidence for every property is in `research/property-review.org`.
 | Look | `border` `borderRadius` `background` `shadow` |
 | Size | `width` `height` `flex` `minWidth` `minHeight` `maxWidth` `maxHeight` `rules` |
 | Text | `content` `runs` `face` `size` `weight` `color` `decoration` `textAlign` `textOverflow` `minTextSize` `lineHeight` `italic` |
-| Scroll | `scrollTop` `scrollLeft` `contentSize` `schema` |
+| Scroll | `scrollTop` `scrollLeft` `extent` `schema` |
 | Input | `value` `placeholder` `inputMode` `multiline` `preserveFocus` `maxLength` `secret` |
 | Picture | `picture` `fit` |
 | Meaning and actions | `role` `name` `description` `action` `toggle` `collection` `range` `interactive` `tabIndex` `textAlt` `cursor` |
@@ -549,6 +549,15 @@ evidence for every property is in `research/property-review.org`.
 - **`rules`**: directed size rules (`{axis, bound, source, scale, add}`); see app-framework.md.
 - **`border.width`** is one number, or one for each side as in `padding`. Zero means no line. There are no dashed or
   dotted lines, because no viewer drew them.
+- **`wrap`** applies to rows: children that do not fit continue on the next line, with `gap` between lines.
+- **`align: baseline`** lines up each child's first line of text in a row. Elsewhere it means `start`.
+- **`shadow`** is full under the element, fades over `blur` on both sides of its edge, and takes no room.
+- **`extent`** is `{width, height, x, y}`: the size of everything, and where the built part starts in it.
+  `scrollTop` and `scrollLeft` count from that part, so they stay exact in a list of a billion rows.
+- **`maxLength`** counts Unicode code points and limits only what a person enters, never a value from the app.
+- **`secret`** shows dots, on one line. Viewers do not copy the text, put it in a text projection or give it to
+  assistive technology, but the value still travels to the viewer.
+- **`cursor`** applies to an element and what is in it. Without it, fields, buttons and sliders choose their own.
 - **`weight`** is a number from 100 to 900. A viewer without that weight uses the nearest it has.
 - **`picture`** is the name of a built-in icon or the number of a slot. The slot's value may be an image, or later a
   live stream, without a change to the element.
@@ -556,7 +565,7 @@ evidence for every property is in `research/property-review.org`.
 - **`states: ['disabled']`** replaces the `disabled` property, so that one thing decides both input and look.
 
 Removed: `margin` (use `gap` and `padding`), `fontFamily` (use `face: 'mono'`), `virtualWidth` and `virtualHeight` (use
-`contentSize`), `disabled`, `altText`, `data` and `format` (use `picture`), `mode` (a canvas is always drawn by the
+`extent`), `disabled`, `altText`, `data` and `format` (use `picture`), `mode` (a canvas is always drawn by the
 app), and `opacity` and `transition` until animation exists.
 
 **Wire.** The keys are in `src/core/prop-keys.ts` and `zig/src/core/props.zig`. Retired numbers are listed there and
@@ -682,7 +691,7 @@ projection and visual rendering:
 TREE {root: {
   id: 1, type: "box", dir: "column", children: [
     {id: 2, type: "text", content: "Files", style: @82},
-    {id: 3, type: "scroll", schema: @100, contentSize: [0, 10000]}
+    {id: 3, type: "scroll", schema: @100, extent: {height: 10000}}
   ]
 }}
 ```
@@ -1023,7 +1032,7 @@ send(sock, SCHEMA, {slot: 100, columns: [
 send(sock, TREE, {root: {
   id: 1, type: "box", dir: "column", children: [
     {id: 2, type: "text", content: "Files", style: @82},
-    {id: 3, type: "scroll", schema: @100, contentSize: [0, 10000]}
+    {id: 3, type: "scroll", schema: @100, extent: {height: 10000}}
   ]
 }})
 

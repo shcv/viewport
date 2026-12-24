@@ -55,6 +55,7 @@ src/
     embedded.zig             Viewer for apps that own their window and GPU (no platform code)
     interaction.zig          Router: hit testing, focus, Tab order, keys, drags
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry
+    look_test.zig            Whole-frame tests of layout, look and input properties
     paragraph.zig            Wrapping, clipping, "…" and shrinking for labels
     semantics.zig            Snapshot for accessibility and automation
     surface.zig              Drawing and named objects inside an app-drawn area
@@ -392,7 +393,7 @@ recipe (below) point at a Guix-native font without touching any code.
 
 ### Shaped-line cache
 
-Keyed by `(content, font-size, bold, italic)` — an exact-match key over
+Keyed by `(content, font-size, weight, italic, face)` — an exact-match key over
 owned copies (the map key's `content` is a dupe, not a borrow of the
 caller's string, since callers commonly pass arena-scoped or transient
 slices). **Invalidated never**: every entry is immutable once shaped (the

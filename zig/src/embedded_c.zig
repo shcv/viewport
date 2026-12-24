@@ -27,12 +27,14 @@ comptime {
     }
 }
 
+const LOOK_FLAGS: u32 = c.VP_BOLD | c.VP_ITALIC | c.VP_WRAP_ROW;
+
 /// The fields of a `VpNode` that decide its look.
 const Style = struct {
     from: ?*const Look,
-    bits: [4]u32,
-    numbers: [14]f32,
-    colors: [3]?[]const u8,
+    bits: [6]u32,
+    numbers: [21]f32,
+    colors: [4]?[]const u8,
 
     fn of(n: *const c.VpNode, node_type: ?vp.types.NodeType, from: ?*const Look) Style {
         const simple = node_type != null;
@@ -40,12 +42,14 @@ const Style = struct {
             .from = from,
             .bits = .{
                 if (simple) n.kind else 0,
-                n.flags & @as(u32, if (simple) c.VP_BOLD | c.VP_CENTER else c.VP_BOLD),
+                n.flags & (LOOK_FLAGS | @as(u32, if (simple) c.VP_CENTER | c.VP_BASELINE else 0)),
                 n.text_overflow,
                 @intFromBool(simple and n.parent == 0),
+                n.weight,
+                n.cursor,
             },
-            .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size },
-            .colors = .{ text(n.foreground), text(n.background), text(n.border) },
+            .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur },
+            .colors = .{ text(n.foreground), text(n.background), text(n.border), text(n.shadow) },
         };
     }
 
@@ -273,6 +277,8 @@ const App = struct {
             c.VP_ROLE_LISTITEM => .listitem,
             else => return error.InvalidRole,
         };
+        if (n.flags & c.VP_SECRET != 0) p.secret = true;
+        if (n.max_length != 0) p.max_length = n.max_length;
         if (n.input_mode > c.VP_KEYS_URL) return error.InvalidInputMode;
         if (n.input_mode != 0) p.input_mode = @enumFromInt(n.input_mode);
         if (n.scroll_left > 0) p.scroll_left = n.scroll_left;
@@ -299,6 +305,10 @@ const App = struct {
                     else => return error.InvalidSort,
                 },
             };
+        }
+        if (n.content_width != 0 or n.content_height != 0) {
+            for ([_]f32{ n.content_width, n.content_height, n.content_x, n.content_y }) |v| if (!std.math.isFinite(v) or v < 0) return error.InvalidSize;
+            p.extent = .{ .width = n.content_width, .height = n.content_height, .x = n.content_x, .y = n.content_y };
         }
         if (n.rule_count != 0) {
             if (n.rules == null or n.rule_count > 65535) return error.InvalidRules;
@@ -327,7 +337,7 @@ const App = struct {
         switch (node_type) {
             .box, .scroll => {
                 p.direction = if (n.kind == c.VP_ROW) .row else .column;
-                p.@"align" = if (n.flags & c.VP_CENTER != 0) .center else .stretch;
+                p.@"align" = if (n.flags & c.VP_CENTER != 0) .center else if (n.flags & c.VP_BASELINE != 0) .baseline else .stretch;
                 if (n.parent == 0) p.background = .token(Token.surface);
             },
             .text => {
@@ -343,8 +353,18 @@ const App = struct {
     }
 
     fn style(a: Allocator, n: *const c.VpNode, p: anytype) !void {
-        for (Style.of(n, null, null).numbers) |v| if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
+        const numbers = Style.of(n, null, null).numbers;
+        // A shadow may move up or left.
+        for (numbers, 0..) |v, i| if (!std.math.isFinite(v) or v > 1e7 or v < @as(f32, if (i == 18 or i == 19) -1e7 else 0)) return error.InvalidSize;
         if (n.flags & c.VP_BOLD != 0) p.weight = .bold;
+        if (n.weight != 0) {
+            if (n.weight < 100 or n.weight > 900) return error.InvalidWeight;
+            p.weight = @enumFromInt(n.weight);
+        }
+        if (n.flags & c.VP_ITALIC != 0) p.italic = true;
+        if (n.flags & c.VP_WRAP_ROW != 0) p.wrap = true;
+        if (n.cursor > c.VP_CURSOR_NONE) return error.InvalidCursor;
+        if (n.cursor != 0) p.cursor = @enumFromInt(n.cursor - 1);
         if (n.width > 0) p.width = .{ .number = n.width };
         if (n.height > 0) p.height = .{ .number = n.height };
         if (n.min_width > 0) p.min_width = n.min_width;
@@ -362,7 +382,11 @@ const App = struct {
         if (n.radius > 0) p.border_radius = n.radius;
         if (try paintColor(a, n.foreground)) |color| p.color = color;
         if (try paintColor(a, n.background)) |color| p.background = color;
-        if (try paintColor(a, n.border)) |color| p.border = .{ .width = .{ .uniform = 1 }, .color = color };
+        if (try paintColor(a, n.border)) |color| p.border = .{
+            .width = if (std.meta.eql(n.border_width, @splat(0))) .{ .uniform = 1 } else .{ .sides = n.border_width },
+            .color = color,
+        };
+        if (try paintColor(a, n.shadow)) |color| p.shadow = .{ .x = n.shadow_x, .y = n.shadow_y, .blur = n.shadow_blur, .color = color };
     }
 
     /// The look for `n`, shared with the frame's earlier elements that asked
@@ -387,7 +411,7 @@ const App = struct {
     fn dress(self: *App, a: Allocator, n: *const c.VpNode, node_type: ?vp.types.NodeType, node: *vp.types.RenderNode) !void {
         if (node_type) |t| try own(a, n, t, &node.props) else try adjust(a, n, &node.props);
         node.look = try self.look(a, n, node_type, node.look);
-        if (n.collection != null or n.rule_count != 0) try rare(a, n, try node.editExtra());
+        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0) try rare(a, n, try node.editExtra());
     }
 
     fn numberChildren(self: *App, children: []VNode) !void {
@@ -408,11 +432,7 @@ const App = struct {
         f.arena = self.scratch.allocator();
         try f.router(0).reconcile();
         const snapshot = try f.snapshot();
-        const hover = f.tree.node_index.get(snapshot.hover orelse 0);
-        const cursor: []const u8 = if (hover) |n| switch (n.node_type) {
-            .input => "text",
-            else => if (n.extra.range) |r| r.cursor() else if (n.props.interactive == .clickable) "pointer" else "default",
-        } else "default";
+        const cursor = f.router(0).cursor().name();
         const state = try std.json.Stringify.valueAlloc(f.arena, .{ .ui = snapshot, .cursor = cursor, .issues = f.issues.items }, .{});
         out.* = .{ .scene = try f.drawList(self.scale), .state = bytes(state) };
     }

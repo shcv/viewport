@@ -27,7 +27,7 @@
 import type { ComputedLayout, RenderNode } from '../../core/types.js';
 import { scaleFor, textWidth, LINE_HEIGHT, ADVANCE } from './font.js';
 import { borderSides } from '../../core/layout.js';
-import { textOf } from '../../core/text-runs.js';
+import { textOf, shownValue } from '../../core/text-runs.js';
 
 export const SEPARATOR_HEIGHT = 5;
 const INPUT_PAD_X = 4;
@@ -201,7 +201,7 @@ export class LayoutEngine {
         break;
       case 'input': {
         const lines = node.props.multiline ? 3 : 1;
-        const label = node.props.value || node.props.placeholder || '';
+        const label = shownValue(node.props) || node.props.placeholder || '';
         w = Math.max(
           textWidth(label, scaleFor(node.props.size)) + 2 * (INPUT_PAD_X + INPUT_BORDER),
           80,

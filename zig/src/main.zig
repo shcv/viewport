@@ -155,6 +155,7 @@ test {
     _ = ui;
     _ = widgets;
     _ = @import("source/ui_test.zig");
+    _ = @import("viewer/look_test.zig");
     _ = Dropdown;
     _ = Dialog;
     _ = gpu_scene;

@@ -367,6 +367,7 @@ pub fn list(ui: *Ui, key: anytype, o: List) Rows {
     s.window.configure(std.math.cast(u32, o.count) orelse std.math.maxInt(u32), o.row_height, ui.size(node)[1]);
     const part = s.window.visible(2);
     node.props.scroll_top = part.scroll_top;
+    ui.extra(node).extent = .{ .height = s.window.pitch * @as(f32, @floatFromInt(o.count)), .y = @floatCast(s.window.y(part.first)) };
     const look = ui.arena.create(types.Look) catch |err| look: {
         ui.fail(err);
         break :look &ui.spare_look;

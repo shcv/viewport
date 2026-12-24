@@ -69,7 +69,7 @@ export const enum NodeKey {
   SCROLL_TOP  = 62,
   SCROLL_LEFT = 63,
   SCHEMA      = 64,
-  CONTENT_SIZE = 65,
+  EXTENT      = 65,
 
   // Input (70-79)
   VALUE       = 70,
@@ -255,7 +255,7 @@ export const NODE_KEY_TO_PROP: Record<number, string> = {
   [NodeKey.TEXT_OVERFLOW]: 'textOverflow',
   [NodeKey.MIN_TEXT_SIZE]: 'minTextSize',
   [NodeKey.LINE_HEIGHT]: 'lineHeight',
-  [NodeKey.CONTENT_SIZE]: 'contentSize',
+  [NodeKey.EXTENT]: 'extent',
   [NodeKey.INPUT_MODE]: 'inputMode',
   [NodeKey.MAX_LENGTH]: 'maxLength',
   [NodeKey.SECRET]: 'secret',

@@ -15,6 +15,16 @@ const types = @import("types.zig");
 
 const TextRun = types.TextRun;
 
+const stars: [1024]u8 = @splat('*');
+
+/// The text a field shows: its value, or a star for each character of a
+/// password.
+pub fn shownValue(node: *const types.RenderNode) ?[]const u8 {
+    const value = node.props.value orelse return null;
+    if (!(node.props.secret orelse false)) return value;
+    return stars[0..@min(stars.len, std.unicode.utf8CountCodepoints(value) catch value.len)];
+}
+
 /// Plain-text content of a text node: runs joined, or the content string.
 /// Returns a borrowed slice when there is exactly one run or only
 /// `content`; joining multiple runs requires `allocator` to own the

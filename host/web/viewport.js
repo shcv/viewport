@@ -93,6 +93,7 @@ function updateControl(el, n, parent, active, composing, prefix) {
   } else if (input(el)) {
     el.readOnly = !!n.read_only;
     attr(el, "inputmode", n.input_mode);
+    if (n.secret && el.type === "text") el.type = "password";
     if (!composing && el.value !== (n.value ?? "")) el.value = n.value ?? "";
     attr(el, "aria-invalid", n.invalid || null);
   } else {
@@ -333,7 +334,7 @@ export class ViewportHost {
       if (kind === "paste") {
         send("paste", { target: idOf(el), text: e.clipboardData.getData("text/plain") });
       } else {
-        if (el.selectionStart === el.selectionEnd) return;
+        if (el.selectionStart === el.selectionEnd || el.type === "password") return;
         e.clipboardData.setData("text/plain", el.value.slice(el.selectionStart, el.selectionEnd));
         if (kind === "cut") send("cut", { target: idOf(el) });
       }

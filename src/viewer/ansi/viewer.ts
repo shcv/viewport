@@ -35,7 +35,7 @@ import {
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
 import { borderSides } from '../../core/layout.js';
-import { textOf, sliceRuns, hardLineOffsets, isBold } from '../../core/text-runs.js';
+import { textOf, sliceRuns, hardLineOffsets, isBold, shownValue } from '../../core/text-runs.js';
 import { ViewerCore } from '../viewer-core.js';
 import { parseColor as parseColorFull, colorToSrgb, srgbToColor, formatColor } from '../../core/color.js';
 
@@ -553,7 +553,7 @@ export class AnsiViewer implements ViewerBackend {
   }
 
   private renderInput(node: RenderNode, buf: TerminalBuffer, rect: Rect, style: string): void {
-    const value = node.props.value ?? '';
+    const value = shownValue(node.props) ?? '';
     const placeholder = node.props.placeholder ?? '';
     const display = value || placeholder;
     const displayStyle = value ? style : DIM;

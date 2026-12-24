@@ -39,7 +39,7 @@ import {
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
 import { borderSides, borderLines, evenBorder } from '../../core/layout.js';
-import { textOf, sliceRuns, isBold } from '../../core/text-runs.js';
+import { textOf, sliceRuns, isBold, shownValue } from '../../core/text-runs.js';
 import { ViewerCore } from '../viewer-core.js';
 import { TokenSlot } from '../../core/slots.js';
 import { Framebuffer, toRGBA, type RGBA } from './raster.js';
@@ -431,7 +431,7 @@ export class NativeViewer implements ViewerBackend {
     if (raised) fb.fillRect(rect.x, rect.y, rect.width, rect.height, raised);
     fb.strokeRect(rect.x, rect.y, rect.width, rect.height, 1, border);
 
-    const value = node.props.value ?? '';
+    const value = shownValue(node.props) ?? '';
     const display = value || node.props.placeholder || '';
     const color = value
       ? (this.color(this.core.resolveProp(node, 'color')) ??

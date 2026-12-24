@@ -228,6 +228,27 @@ pub const Framebuffer = struct {
         }
     }
 
+    /// A box with soft edges: full inside, gone `blur` outside.
+    pub fn fillShadow(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: RGBA) void {
+        if (blur <= 0) return self.fillRoundedRect(x, y, w, h, radius, color);
+        const c = self.clip();
+        const half = [2]f32{ w / 2, h / 2 };
+        const corner = @min(@max(radius, blur / 2), half[0], half[1]);
+        var py = @max(c.y0, ifloor(y - blur));
+        while (py < @min(c.y1, iceil(y + h + blur))) : (py += 1) {
+            const dy = @abs(@as(f32, @floatFromInt(py)) + 0.5 - y - half[1]) - (half[1] - corner);
+            var px = @max(c.x0, ifloor(x - blur));
+            while (px < @min(c.x1, iceil(x + w + blur))) : (px += 1) {
+                const dx = @abs(@as(f32, @floatFromInt(px)) + 0.5 - x - half[0]) - (half[0] - corner);
+                const d = @sqrt(@max(dx, 0) * @max(dx, 0) + @max(dy, 0) * @max(dy, 0)) + @min(@max(dx, dy), 0) - corner;
+                const t = std.math.clamp((blur - d) / (2 * blur), 0, 1);
+                var soft = color;
+                soft.a *= t * t * (3 - 2 * t);
+                if (soft.a > 0) self.blend(px, py, soft);
+            }
+        }
+    }
+
     /// Stroke a rounded-rect border ring via two SDF evaluations (outer
     /// minus inner), inset into the rect by `width`. Mirrors
     /// `fillRoundedRect`'s formula/rounding exactly (and

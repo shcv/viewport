@@ -36,7 +36,7 @@ import {
   toRowArray,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
-import { textOf } from '../../core/text-runs.js';
+import { textOf, shownValue } from '../../core/text-runs.js';
 import { borderSides, computeLayout } from '../../core/layout.js';
 import { ViewerCore } from '../viewer-core.js';
 import type { GpuConfig, GpuCommand, NativeGpuBridge } from './types.js';
@@ -385,7 +385,7 @@ export class GpuViewer implements ViewerBackend {
           },
         });
         // Input text
-        const displayText = node.props.value || node.props.placeholder || '';
+        const displayText = shownValue(node.props) || node.props.placeholder || '';
         const textColor: [number, number, number, number] = node.props.value
           ? [0, 0, 0, 1]
           : [0.6, 0.6, 0.6, 1];

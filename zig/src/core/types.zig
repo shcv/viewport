@@ -151,10 +151,6 @@ pub const ValueRange = struct {
     /// track. A stacked pair has a horizontal divider moving vertically.
     split: ?struct { track: u32, stacked: bool } = null,
 
-    pub fn cursor(r: ValueRange) []const u8 {
-        return if (r.split != null and r.split.?.stacked) "ns-resize" else "ew-resize";
-    }
-
     pub fn valid(r: ValueRange) bool {
         return std.math.isFinite(r.value) and std.math.isFinite(r.min) and std.math.isFinite(r.max) and
             std.math.isFinite(r.step) and r.step > 0 and r.max > r.min and std.math.isFinite((r.max - r.min) / r.step);
@@ -206,8 +202,27 @@ pub const Picture = union(enum) {
 /// `fill`, which stretches it.
 pub const Fit = enum { contain, cover, fill };
 
+/// Everything a scroll area could show, and where the part that is built
+/// starts in it. The scroll position counts from that part, so it stays exact
+/// in very long lists. Zero sizes are measured instead.
+pub const Extent = struct { width: f32 = 0, height: f32 = 0, x: f32 = 0, y: f32 = 0 };
+
 /// Names as in CSS.
-pub const Cursor = enum { default, pointer, text, crosshair, grab, grabbing, move, ew_resize, ns_resize, nwse_resize, nesw_resize, not_allowed, wait, none };
+pub const Cursor = enum { default, pointer, text, crosshair, grab, grabbing, move, ew_resize, ns_resize, nwse_resize, nesw_resize, not_allowed, wait, none,
+
+    pub fn name(c: Cursor) []const u8 {
+        return switch (c) {
+            inline else => |tag| comptime name: {
+                var out = @tagName(tag)[0..].*;
+                for (&out) |*b| if (b.* == '_') {
+                    b.* = '-';
+                };
+                const done = out;
+                break :name &done;
+            },
+        };
+    }
+};
 
 pub const Interactive = enum {
     clickable,
@@ -391,9 +406,8 @@ pub const NodeProps = struct {
     // Scroll
     scroll_top: ?f32 = null,
     scroll_left: ?f32 = null,
-    /// Width and height of everything a scroll area could show, when the app
-    /// builds only the part on screen. For the scroll bars.
-    content_size: ?[2]f32 = null,
+    /// For a scroll area whose app builds only the part on screen.
+    extent: ?Extent = null,
     /// The slot of a data schema. Rows sent for it belong to this area's text.
     schema: ?u32 = null,
 
@@ -407,7 +421,7 @@ pub const NodeProps = struct {
     multiline: ?bool = null,
     /// The most characters (Unicode code points) a person can enter.
     max_length: ?u32 = null,
-    /// A password. Shown as dots, and kept out of accessibility data.
+    /// A password. Shown as dots, never copied or read out.
     secret: ?bool = null,
 
     // Image
@@ -479,7 +493,7 @@ pub const Own = Part(&.{
 
 /// What few elements have. Takes space only in those that do.
 pub const Extra = Part(&.{
-    "collection", "range", "runs", "rules", "text_alt", "content_size", "schema", "style", "unknown_props",
+    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "unknown_props",
 });
 
 pub const no_look: Look = .{};

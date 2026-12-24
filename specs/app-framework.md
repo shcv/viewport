@@ -198,7 +198,7 @@ display scaling and a built-in Inter (Latin, Greek, Cyrillic). Not done yet:
 
 - Pushing a font from the app over the wire, and a place to store user settings. Named faces and the order
   above work (`viewer/faces.zig`), and report which layer supplied each property.
-- Text mixing weights is measured as if all of it were bold, so it never overflows but may wrap early.
+- The built-in face has weights from 400 to 700 and no true italic: italic text is slanted.
 - Flowing text around a shape.
 - `Viewer` itself still uses the bitmap font; only the demo turns the engine on.
 
@@ -334,7 +334,6 @@ move the others; and one struct per kind of element, because any kind can have m
 `include/viewport.h` (C). `examples/c` uses it, with a control of its own.
 
 **Not done, in order:**
-1. Primitives: general popups, right-click, images, app-supplied icons, and shadows, opacity, margins and wrapping
-   rows, which are accepted but not drawn. Shortcuts inside components, scroll bars, and scrolling by touch on the
-   desktop.
+1. Primitives: general popups, animation, right-click, images and app-supplied icons. Shortcuts inside components,
+   dragging a scroll bar (they only show the position so far), and scrolling by touch on the desktop.
 4. A markup layer in the style of QML, producing the same calls.

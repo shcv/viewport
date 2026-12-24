@@ -20,6 +20,8 @@ import { createOpcodeBackend } from '../../src/protocol/variants/opcodes/index.j
 import { createCanonicalBackend } from '../../src/protocol/encoding.js';
 import { createNativeViewer } from '../../src/viewer/native/index.js';
 import { createAnsiViewer } from '../../src/viewer/ansi/index.js';
+import { createHeadlessViewer } from '../../src/viewer/headless/index.js';
+import { createDomViewer } from '../../src/viewer/dom/index.js';
 
 const SAMPLE_RUNS: TextRun[] = [
   { text: 'removed ', color: '#ff0000' },
@@ -280,5 +282,29 @@ describe('ANSI viewer renders runs with distinct SGR styling', () => {
       root: { id: 1, type: 'text', props: { runs: SAMPLE_RUNS } },
     });
     expect(viewer.getTextProjection()).toBe('removed added');
+  });
+});
+
+describe('secret fields', () => {
+  it('no viewer or projection shows the value', async () => {
+    const root: VNode = {
+      id: 1,
+      type: 'input',
+      props: { value: 'høter2', secret: true, multiline: true },
+    };
+    const tree = createRenderTree();
+    setTreeRoot(tree, root);
+    expect(textProjection(tree)).toBe('******');
+    for (const viewer of [createAnsiViewer(), createNativeViewer(), createHeadlessViewer(), createDomViewer()]) {
+      viewer.init({ displayWidth: 200, displayHeight: 100 } as never);
+      viewer.processMessage({ type: MessageType.TREE, root });
+      expect(viewer.getTextProjection()).not.toContain('høter2');
+    }
+    const ansi = createAnsiViewer();
+    ansi.init({ displayWidth: 200, displayHeight: 100 } as never);
+    ansi.processMessage({ type: MessageType.TREE, root });
+    const shot = await ansi.screenshot();
+    expect(shot.data.toString()).toContain('******');
+    expect(shot.data.toString()).not.toContain('høter2');
   });
 });

@@ -78,6 +78,8 @@ pub const Editor = struct {
     scroll_y: f32 = 0,
     preferred_x: ?f32 = null,
     caret_visible: bool = true,
+    /// The most code points a person can enter.
+    limit: ?u32 = null,
 
     pub fn init(a: Allocator, id: u32, value: []const u8, multiline: bool) !Editor {
         if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidUtf8;
@@ -132,9 +134,10 @@ pub const Editor = struct {
     }
 
     /// Build a new value without invalidating any borrowed slices on failure.
-    fn replaced(self: *Editor, range: Selection, insertion: []const u8) !Snapshot {
-        if (!std.unicode.utf8ValidateSlice(insertion)) return error.InvalidUtf8;
+    fn replaced(self: *Editor, range: Selection, whole: []const u8) !Snapshot {
+        if (!std.unicode.utf8ValidateSlice(whole)) return error.InvalidUtf8;
         const now = self.current.text;
+        const insertion = if (self.limit) |limit| fitting(whole, limit -| (count(now[0..range.lo()]) + count(now[range.hi()..]))) else whole;
         const kept = now.len - (range.hi() - range.lo());
         const buf = try self.allocator.alloc(u8, kept + insertion.len);
         errdefer self.allocator.free(buf);
@@ -215,6 +218,17 @@ pub const Editor = struct {
         return true;
     }
 };
+
+fn count(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
+}
+
+/// As much of the start of valid UTF-8 as `most` code points hold.
+pub fn fitting(text: []const u8, most: usize) []const u8 {
+    var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
+    for (0..most) |_| if (it.nextCodepointSlice() == null) break;
+    return text[0..it.i];
+}
 
 fn boundary(text: []const u8, offset: usize) usize {
     var n = @min(text.len, offset);

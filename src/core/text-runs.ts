@@ -75,6 +75,11 @@ export function hardLineOffsets(text: string): LineOffset[] {
   return lines;
 }
 
+/** The text a field shows: its value, or a star for each character of a password. */
+export function shownValue(props: Pick<NodeProps, 'value' | 'secret'>): string | undefined {
+  return props.secret ? props.value?.replace(/./gsu, '*') : props.value;
+}
+
 /** For renderers with only two weights. */
 export function isBold(weight: number | undefined): boolean {
   return (weight ?? 400) >= 600;

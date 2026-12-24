@@ -7,6 +7,7 @@
  */
 
 import type { AppFactory, InputEvent } from '../core/types.js';
+import { shownValue } from '../core/text-runs.js';
 import { ALL_APPS } from '../test-apps/index.js';
 import { createTreePatchBackend } from '../protocol/variants/tree-patch/index.js';
 import { createNativeViewer } from '../viewer/native/index.js';
@@ -265,7 +266,7 @@ function getTree(sessionId: string, maxDepth?: number): ToolResult {
     if (node.props.content) props.push(`"${node.props.content}"`);
     if (node.props.direction) props.push(`dir=${node.props.direction}`);
     if (node.props.interactive) props.push(node.props.interactive);
-    if (node.props.value !== undefined) props.push(`value="${node.props.value}"`);
+    if (node.props.value !== undefined) props.push(`value="${shownValue(node.props)}"`);
     if (node.props.placeholder) props.push(`placeholder="${node.props.placeholder}"`);
     const propsStr = props.length > 0 ? ` ${props.join(' ')}` : '';
     lines.push(`${indent}<${node.type} id=${node.id}${propsStr}>`);

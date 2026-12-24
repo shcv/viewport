@@ -41,6 +41,31 @@ pub const Result = struct {
 
 const handled: Result = .{ .handled = true };
 
+/// The shape an element gives the pointer, unless its children do.
+fn ownCursor(n: *const Node) ?types.Cursor {
+    if (n.look.cursor) |c| return c;
+    if (disabled(n)) return .default;
+    if (n.node_type == .input) return .text;
+    if (n.extra.range) |r| return if (r.split != null and r.split.?.stacked) .ns_resize else .ew_resize;
+    return if (n.props.interactive == .clickable) .pointer else null;
+}
+
+fn cursorAt(root: ?*const Node, x: f32, y: f32) ?types.Cursor {
+    const node = root orelse return null;
+    const box = node.computed_layout orelse return null;
+    if (node.pointer_passthrough) return null;
+    const over = inside(box, x, y);
+    if (!over and (node.node_type == .scroll or node.node_type == .canvas)) return null;
+    if (!disabled(node)) {
+        var i = node.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (cursorAt(node.children.items[i], x, y)) |c| return c;
+        }
+    }
+    return if (over) ownCursor(node) else null;
+}
+
 pub fn hasState(node: *const Node, state: []const u8) bool {
     for (node.props.states orelse &.{}) |name| {
         if (std.mem.eql(u8, name, state)) return true;
@@ -122,6 +147,21 @@ pub const Router = struct {
         return null;
     }
 
+    /// The pointer's shape where it is now. An element being dragged keeps
+    /// its own.
+    pub fn cursor(self: Router) types.Cursor {
+        if (self.lookup(self.core.pressed_node)) |n| return ownCursor(n) orelse .default;
+        const x, const y = self.core.pointer orelse return .default;
+        if (self.scope) |id| return cursorAt(self.tree.node_index.get(id), x, y) orelse .default;
+        if (self.layers.len == 0) return cursorAt(self.tree.root, x, y) orelse .default;
+        var i = self.layers.len;
+        while (i > 0) {
+            i -= 1;
+            if (cursorAt(self.layers[i], x, y)) |c| return c;
+        }
+        return .default;
+    }
+
     pub fn hit(self: Router, x: f32, y: f32) ?*Node {
         if (self.scope) |id| return targetAt(self.tree.node_index.get(id), x, y);
         if (self.layers.len == 0) return targetAt(self.tree.root, x, y);
@@ -173,7 +213,7 @@ pub const Router = struct {
     fn syncEditor(self: Router, n: *Node) !void {
         if (n.node_type != .input) return self.core.endEditing();
         const value = n.props.value orelse "";
-        const multi = n.props.multiline orelse false;
+        const multi = (n.props.multiline orelse false) and !(n.props.secret orelse false);
         if (self.core.editorFor(n.id)) |ed| {
             if (ed.multiline == multi and std.mem.eql(u8, ed.current.text, value)) return;
         }
@@ -233,6 +273,7 @@ pub const Router = struct {
         }
         if (event == .deactivate) {
             self.core.deactivate();
+            self.core.pointer = null;
             // Keys released in another window are never reported here.
             try self.send(.{ .kind = .hover, .modifiers = 0 });
             return handled;
@@ -242,6 +283,7 @@ pub const Router = struct {
         const ed = if (self.core.editor) |*editor| editor else return .{};
         const n = self.lookup(ed.id) orelse return .{};
         if (hasState(n, "read-only") and event != .selection) return handled;
+        ed.limit = n.props.max_length;
         switch (event) {
             .selection => |sel| ed.select(sel.anchor, sel.caret),
             .preedit => |p| try ed.compose(p.value, p.caret),
@@ -276,6 +318,8 @@ pub const Router = struct {
                 return handled;
             },
             .pointer_down, .pointer_move, .pointer_up, .hover, .click => {
+                if (ev.kind == .hover and ev.target == null) self.core.pointer = null;
+                if (ev.x != null and ev.y != null) self.core.pointer = .{ ev.x.?, ev.y.? };
                 const node = if (ev.target) |id| self.lookup(id) else if (ev.x != null and ev.y != null) self.hit(ev.x.?, ev.y.?) else null;
                 // A disabled/removed target is never a click on the background.
                 if (ev.kind == .click and node == null) return .{};
@@ -328,8 +372,9 @@ pub const Router = struct {
             .value_change => {
                 const n = self.lookup(ev.target orelse self.core.focus_node) orelse return .{};
                 if (n.node_type != .input or hasState(n, "read-only")) return .{};
-                const value = ev.value orelse "";
-                if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidUtf8;
+                const all = ev.value orelse "";
+                if (!std.unicode.utf8ValidateSlice(all)) return error.InvalidUtf8;
+                const value = if (n.props.max_length) |most| editing.fitting(all, most) else all;
                 try n.setEditedValue(value);
                 if (self.core.focus_node == n.id) try self.syncEditor(n);
                 ev.target = n.id;
@@ -387,6 +432,7 @@ pub const Router = struct {
         }
         if (phase == .release) return .{};
         const ed = self.core.editorFor(n.id) orelse return .{};
+        ed.limit = n.props.max_length;
         if (ed.preedit != null) {
             if (eq(name, "Escape")) ed.cancelPreedit();
             return handled;

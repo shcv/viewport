@@ -41,7 +41,7 @@ const ENCODE_ABBREV: Record<string, string> = {
   face: 'ff', size: 'sz', weight: 'wt', color: 'cl',
   decoration: 'dc', textAlign: 'ta', italic: 'it', runs: 'rn',
   value: 'v', placeholder: 'ph', multiline: 'ml',
-  contentSize: 'cS', scrollTop: 'sT',
+  extent: 'ex', scrollTop: 'sT',
   scrollLeft: 'sL', schema: 'sc', interactive: 'ia',
   tabIndex: 'ti', style: 's', transition: 'tr',
   picture: 'pc', fit: 'fi', rules: 'ru', format: 'fm', data: 'dt',

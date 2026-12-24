@@ -6,7 +6,7 @@ pub const RectInstance = extern struct {
     rect: [4]f32, // x, y, w, h
     color: [4]f32, // r, g, b, a (0..1)
     clip: [4]f32, // x0, y0, x1, y1
-    // corner radius, border width, optional stroke axis (x, y) — packed into one
+    // corner radius, border width (negative: a shadow's blur), optional stroke axis (x, y) — packed into one
     // vec4f slot rather than two separate f32 attributes, since WGSL
     // vertex attributes are most naturally declared in vec4 chunks and
     // this avoids a 5th/6th attribute slot for two scalars.
@@ -47,7 +47,7 @@ pub fn rectInstance(r: scene_mod.RectPrimitive, scale: f32) RectInstance {
         .rect = scaleBox(r.x, r.y, r.w, r.h, scale),
         .color = colorToArray(r.color),
         .clip = scaleClip(r.clip, scale),
-        .style = .{ r.corner_radius * scale, scaleBorder(r.border_width, scale), 0, 0 },
+        .style = .{ r.corner_radius * scale, if (r.blur > 0) -r.blur * scale else scaleBorder(r.border_width, scale), 0, 0 },
     };
 }
 

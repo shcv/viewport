@@ -104,6 +104,8 @@ pub const RectPrimitive = struct {
     /// so non-rounded borders route through the same field.
     border_width: f32 = 0,
     stroke_axis: ?[2]f32 = null,
+    /// A shadow: full inside, gone this far outside.
+    blur: f32 = 0,
     clip: ClipRect,
 };
 
@@ -198,7 +200,7 @@ const Builder = struct {
     /// because only scroll areas and surfaces clip them.
     fn visible(self: *const Builder, node: *const RenderNode, rect: ComputedLayout, clip: ClipRect) bool {
         // A focus ring reaches past the box, and a slanted line may be turned any way inside it.
-        const extra = paint.FOCUS_GAP + paint.FOCUS_WIDTH + if (node.stroke_axis != null) @max(rect.width, rect.height) else 0;
+        const extra = paint.FOCUS_GAP + paint.FOCUS_WIDTH + if (node.stroke_axis != null) @max(rect.width, rect.height) else if (node.look.shadow) |s| @max(@abs(s.x), @abs(s.y)) + s.blur else 0;
         const shown = clip.intersect(self.window.x0, self.window.y0, self.window.x1 - self.window.x0, self.window.y1 - self.window.y0);
         return !shown.intersect(rect.x - extra, rect.y - extra, rect.width + 2 * extra, rect.height + 2 * extra).empty();
     }
@@ -214,6 +216,18 @@ const Builder = struct {
 
         const radius = node.look.border_radius orelse 0;
         const states = self.ctx.statesFor(node);
+        if (node.look.shadow) |shadow| if (self.ctx.resolveColorRef(shadow.color, states)) |c| {
+            try self.scene.pushRect(.{
+                .x = rect.x + shadow.x,
+                .y = rect.y + shadow.y,
+                .w = rect.width,
+                .h = rect.height,
+                .color = Color.from(c),
+                .corner_radius = radius,
+                .blur = @max(0, shadow.blur),
+                .clip = clip,
+            });
+        };
         if (node.look.background) |ref| {
             if (self.ctx.resolveColorRef(ref, states)) |bg| try self.scene.pushRect(.{
                 .x = rect.x,
@@ -282,6 +296,15 @@ const Builder = struct {
         if (node.node_type == .scroll or node.node_type == .canvas) {
             const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
             for (node.children.items) |child| try self.build(child, inner_clip);
+            for (layout_mod.scrollBars(node)) |bar| if (bar) |b| try self.scene.pushRect(.{
+                .x = b.x,
+                .y = b.y,
+                .w = b.width,
+                .h = b.height,
+                .color = Color.from(self.ctx.scrollBarColor()),
+                .corner_radius = layout_mod.SCROLL_BAR / 2,
+                .clip = inner_clip,
+            });
         } else {
             for (node.children.items) |child| try self.build(child, clip);
         }
@@ -337,7 +360,7 @@ const Builder = struct {
                 const style = paint.runPaint(&self.ctx, node, seg.run);
                 const opts = @import("../paragraph.zig").withRun(block.options, seg.run);
                 x += try self.buildGlyphRunDispatch(seg.text, x, y, opts, Color.from(style.color), .{
-                    .bold = opts.bold,
+                    .bold = opts.weight.heavy(),
                     .underline = style.underline,
                     .strikethrough = style.strikethrough,
                 }, text_clip);
@@ -425,9 +448,9 @@ const Builder = struct {
         for (glyphs) |g| {
             defer pen_x += g.advance;
             const at = text_stack_mod.SubpixelVariant.split((pen_x + g.x_offset) * k);
-            const key = atlas_mod.Key.forGlyphId(g.glyph_id, @intFromEnum(at.variant), drawn_size, opts.bold);
+            const key = atlas_mod.Key.forGlyphId(g.glyph_id, @intFromEnum(at.variant), drawn_size, shape_opts.look());
             const r = self.atlas.regions.get(key) orelse miss: {
-                const bitmap = stack.rasterizeGlyph(self.ctx.arena, g.glyph_id, .{ .size = drawn_size, .bold = opts.bold, .family = shape_opts.family }, at.variant) catch |err| switch (err) {
+                const bitmap = stack.rasterizeGlyph(self.ctx.arena, g.glyph_id, .{ .size = drawn_size, .weight = shape_opts.weight, .italic = shape_opts.italic, .family = shape_opts.family }, at.variant) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     error.RasterizeFailed => continue,
                 };
@@ -478,7 +501,7 @@ const Builder = struct {
         const opts = layout_mod.baseOptions(self.text_stack, node);
         for (view.lines) |line| {
             if (line.y + view.line_height <= c.y or line.y >= c.y + c.height) continue;
-            _ = try self.buildGlyphRunDispatch(line.value, view.x, line.y, opts, Color.from(color), .{ .bold = opts.bold }, inner_clip);
+            _ = try self.buildGlyphRunDispatch(line.shown(), view.x, line.y, opts, Color.from(color), .{ .bold = opts.weight.heavy() }, inner_clip);
         }
     }
 };

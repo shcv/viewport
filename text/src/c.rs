@@ -84,12 +84,17 @@ unsafe fn text<'a>(at: *const u8, len: usize) -> Cow<'a, str> {
     clean(unsafe { std::slice::from_raw_parts(at, len) })
 }
 
-fn style(size: f32, bold: u32, font: u32) -> Style {
-    Style { size: if size.is_finite() && size > 0. { size } else { DEFAULT_SIZE }, bold: bold != 0, font }
+/// `look` has the weight in its low 16 bits, 0 for normal, and italic in bit 16.
+fn style(size: f32, look: u32, font: u32) -> Style {
+    let weight = match look as u16 {
+        0 => crate::NORMAL,
+        w => w,
+    };
+    Style { size: if size.is_finite() && size > 0. { size } else { DEFAULT_SIZE }, weight, italic: look >> 16 & 1 != 0, font }
 }
 
-unsafe extern "C" fn measure(cx: *mut Context, at: *const u8, len: usize, size: f32, bold: u32, font: u32, out: *mut Metrics) {
-    let style = style(size, bold, font);
+unsafe extern "C" fn measure(cx: *mut Context, at: *const u8, len: usize, size: f32, look: u32, font: u32, out: *mut Metrics) {
+    let style = style(size, look, font);
     // SAFETY: the caller passes a live context, readable text and a writable result.
     unsafe {
         let engine = &mut (*cx).engine;
@@ -99,36 +104,36 @@ unsafe extern "C" fn measure(cx: *mut Context, at: *const u8, len: usize, size: 
 }
 
 unsafe extern "C" fn shape(
-    cx: *mut Context, at: *const u8, len: usize, size: f32, bold: u32, font: u32, count: *mut usize,
+    cx: *mut Context, at: *const u8, len: usize, size: f32, look: u32, font: u32, count: *mut usize,
 ) -> *const Glyph {
     // SAFETY: as in `measure`.
     unsafe {
         let cx = &mut *cx;
-        cx.glyphs = cx.engine.shape(&text(at, len), style(size, bold, font));
+        cx.glyphs = cx.engine.shape(&text(at, len), style(size, look, font));
         count.write(cx.glyphs.len());
         cx.glyphs.as_ptr()
     }
 }
 
 unsafe extern "C" fn spans(
-    cx: *mut Context, at: *const u8, len: usize, size: f32, bold: u32, font: u32, count: *mut usize,
+    cx: *mut Context, at: *const u8, len: usize, size: f32, look: u32, font: u32, count: *mut usize,
 ) -> *const Span {
     // SAFETY: as in `measure`. The caller copies the slice before the next call.
     unsafe {
         let cx = &mut *cx;
-        cx.spans = cx.engine.spans(&text(at, len), style(size, bold, font));
+        cx.spans = cx.engine.spans(&text(at, len), style(size, look, font));
         count.write(cx.spans.len());
         cx.spans.as_ptr()
     }
 }
 
 unsafe extern "C" fn wrap(
-    cx: *mut Context, at: *const u8, len: usize, size: f32, bold: u32, font: u32, max_width: f32, count: *mut usize,
+    cx: *mut Context, at: *const u8, len: usize, size: f32, look: u32, font: u32, max_width: f32, count: *mut usize,
 ) -> *const Line {
     // SAFETY: as in `measure`.
     unsafe {
         let cx = &mut *cx;
-        cx.lines = cx.engine.wrap(&text(at, len), style(size, bold, font), max_width);
+        cx.lines = cx.engine.wrap(&text(at, len), style(size, look, font), max_width);
         count.write(cx.lines.len());
         cx.lines.as_ptr()
     }
@@ -141,18 +146,18 @@ unsafe extern "C" fn wrap_runs(
     unsafe {
         let cx = &mut *cx;
         let runs = if nr == 0 { &[] } else { std::slice::from_raw_parts(runs, nr) };
-        let prepared = cx.engine.prepare_runs(&text(at, len), false, font, runs);
+        let prepared = cx.engine.prepare_runs(&text(at, len), crate::NORMAL, font, runs);
         cx.lines = prepared.wrap(style(size, 0, font).size, width);
         count.write(cx.lines.len());
         cx.lines.as_ptr()
     }
 }
 
-unsafe extern "C" fn draw(cx: *mut Context, id: u32, size: f32, bold: u32, quarter: u32, out: *mut Drawn) -> u32 {
+unsafe extern "C" fn draw(cx: *mut Context, id: u32, size: f32, look: u32, quarter: u32, out: *mut Drawn) -> u32 {
     // SAFETY: as in `measure`.
     unsafe {
         let cx = &mut *cx;
-        cx.image = cx.engine.draw(id, style(size, bold, 0), quarter.min(3) as u8);
+        cx.image = cx.engine.draw(id, style(size, look, 0), quarter.min(3) as u8);
         let Some(i) = &cx.image else { return 0 };
         out.write(Drawn { pixels: i.pixels.as_ptr(), width: i.width, height: i.height, left: i.left, top: i.top });
         1

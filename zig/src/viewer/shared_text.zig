@@ -66,14 +66,14 @@ fn sizeOf(opts: ShapeOptions) f32 {
 fn measureLine(ptr: *anyopaque, text: []const u8, opts: ShapeOptions) text_stack.LineMetrics {
     const t = of(ptr);
     var m: Metrics = undefined;
-    t.measure(t.context, text.ptr, text.len, sizeOf(opts), @intFromBool(opts.bold), opts.family, &m);
+    t.measure(t.context, text.ptr, text.len, sizeOf(opts), opts.look(), opts.family, &m);
     return .{ .width = m.width, .line_height = m.line_height, .baseline = m.baseline };
 }
 
 fn shapeLine(ptr: *anyopaque, allocator: Allocator, text: []const u8, opts: ShapeOptions) Allocator.Error![]text_stack.ShapedGlyph {
     const t = of(ptr);
     var count: usize = 0;
-    const glyphs = t.shape(t.context, text.ptr, text.len, sizeOf(opts), @intFromBool(opts.bold), opts.family, &count);
+    const glyphs = t.shape(t.context, text.ptr, text.len, sizeOf(opts), opts.look(), opts.family, &count);
     const out = try allocator.alloc(text_stack.ShapedGlyph, count);
     for (out, glyphs[0..count]) |*to, g| to.* = .{
         .glyph_id = g.id,
@@ -88,14 +88,14 @@ fn shapeLine(ptr: *anyopaque, allocator: Allocator, text: []const u8, opts: Shap
 fn spans(ptr: *anyopaque, a: Allocator, text: []const u8, opts: ShapeOptions) Allocator.Error![]const text_stack.Span {
     const t = of(ptr);
     var count: usize = 0;
-    const data = t.spans(t.context, text.ptr, text.len, sizeOf(opts), @intFromBool(opts.bold), opts.family, &count);
+    const data = t.spans(t.context, text.ptr, text.len, sizeOf(opts), opts.look(), opts.family, &count);
     return a.dupe(text_stack.Span, data[0..count]);
 }
 
 fn wrapLines(ptr: *anyopaque, allocator: Allocator, text: []const u8, opts: ShapeOptions, max_width: f32) Allocator.Error![]text_stack.LineRange {
     const t = of(ptr);
     var count: usize = 0;
-    const lines = t.wrap(t.context, text.ptr, text.len, sizeOf(opts), @intFromBool(opts.bold), opts.family, max_width, &count);
+    const lines = t.wrap(t.context, text.ptr, text.len, sizeOf(opts), opts.look(), opts.family, max_width, &count);
     const out = try allocator.alloc(text_stack.LineRange, count);
     for (out, lines[0..count]) |*to, l| to.* = .{ .start = l.start, .end = l.end, .width = l.width };
     return out;
@@ -113,7 +113,7 @@ fn wrapRuns(ptr: *anyopaque, allocator: Allocator, text: []const u8, opts: Shape
 fn rasterizeGlyph(ptr: *anyopaque, allocator: Allocator, id: u32, opts: ShapeOptions, variant: text_stack.SubpixelVariant) TextStack.RasterizeError!text_stack.RasterizedGlyph {
     const t = of(ptr);
     var d: Drawn = undefined;
-    if (t.draw(t.context, id, sizeOf(opts), @intFromBool(opts.bold), @intFromEnum(variant), &d) == 0) return error.RasterizeFailed;
+    if (t.draw(t.context, id, sizeOf(opts), opts.look(), @intFromEnum(variant), &d) == 0) return error.RasterizeFailed;
     const len = @as(usize, d.width) * d.height;
     return .{
         .width = d.width,
@@ -131,24 +131,24 @@ fn rasterizeGlyph(ptr: *anyopaque, allocator: Allocator, id: u32, opts: ShapeOpt
 const Fake = struct {
     var lines: [16]Line = undefined;
 
-    fn advance(bold: u32) f32 {
-        return if (bold != 0) 12.3 else 10;
+    fn advance(look: u32) f32 {
+        return if (look & 0xffff >= 600) 12.3 else 10;
     }
-    fn measure(_: *anyopaque, _: [*]const u8, len: usize, _: f32, bold: u32, _: u32, out: *Metrics) callconv(.c) void {
-        out.* = .{ .width = @as(f32, @floatFromInt(len)) * advance(bold), .line_height = 20, .baseline = 15 };
+    fn measure(_: *anyopaque, _: [*]const u8, len: usize, _: f32, look: u32, _: u32, out: *Metrics) callconv(.c) void {
+        out.* = .{ .width = @as(f32, @floatFromInt(len)) * advance(look), .line_height = 20, .baseline = 15 };
     }
     fn shape(_: *anyopaque, _: [*]const u8, _: usize, _: f32, _: u32, _: u32, count: *usize) callconv(.c) [*]const Glyph {
         count.* = 0;
         return &.{};
     }
     /// Breaks anywhere.
-    fn wrap(_: *anyopaque, _: [*]const u8, len: usize, _: f32, bold: u32, _: u32, max_width: f32, count: *usize) callconv(.c) [*]const Line {
-        const per: usize = @max(1, @as(usize, @intFromFloat(max_width / advance(bold))));
+    fn wrap(_: *anyopaque, _: [*]const u8, len: usize, _: f32, look: u32, _: u32, max_width: f32, count: *usize) callconv(.c) [*]const Line {
+        const per: usize = @max(1, @as(usize, @intFromFloat(max_width / advance(look))));
         var n: usize = 0;
         var at: usize = 0;
         while (at < len) : (n += 1) {
             const end = @min(len, at + per);
-            lines[n] = .{ .start = at, .end = end, .width = @as(f32, @floatFromInt(end - at)) * advance(bold) };
+            lines[n] = .{ .start = at, .end = end, .width = @as(f32, @floatFromInt(end - at)) * advance(look) };
             at = end;
         }
         count.* = n;
@@ -178,7 +178,7 @@ test "layout wraps with the stack's own widths, and knows about bold" {
     try std.testing.expectEqual(@as(usize, 2), plain.lines.len);
     try std.testing.expectEqual(@as(f32, 50), plain.width);
     try std.testing.expectEqual(@as(f32, 40), plain.height);
-    const bold = try layout.measureTextBlockWithStack(arena, &stack, "abcdefghij", 50, .{ .bold = true });
+    const bold = try layout.measureTextBlockWithStack(arena, &stack, "abcdefghij", 50, .{ .weight = .bold });
     try std.testing.expectEqual(@as(usize, 3), bold.lines.len);
     try std.testing.expectEqualStrings("ij", bold.lines[2]);
 }

@@ -44,7 +44,7 @@ type TextProps = Meaning & Pick<
 
 type ScrollProps = BoxProps & Pick<
   NodeProps,
-  'contentSize' | 'scrollTop' | 'scrollLeft' | 'schema'
+  'extent' | 'scrollTop' | 'scrollLeft' | 'schema'
 >;
 
 type InputFieldProps = Meaning & Pick<

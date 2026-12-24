@@ -28,6 +28,8 @@ pub const Item = struct {
     expanded: bool,
     read_only: bool,
     multiline: bool,
+    /// Hosts must not read the value out, copy it or show it.
+    secret: bool = false,
     input_mode: ?types.InputMode = null,
     range: ?types.ValueRange = null,
 };
@@ -144,7 +146,8 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
             .toggle = p.toggle orelse false,
             .expanded = has(n, "expanded"),
             .read_only = has(n, "read-only"),
-            .multiline = p.multiline orelse false,
+            .multiline = (p.multiline orelse false) and !(p.secret orelse false),
+            .secret = p.secret orelse false,
             .input_mode = p.input_mode,
             .range = n.extra.range,
         });

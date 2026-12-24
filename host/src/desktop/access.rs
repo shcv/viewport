@@ -28,6 +28,7 @@ pub(super) struct Item {
     expanded: bool,
     pub read_only: bool,
     multiline: bool,
+    pub secret: bool,
     toggle: bool,
     range: Option<Range>,
     collection: Option<Collection>,
@@ -176,6 +177,7 @@ fn byte(id: u32, runs: &[Run], pos: &TextPosition) -> Option<u32> {
 impl Item {
     fn role(&self) -> Role {
         match self.role.as_str() {
+            "textbox" if self.secret => Role::PasswordInput,
             "textbox" if self.multiline => Role::MultilineTextInput,
             "textbox" => Role::TextInput,
             "button" => Role::Button,
@@ -243,7 +245,7 @@ impl Snapshot {
             n.set_label(item.name.as_str());
             if let Some(c) = &item.collection { c.apply(&mut n, item, self); }
             if let Some(desc) = &item.description { n.set_description(desc.as_str()); }
-            if let Some(value) = &item.value { n.set_value(value.as_str()); }
+            if let Some(value) = item.value.as_ref().filter(|_| !item.secret) { n.set_value(value.as_str()); }
             if item.invalid { n.set_invalid(Invalid::True); }
             if item.read_only { n.set_read_only(); }
             if item.disabled {
@@ -280,6 +282,8 @@ impl Snapshot {
                     }
                 },
                 "status" => n.set_live(Live::Polite),
+                // Nothing about what was typed, not even its length.
+                "textbox" if item.secret => if !item.disabled && !item.read_only { n.add_action(Action::SetValue); },
                 "textbox" => {
                     if !item.disabled {
                         n.add_action(Action::SetTextSelection);

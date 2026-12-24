@@ -22,6 +22,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
 const text_stack_mod = @import("text_stack.zig");
+const font = @import("font.zig");
+const text_runs = @import("../core/text_runs.zig");
 const TextStack = text_stack_mod.TextStack;
 const constraints = @import("constraints.zig");
 
@@ -174,11 +176,12 @@ pub const Paragraph = @import("paragraph.zig").Paragraph;
 /// weight on top.
 pub fn baseOptions(stack: ?*const TextStack, node: *const RenderNode) text_stack_mod.ShapeOptions {
     const look = node.look;
-    const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = look.size, .bold = (look.weight orelse types.FontWeight.normal).heavy(), .line_height = look.line_height };
+    const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = look.size, .weight = look.weight orelse .normal, .italic = look.italic orelse false, .line_height = look.line_height };
     const face = faces.get(look.face);
     return .{
         .size = if (look.size) |s| s * faces.scale else face.size,
-        .bold = if (look.weight) |w| w.heavy() else face.bold,
+        .weight = look.weight orelse face.weight,
+        .italic = look.italic orelse false,
         .family = face.family,
         .line_height = look.line_height orelse face.line_height,
     };
@@ -256,6 +259,54 @@ pub fn inputInsets(node: *const RenderNode) @TypeOf(insetsOf(node)) {
 /// TypeScript reference pixel for pixel.
 pub fn inputTextTop(node: *const RenderNode) f32 {
     return if (node.look.padding != null) insetsOf(node).top else INPUT_PAD_Y;
+}
+
+fn wraps(node: *const RenderNode) bool {
+    return node.node_type == .box and isRow(node) and (node.look.wrap orelse false);
+}
+
+/// Width and height of everything a scroll area could show, padding
+/// included. After layout.
+pub fn contentSize(node: *const RenderNode) [2]f32 {
+    const rect = node.computed_layout orelse return .{ 0, 0 };
+    const ins = insetsOf(node);
+    var right: f32 = 0;
+    var bottom: f32 = 0;
+    for (node.children.items) |child| if (child.computed_layout) |c| {
+        right = @max(right, c.x + c.width);
+        bottom = @max(bottom, c.y + c.height);
+    };
+    const known = node.extra.extent orelse types.Extent{};
+    const left = rect.x + ins.left - (node.props.scroll_left orelse 0);
+    const top = rect.y + ins.top - (node.props.scroll_top orelse 0);
+    return .{
+        ins.left + ins.right + if (known.width > 0) known.width else @max(0, right - left),
+        ins.top + ins.bottom + if (known.height > 0) known.height else @max(0, bottom - top),
+    };
+}
+
+pub const SCROLL_BAR = 6;
+
+/// The parts of a scroll area's bars that show where it is, right and bottom.
+/// An area that shows everything has none.
+pub fn scrollBars(node: *const RenderNode) [2]?ComputedLayout {
+    const r = node.computed_layout orelse return .{ null, null };
+    if (node.node_type != .scroll) return .{ null, null };
+    const size = contentSize(node);
+    const start = node.extra.extent orelse types.Extent{};
+    var out: [2]?ComputedLayout = .{ null, null };
+    if (thumb(r.height, size[1], start.y + (node.props.scroll_top orelse 0))) |t| out[0] = .{ .x = r.x + r.width - SCROLL_BAR - 2, .y = r.y + t[0], .width = SCROLL_BAR, .height = t[1] };
+    if (thumb(r.width, size[0], start.x + (node.props.scroll_left orelse 0))) |t| out[1] = .{ .x = r.x + t[0], .y = r.y + r.height - SCROLL_BAR - 2, .width = t[1], .height = SCROLL_BAR };
+    return out;
+}
+
+fn thumb(shown: f32, full: f32, at: f32) ?[2]f32 {
+    // Rounding alone can make content a unit larger.
+    if (!(full > shown + 1) or shown < 24) return null;
+    const track = shown - 4;
+    const length = std.math.clamp(@round(track * shown / full), 20, track);
+    const part = std.math.clamp(at / (full - shown), 0, 1);
+    return .{ 2 + @round((track - length) * part), length };
 }
 
 fn isRow(node: *const RenderNode) bool {
@@ -436,6 +487,22 @@ pub const LayoutEngine = struct {
                 const ins = insetsOf(node);
                 const kids = node.children.items;
                 const row = node.node_type != .scroll and isRow(node);
+                if (axis == .height and wraps(node)) {
+                    // The widths are settled, so the lines are too: x starts over on each.
+                    var height = ins.top + ins.bottom;
+                    var line: f32 = 0;
+                    var last: f32 = -std.math.inf(f32);
+                    for (kids) |child| {
+                        const x = if (child.computed_layout) |c| c.x else 0;
+                        if (x <= last) {
+                            height += line + (p.gap orelse 0);
+                            line = 0;
+                        }
+                        last = x;
+                        line = @max(line, values[plan.index.get(child.id).? * 2 + 1]);
+                    }
+                    break :size height + line;
+                }
                 const sum = row == (axis == .width);
                 var total: f32 = if (sum and kids.len > 1) (p.gap orelse 0) * @as(f32, @floatFromInt(kids.len - 1)) else 0;
                 for (kids) |child| {
@@ -523,7 +590,7 @@ pub const LayoutEngine = struct {
             .input => {
                 const ins = inputInsets(node);
                 const lines: f32 = if (node.props.multiline orelse false) 3 else 1;
-                const label = node.props.value orelse (node.props.placeholder orelse "");
+                const label = text_runs.shownValue(node) orelse (node.props.placeholder orelse "");
                 if (self.text_stack) |stack| {
                     const m = stack.measureLine(label, baseOptions(stack, node));
                     w = @max(@ceil(m.width) + ins.left + ins.right, 80);
@@ -548,17 +615,23 @@ pub const LayoutEngine = struct {
                 const gaps = gap * @as(f32, @floatFromInt(if (n > 0) n - 1 else 0));
                 var main_sum: f32 = 0;
                 var cross_max: f32 = 0;
-                if (row) {
+                if (wraps(node)) {
+                    const lines = try self.breakLines(node, inner_w, inner_h);
+                    for (lines) |line| {
+                        main_sum = @max(main_sum, line.width);
+                        cross_max += line.height;
+                    }
+                    cross_max += gap * @as(f32, @floatFromInt(lines.len -| 1));
+                    main_sum -= gaps;
+                    steady = false;
+                } else if (row) {
                     for (node.children.items) |child| {
                         const m = try self.measure(child, inner_w, inner_h);
                         main_sum += m.w;
                         if (!m.steady or (child.look.flex orelse 0) > 0) steady = false;
                     }
                     const sizes = try self.mainSizes(node.children.items, inner_w - gaps, true, inner_h, null);
-                    for (node.children.items, 0..) |child, i| {
-                        const m = try self.measure(child, sizes[i], inner_h);
-                        cross_max = @max(cross_max, m.h);
-                    }
+                    cross_max = try self.lineHeight(node, node.children.items, sizes, inner_h);
                 } else {
                     for (node.children.items) |child| {
                         const m = try self.measure(child, inner_w, inner_h);
@@ -608,10 +681,115 @@ pub const LayoutEngine = struct {
             return;
         }
 
+        if (wraps(node)) {
+            var top = cy;
+            for (try self.breakLines(node, cw, ch)) |line| {
+                try self.arrangeLine(node, node.children.items[line.start..line.end], cx, top, cw, line.height, result);
+                top += line.height + (node.look.gap orelse 0);
+            }
+        } else try self.arrangeLine(node, node.children.items, cx, cy, cw, ch, result);
+    }
+
+    const RowLine = struct { start: usize, end: usize, width: f32, height: f32 };
+
+    /// Which children of a wrapping row share a line, like words. One that
+    /// grows asks for its content's width here, and takes a share of what its
+    /// line has left later.
+    fn breakLines(self: *LayoutEngine, node: *const RenderNode, main: f32, cross: f32) Allocator.Error![]const RowLine {
+        const arena = self.arena.allocator();
+        const kids = node.children.items;
+        const gap = node.look.gap orelse 0;
+        var lines: std.ArrayList(RowLine) = .empty;
+        var line: RowLine = .{ .start = 0, .end = 0, .width = 0, .height = 0 };
+        for (kids, 0..) |child, i| {
+            const w = self.clamp(explicitSize(child.look.width, main) orelse (try self.measure(child, main, cross)).w, child, .width);
+            const next = line.width + w + if (line.end > line.start) gap else 0;
+            // Sizes are rounded when placed, so ignore less than that.
+            if (line.end > line.start and next > main + 0.01) {
+                try lines.append(arena, line);
+                line = .{ .start = i, .end = i + 1, .width = w, .height = 0 };
+            } else {
+                line.end = i + 1;
+                line.width = next;
+            }
+        }
+        if (line.end > line.start) try lines.append(arena, line);
+        for (lines.items) |*l| {
+            const part = kids[l.start..l.end];
+            const sizes = try self.mainSizes(part, main - gap * @as(f32, @floatFromInt(part.len - 1)), true, cross, null);
+            l.height = try self.lineHeight(node, part, sizes, cross);
+        }
+        return lines.items;
+    }
+
+    fn lineHeight(self: *LayoutEngine, node: *const RenderNode, kids: []*RenderNode, widths: []const f32, avail: f32) Allocator.Error!f32 {
+        const baseline = node.look.@"align" == .baseline;
+        var above: f32 = 0;
+        var below: f32 = 0;
+        for (kids, widths) |child, w| {
+            const h = (try self.measure(child, w, avail)).h;
+            const at = if (baseline) try self.ascent(child, w, h) else 0;
+            above = @max(above, at);
+            below = @max(below, h - at);
+        }
+        return above + below;
+    }
+
+    /// From the top of an element of this size to the baseline of its first
+    /// line of text, or to its bottom if it has none.
+    fn ascent(self: *LayoutEngine, node: *RenderNode, w: f32, h: f32) Allocator.Error!f32 {
+        const opts = baseOptions(self.text_stack, node);
+        const metrics: ?text_stack_mod.LineMetrics = if (self.text_stack) |stack| stack.measureLine("", opts) else null;
+        const text = if (metrics) |m| m.baseline orelse m.line_height else (font.ASCENT_PAD + @as(f32, @floatFromInt(font.GLYPH_H))) * scaleFor(opts.size);
+        switch (node.node_type) {
+            .text => return text,
+            .input => {
+                const m = metrics orelse return inputTextTop(node) + text;
+                return text + if (node.props.multiline orelse false) inputTextTop(node) else @round((h - m.line_height) / 2);
+            },
+            .box, .scroll => {
+                const kids = node.children.items;
+                if (kids.len == 0) return h;
+                const ins = insetsOf(node);
+                const inner_w = @max(0, w - ins.left - ins.right);
+                const inner_h = @max(0, h - ins.top - ins.bottom);
+                const look = node.look;
+                if (isRow(node) and look.@"align" == .baseline) {
+                    var most: f32 = 0;
+                    for (kids) |child| {
+                        const m = try self.measure(child, inner_w, inner_h);
+                        most = @max(most, try self.ascent(child, m.w, m.h));
+                    }
+                    return ins.top + most;
+                }
+                const m = try self.measure(kids[0], inner_w, inner_h);
+                var left = inner_h - m.h;
+                var place: types.Align = if (isRow(node)) look.@"align" orelse .stretch else switch (look.justify orelse .start) {
+                    .center => .center,
+                    .end => .end,
+                    else => .start,
+                };
+                if (!isRow(node)) {
+                    for (kids[1..]) |child| left -= (try self.measure(child, inner_w, inner_h)).h + (look.gap orelse 0);
+                    if (node.node_type == .scroll or left < 0) place = .start;
+                }
+                const stretched = place == .stretch and explicitSize(kids[0].look.height, inner_h) == null;
+                const offset = switch (place) {
+                    .center => left / 2,
+                    .end => left,
+                    else => 0,
+                };
+                return ins.top + offset + try self.ascent(kids[0], m.w, if (stretched) inner_h else m.h);
+            },
+            else => return h,
+        }
+    }
+
+    /// Place children side by side, or below each other in a column.
+    fn arrangeLine(self: *LayoutEngine, node: *RenderNode, kids: []*RenderNode, cx: f32, cy: f32, cw: f32, ch: f32, result: *LayoutResult) Allocator.Error!void {
         const row = isRow(node);
         const gap = node.look.gap orelse 0;
         const main = if (row) cw else ch;
-        const kids = node.children.items;
 
         const gaps = gap * @as(f32, @floatFromInt(if (kids.len > 0) kids.len - 1 else 0));
         const sizes = try self.mainSizes(kids, main - gaps, row, if (row) ch else cw, node.id);
@@ -641,6 +819,13 @@ pub const LayoutEngine = struct {
         }
 
         const alignv = node.look.@"align" orelse .stretch;
+        // Only in a row do children have lines of text side by side.
+        const by_text = row and alignv == .baseline;
+        var baseline: f32 = 0;
+        if (by_text) for (kids, sizes) |child, w| {
+            const h = @min(ch, (try self.measure(child, @round(w), ch)).h);
+            baseline = @max(baseline, try self.ascent(child, @round(w), h));
+        };
         for (kids, 0..) |child, i| {
             const main_size = @round(sizes[i]);
             const cross_avail: f32 = if (row) ch else cw;
@@ -665,6 +850,7 @@ pub const LayoutEngine = struct {
             var cross_offset: f32 = 0;
             if (alignv == .center) cross_offset = (cross_avail - cross_size) / 2;
             if (alignv == .end) cross_offset = cross_avail - cross_size;
+            if (by_text) cross_offset = baseline - try self.ascent(child, main_size, cross_size);
 
             if (row) {
                 try self.arrange(child, @round(cursor), @round(cy + cross_offset), main_size, @round(cross_size), result);
@@ -784,14 +970,17 @@ pub const LayoutEngine = struct {
     fn arrangeScroll(self: *LayoutEngine, node: *RenderNode, cx: f32, cy: f32, cw: f32, ch: f32, result: *LayoutResult) Allocator.Error!void {
         const gap = node.look.gap orelse 0;
         var y_cursor = cy - (node.props.scroll_top orelse 0);
+        const x = @round(cx - (node.props.scroll_left orelse 0));
+        // Children fill the content, which may be wider than what shows.
+        const full = if (node.extra.extent) |e| @max(cw, e.width) else cw;
         for (node.children.items) |child| {
-            var child_width = cw;
-            if (self.ranges.get(child.id)) |r| {
-                if (r.min > cw + 0.01) try self.issues.append(self.arena.allocator(), Axis.width.shortage(child.id, r.min - cw));
-                child_width = @min(cw, r.max);
-            }
+            var child_width = @max(full, explicitSize(child.look.width, cw) orelse 0);
+            if (self.ranges.get(child.id)) |range| {
+                if (range.min > full + 0.01) try self.issues.append(self.arena.allocator(), Axis.width.shortage(child.id, range.min - full));
+                child_width = @min(child_width, range.max);
+            } else child_width = @max(child_width, child.look.min_width orelse 0);
             const m = try self.measure(child, child_width, ch);
-            try self.arrange(child, cx, @round(y_cursor), child_width, @round(m.h), result);
+            try self.arrange(child, x, @round(y_cursor), child_width, @round(m.h), result);
             y_cursor += m.h + gap;
         }
     }

@@ -134,7 +134,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
               range: { min: 0, max: 4, step: 0.25, value: 2.5, split: { track: 1, stacked: false } },
             },
           },
-          { id: 7, type: 'scroll', props: { contentSize: [200, 9000], scrollTop: 120, schema: 256 } },
+          { id: 7, type: 'scroll', props: { extent: { width: 200, height: 9000, x: 0, y: 400 }, scrollTop: 120, schema: 256 } },
         ],
       },
     },

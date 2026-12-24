@@ -84,7 +84,8 @@ impl Snapshot {
 
     fn selected(&self) -> Option<&str> {
         let s = self.selection?;
-        let text = self.item(self.focus?)?.value.as_deref()?;
+        let item = self.item(self.focus?).filter(|n| !n.secret)?;
+        let text = item.value.as_deref()?;
         text.get(s.anchor.min(s.caret)..s.anchor.max(s.caret)).filter(|s| !s.is_empty())
     }
 }
@@ -125,6 +126,7 @@ impl<A: Application> Surface<A> {
         self.state = serde_json::from_str(self.app.state()).map_err(|e| format!("invalid semantic snapshot: {e}"))?;
         let ui = &self.state.ui;
         let window = &self.window;
+        window.set_cursor_visible(self.state.cursor != "none");
         window.set_cursor(match self.state.cursor.as_str() {
             "text" => CursorIcon::Text,
             "pointer" => CursorIcon::Pointer,
@@ -133,6 +135,11 @@ impl<A: Application> Surface<A> {
             "grab" => CursorIcon::Grab,
             "grabbing" => CursorIcon::Grabbing,
             "crosshair" => CursorIcon::Crosshair,
+            "move" => CursorIcon::Move,
+            "nwse-resize" => CursorIcon::NwseResize,
+            "nesw-resize" => CursorIcon::NeswResize,
+            "not-allowed" => CursorIcon::NotAllowed,
+            "wait" => CursorIcon::Wait,
             _ => CursorIcon::Default,
         });
         if ui.caret.is_some() != self.ime {
