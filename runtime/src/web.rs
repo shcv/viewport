@@ -1,6 +1,6 @@
 //! The C application and the UI library link into the same WebAssembly
 //! module. Only browser events and the semantic snapshot cross into JS.
-use crate::callback::{CApp, Callback};
+use crate::{callback::{CApp, Callback}, painter::Handle};
 use std::{ffi::c_void, ptr};
 use viewport_gfx::{Gfx,wgpu::Backends};
 use viewport_host::Event;
@@ -12,6 +12,7 @@ struct Client {
     user: *mut c_void,
     update: Option<Callback>,
     destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    painter: *mut Handle,
 }
 
 unsafe extern "C" {
@@ -49,13 +50,15 @@ impl BrowserApp {
         let gfx = Gfx::canvas(canvas,backends).await?;
         let mut text = Box::<Context>::default();
         let table = Box::new(Table::new(&mut *text));
-        let mut client = Client { user: ptr::null_mut(), update: None, destroy: None };
+        let mut client = Client { user: ptr::null_mut(), update: None, destroy: None, painter: ptr::null_mut() };
         // SAFETY: the C factory writes into a single initialized descriptor.
         let status = unsafe { vp_web_open(&*table, &mut client) };
         if status != 0 { return Err(format!("vp_web_open failed ({status})")); }
+        // SAFETY: a successful factory gives up its painter.
+        let painter = unsafe { Handle::take(client.painter) };
         let update = client.update.ok_or("missing application callback")?;
         // SAFETY: all borrowed resources are owned by the returned wrapper.
-        let app = unsafe { CApp::start(gfx, scale, update, client.user) }?;
+        let app = unsafe { CApp::start(gfx, scale, update, client.user, painter) }?;
         Ok(Self { app, _client: client, _table: table, _text: text })
     }
 

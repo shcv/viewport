@@ -1,5 +1,5 @@
 [workspace]
-members = ["gfx", "text", "host", "runtime"]
+members = ["gfx", "text", "host", "runtime", "examples/painter"]
 resolver = "3"
 
 # The desktop runtime favors quick incremental builds. Optimize the

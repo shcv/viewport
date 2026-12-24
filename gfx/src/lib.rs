@@ -67,6 +67,9 @@ pub struct Frame<'a> {
     pub queue: &'a wgpu::Queue,
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub view: &'a wgpu::TextureView,
+    pub format: wgpu::TextureFormat,
+    /// Target pixels.
+    pub size: (u32, u32),
 }
 
 impl Frame<'_> {
@@ -243,8 +246,9 @@ impl Gfx {
             },
         };
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        app(Frame { device: &self.device, queue: &self.queue, encoder: &mut encoder, view: &view });
-        self.ui.draw(Frame { device: &self.device, queue: &self.queue, encoder: &mut encoder, view: &view }, self.size, ui, layers);
+        let (device, queue, format, size) = (&self.device, &self.queue, self.format, self.size);
+        app(Frame { device, queue, encoder: &mut encoder, view: &view, format, size });
+        self.ui.draw(Frame { device, queue, encoder: &mut encoder, view: &view, format, size }, size, ui, layers);
         self.queue.submit([encoder.finish()]);
         if let Some(t) = surface_texture {
             self.queue.present(t);
@@ -463,7 +467,7 @@ impl UiRenderer {
     }
 
     fn draw(&mut self, frame: Frame, size: (u32, u32), ui: Ui, layers: &[Layer]) {
-        let Frame { device, queue, encoder, view } = frame;
+        let Frame { device, queue, encoder, view, .. } = frame;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&[size.0 as f32, size.1 as f32, 0., 0.]));
         let rects = self.rects.write(device, queue, bytemuck::cast_slice(ui.rects));
         let glyphs = self.glyphs.write(device, queue, bytemuck::cast_slice(ui.glyphs));

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build any freestanding C11 app that implements vp_web_open. Pass one
 # source file and optionally a directory for the generated static site.
+# Set VIEWPORT_CRATE to link an app crate with its own painter.
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
     echo "usage: $0 APP.c [output-directory]" >&2
@@ -16,15 +17,17 @@ out=${out:-$target/viewport-web}
 mkdir -p "$out" "$target"
 . ./tools/wasm-bindgen.sh
 zig=${ZIG:-zig}
+crate=${VIEWPORT_CRATE:-viewport-runtime}
 build=$(mktemp -d "$(cd "$target" && pwd)/web.XXXXXXXX")
 trap 'rm -f "$build/client.o" "$build/viewer.o"; rmdir "$build"' EXIT
 "$zig" cc -std=c11 -Wall -Wextra -Werror -target wasm32-freestanding -Oz -Iinclude -c "$app" -o "$build/client.o"
 "$zig" build-obj -OReleaseSmall -fPIC -fno-stack-check -fcompiler-rt -target wasm32-freestanding \
     -femit-bin="$build/viewer.o" -Iinclude --dep viewport -Mroot=zig/src/embedded_c.zig -Mviewport=zig/src/main.zig
-cargo rustc --locked -p viewport-runtime --profile web --lib --crate-type cdylib \
+cargo rustc --locked -p "$crate" --profile web --lib --crate-type cdylib \
     --no-default-features --target wasm32-unknown-unknown -- \
     -Clink-arg="$build/client.o" -Clink-arg="$build/viewer.o"
 "$bindgen" --target web --no-typescript --remove-name-section --remove-producers-section \
-    --out-dir "$out" "$target/wasm32-unknown-unknown/web/viewport_runtime.wasm"
+    --out-name viewport_runtime --out-dir "$out" \
+    "$target/wasm32-unknown-unknown/web/$(echo "$crate" | tr - _).wasm"
 cp runtime/web/index.html runtime/web/app.js host/web/viewport.js "$out/"
 echo "$out"

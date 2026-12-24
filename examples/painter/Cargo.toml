@@ -1,0 +1,19 @@
+[package]
+name = "viewport-example-painter"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "An app-drawn 3D view for a C program. The library includes the Viewport runtime."
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[features]
+default = ["desktop"]
+desktop = ["viewport-runtime/desktop"]
+
+[dependencies]
+bytemuck = "1"
+viewport-runtime = { path = "../../runtime", default-features = false }

@@ -6,8 +6,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 description = "Optional C bindings for Viewport text, graphics and native windows."
 
-[lib]
-crate-type = ["cdylib", "staticlib", "rlib"]
+# A plain library, so that an app crate with its own painter can build on it.
+# For C: cargo rustc -p viewport-runtime --crate-type cdylib (or staticlib)
 
 [features]
 default = ["desktop"]

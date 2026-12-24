@@ -1,5 +1,5 @@
 //! Own the native window and forward events synchronously to a C app.
-use super::{device::backends, callback::{CApp, Callback}, guard, string};
+use super::{device::backends, callback::{CApp, Callback}, guard, painter::Handle, string};
 use std::ffi::{c_char, c_void};
 use viewport_gfx::Gfx;
 use viewport_host::{Event, desktop::{self, Application, Options, winit::window::Window}};
@@ -11,6 +11,7 @@ pub struct Settings {
     height: u32,
     backend: u32,
     frame_limit: u32,
+    painter: *mut Handle,
 }
 
 impl Application for CApp {
@@ -33,6 +34,7 @@ pub unsafe extern "C" fn vp_window_run(settings: *const Settings, callback: Opti
     guard(-1, || {
         // SAFETY: settings and title are borrowed for this call.
         let s = unsafe { settings.as_ref() }.ok_or("missing window settings")?;
+        let painter = unsafe { Handle::take(s.painter) };
         let callback = callback.ok_or("missing frame callback")?;
         let mut opts = Options::default();
         if !s.title.is_null() { opts.title = unsafe { string(s.title)? }.to_owned(); }
@@ -45,7 +47,7 @@ pub unsafe extern "C" fn vp_window_run(settings: *const Settings, callback: Opti
             let scale = window.scale_factor() as f32;
             let gfx = pollster::block_on(Gfx::window(window, size.width, size.height, backend))?;
             // SAFETY: the caller keeps the callback and context alive.
-            unsafe { CApp::start(gfx, scale, callback, user) }
+            unsafe { CApp::start(gfx, scale, callback, user, painter) }
         })?;
         Ok(0)
     })

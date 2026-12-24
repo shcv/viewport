@@ -30,7 +30,8 @@ cd go && go test ./...
 # Rust (text, graphics, hosts)
 cargo test --locked --workspace
 
-# Browser end-to-end tests: build first, and set PLAYWRIGHT to an installed playwright/index.mjs
+# All browser end-to-end tests: set PLAYWRIGHT to an installed playwright/index.mjs
+tools/check-browsers.sh
 ```
 
 ## Repository Structure
@@ -86,6 +87,7 @@ host/                             Desktop window (winit, AccessKit) and browser 
 runtime/                          C bindings for text, graphics, windows and browser builds
 include/                          Public C headers: viewport.h, viewport_runtime.h
 examples/c/                       One C app for desktop and browsers
+examples/painter/                 A C app with its own 3D view, drawn by its own Rust crate
 
 go/                               Go implementation (embeddable viewer)
 ├── types.go, wire.go, tree.go    Core types and operations

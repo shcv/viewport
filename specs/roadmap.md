@@ -621,9 +621,9 @@ everywhere (§5 there). The cross-platform rendering proof passed on 2026-12-23 
 Display scaling and a shared text engine work in the demo (§10 there).
 Named faces and width rules work in Zig (§10 and §11 there).
 The common controls, text editing, keyboard focus, height rules, a C interface and hosts for desktop
-and browsers were built the same day (§3 there).
+and browsers were built the same day (§3 there). Apps can draw their own 3D view (§5 there).
 **Next step:** find out whether the application's Qt-based core can run in a browser beside Viewport, then
-let apps draw their own 3D view, then connect that core in place of the stand-in.
+connect that core in place of the stand-in.
 
 ## 9. How this project is worked
 

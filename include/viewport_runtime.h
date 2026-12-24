@@ -21,6 +21,18 @@ VpText *vp_text_new(VpTextTable *table);
 int32_t vp_text_add_font(VpText *text, const char *family, const uint8_t *data, size_t len);
 void vp_text_free(VpText *text);
 
+/* Draws the app's own content, such as a 3D view, beneath the interface.
+ * Implement viewport_runtime::painter::Painter in a Rust crate of your own
+ * that depends on viewport-runtime. Build that crate as the one library to
+ * link: it also contains the functions declared here. Your crate makes the
+ * VpPainter and exports C functions to control it. See examples/painter.
+ * The root node fills the page by default. Set its background to
+ * "#00000000" and give the parts around your view backgrounds instead.
+ * Passing a painter to a window, device or client gives up ownership, even
+ * if that call fails. Free only a painter that was never passed on. */
+typedef struct VpPainter VpPainter;
+void vp_painter_free(VpPainter *);
+
 /* Width and height here are physical pixels. Readback returns tightly
  * packed RGBA8 from the top left. Reuse the device for consecutive frames
  * of one UI. Call reset before changing UI instances. */
@@ -29,6 +41,7 @@ enum VpBackend { VP_AUTO, VP_VULKAN, VP_GL, VP_METAL, VP_DX12 };
 VpDevice *vp_device_new(uint32_t width, uint32_t height, uint32_t backend);
 int32_t vp_device_resize(VpDevice *, uint32_t width, uint32_t height);
 void vp_device_reset(VpDevice *);
+int32_t vp_device_set_painter(VpDevice *, VpPainter *); /* Replaces any earlier one. NULL removes it. */
 int32_t vp_device_render(VpDevice *, const VpDrawList *scene);
 int32_t vp_device_read(const VpDevice *, uint8_t *out, size_t capacity);
 void vp_device_free(VpDevice *);
@@ -41,6 +54,7 @@ void vp_device_free(VpDevice *);
 typedef struct VpWindow {
     const char *title;
     uint32_t width, height, backend, frame_limit; /* Logical units. 0 uses defaults. */
+    VpPainter *painter; /* Optional. */
 } VpWindow;
 typedef struct VpView {
     float width, height, scale;
@@ -56,6 +70,7 @@ typedef struct VpClient {
     void *user;
     VpCallback update;
     void (*destroy)(void *user);
+    VpPainter *painter; /* Optional. Taken only if vp_web_open succeeds. */
 } VpClient;
 int32_t vp_web_open(const VpTextTable *text, VpClient *out);
 

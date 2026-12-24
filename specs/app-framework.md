@@ -129,7 +129,13 @@ Found on the way:
 - Text used the bitmap test font. Replaced the same day by the text engine in §10. With it and the built-in
   font, the browser program is 1.03 MB with Brotli.
 - `gfx/` is reached from C through `runtime/` (`include/viewport_runtime.h`): text, offscreen drawing, a
-  desktop window and a browser build. It cannot yet draw an app's own 3D view.
+  desktop window and a browser build.
+- An app can draw its own 3D view under the interface (approved in the plan of 2026-12-23). It implements
+  `Painter` in a Rust crate built on `viewport-runtime`, which becomes the one library it links. Viewport
+  passes the painter along and knows nothing about its content; the app controls it through its own C
+  functions. `examples/painter` does this for desktop and browsers. Rejected: 3D features in Viewport,
+  and exposing wgpu through a C interface, which would tie apps to one wgpu C header and does not exist
+  for browsers built without Emscripten.
 - With controls, editing and the sample panels, the browser program is 1.1 MB with Brotli.
 
 ## 6. Proposed design

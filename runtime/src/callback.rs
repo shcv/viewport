@@ -1,5 +1,5 @@
 //! One C callback and one borrowed frame contract, for a native window or a canvas.
-use crate::device::Device;
+use crate::{device::Device, painter::Handle};
 use std::ffi::c_void;
 use viewport_gfx::{DrawList,Gfx};
 use viewport_host::Event;
@@ -56,11 +56,12 @@ impl CApp {
     /// # Safety
     /// The callback must initialize the frame on success, lending its
     /// contents until the next event. The context outlives this instance.
-    pub(crate) unsafe fn start(gfx: Gfx, scale: f32, callback: Callback, user: *mut c_void) -> Result<Self,String> {
+    pub(crate) unsafe fn start(gfx: Gfx, scale: f32, callback: Callback, user: *mut c_void, painter: Option<Handle>) -> Result<Self,String> {
         let (w,h) = gfx.size;
         if !scale.is_finite() || scale <= 0. { return Err("invalid display scale".into()); }
         let view = View { width: w as f32 / scale, height: h as f32 / scale, scale };
         let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new() };
+        app.device.painter = painter;
         app.event(Event::new("layout"))?;
         Ok(app)
     }

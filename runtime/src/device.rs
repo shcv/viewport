@@ -1,3 +1,4 @@
+use crate::painter::Handle;
 use viewport_gfx::{DrawList, Gfx, Scene};
 #[cfg(not(target_arch = "wasm32"))]
 use viewport_gfx::wgpu::Backends;
@@ -17,10 +18,11 @@ pub(crate) fn backends(which: u32) -> Result<Backends, String> {
 pub struct Device {
     pub(crate) gfx: Gfx,
     scene: Scene,
+    pub(crate) painter: Option<Handle>,
 }
 
 impl Device {
-    pub fn new(gfx: Gfx) -> Self { Self { gfx, scene: Scene::default() } }
+    pub fn new(gfx: Gfx) -> Self { Self { gfx, scene: Scene::default(), painter: None } }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         if width == 0 || height == 0 || width.max(height) > self.gfx.device.limits().max_texture_dimension_2d {
@@ -42,14 +44,20 @@ impl Device {
     }
 
     pub fn draw(&mut self) -> Result<bool, String> {
-        self.scene.draw(&mut self.gfx, |mut frame| frame.clear([1.; 4]))
+        let mut painted = Ok(());
+        let painter = &mut self.painter;
+        let drawn = self.scene.draw(&mut self.gfx, |mut frame| match painter {
+            Some(p) => painted = p.0.paint(frame),
+            None => frame.clear([1.; 4]),
+        })?;
+        painted.map(|_| drawn)
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
 use super::{Device, Gfx, DrawList, backends};
-use crate::guard;
+use crate::{guard, painter::Handle};
 use std::ptr;
 
 #[unsafe(no_mangle)]
@@ -77,6 +85,18 @@ pub unsafe extern "C" fn vp_device_resize(device: *mut Device, width: u32, heigh
 pub unsafe extern "C" fn vp_device_reset(device: *mut Device) {
     // SAFETY: the caller lends the device exclusively.
     if let Some(d) = unsafe { device.as_mut() } { d.scene.invalidate_atlas(); }
+}
+
+/// # Safety
+/// The caller lends a live device and gives up the painter, even on failure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp_device_set_painter(device: *mut Device, painter: *mut Handle) -> i32 {
+    guard(-1, || {
+        // SAFETY: see above.
+        let painter = unsafe { Handle::take(painter) };
+        unsafe { device.as_mut() }.ok_or("missing device")?.painter = painter;
+        Ok(0)
+    })
 }
 
 /// # Safety

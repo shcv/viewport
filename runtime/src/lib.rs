@@ -10,6 +10,8 @@ use std::{
 use viewport_text::c::{Context, Table};
 
 mod device;
+pub mod painter;
+pub use viewport_gfx as gfx;
 #[cfg(any(feature = "desktop", target_arch = "wasm32"))]
 mod callback;
 #[cfg(target_arch = "wasm32")]
