@@ -34,8 +34,11 @@ except where marked /unverified/.
 - Browser text entry uses a hidden =<textarea>= that mirrors up to 512 characters on each side of the selection, with
   writes limited to one per event-loop turn. This is the detail most likely to save us weeks.
 - Accessibility goes through AccessKit on macOS, Windows and Linux. The guide lists no web support.
-- Its =surface= element accepts only Apple video buffers. Whether an outside 3D renderer can draw
-  into a GPUI window on other systems is /unverified/, and is the first thing to check in the trial.
+- Its =surface= element accepts only Apple video buffers (source checked at c267f38, 2026-12-23). No public
+  way was found for an outside 3D renderer to draw into a GPUI window on other systems.
+- The browser backend has no accessibility code: a search of =gpui_platform_web= finds none.
+- A view can be cached: its last frame is reused until the app calls =notify=. It must be given a fixed size.
+  Layout results and shaped text have been kept between frames since November 2026.
 
 * RmlUi
 
@@ -72,6 +75,25 @@ interaction, no code in the client, and the semantic tree reused for automation.
 
 Apache-2.0, C#. Widgets have a name, role and value, and no pixels. Tests press keys and assert the
 spoken result (=ui.Expect("Greet button")=). Our text projection can support the same style of test.
+
+* Speed: ImGui, GPUI and Viewport on the same screen
+
+Rows of a label, text field, checkbox and button, 18 of which fit in the window. CPU time per frame on one
+desktop, release builds, 2026-12-23. The work is not identical, so read these as rough sizes, not a ranking.
+
+| Rows | ImGui | GPUI, everything redrawn | GPUI, cached or virtual list | Viewport, real text, C interface |
+|------+-------+--------------------------+------------------------------+----------------------------------|
+|   10 | 4 µs  | 0.11 ms                  | not measured                 | 0.07 ms                          |
+|  100 | 16 µs | 0.90 ms                  | 0.12 ms (cached)             | 0.48 ms                          |
+| 1000 | 0.10 ms | 7.5 ms                 | 0.28 ms (cached), 0.41 ms (list) | 4.6 ms                       |
+
+- ImGui skips rows outside the window, places things in one pass, and has no accessibility tree.
+- GPUI is its own benchmark harness, median "window draw", with accessibility off. This may include handing work to
+  the GPU, which the ImGui and Viewport figures leave out.
+- Viewport's figure includes the accessibility tree written as JSON. It leaves out the host reading it.
+- Viewport's components have no virtual list yet, so nothing of ours compares with GPUI's 0.41 ms.
+- In Chromium, reading that JSON for 300 unchanged controls takes 59 µs and checking the DOM against it 229 µs.
+  With 130 µs to write it, the accessibility data costs more than building, laying out and drawing.
 
 * Shared parts
 

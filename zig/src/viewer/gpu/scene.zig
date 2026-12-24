@@ -79,6 +79,10 @@ pub const ClipRect = struct {
             .y1 = @min(self.y1, y + h),
         };
     }
+
+    fn empty(self: ClipRect) bool {
+        return self.x1 <= self.x0 or self.y1 <= self.y0;
+    }
 };
 
 pub const RectPrimitive = struct {
@@ -187,10 +191,26 @@ const Builder = struct {
     /// Target pixels per layout unit. Glyphs are drawn at this resolution.
     scale: f32 = 1,
     embedded: bool = false,
+    /// The window. Elements entirely outside it are not drawn.
+    window: ClipRect = .FULL,
+
+    /// Whether any of a node's own drawing can show. Children may still show,
+    /// because only scroll areas and surfaces clip them.
+    fn visible(self: *const Builder, node: *const RenderNode, rect: ComputedLayout, clip: ClipRect) bool {
+        // A focus ring reaches past the box, and a slanted line may be turned any way inside it.
+        const extra = paint.FOCUS_GAP + paint.FOCUS_WIDTH + if (node.stroke_axis != null) @max(rect.width, rect.height) else 0;
+        const shown = clip.intersect(self.window.x0, self.window.y0, self.window.x1 - self.window.x0, self.window.y1 - self.window.y0);
+        return !shown.intersect(rect.x - extra, rect.y - extra, rect.width + 2 * extra, rect.height + 2 * extra).empty();
+    }
 
     fn build(self: *Builder, node: *RenderNode, clip: ClipRect) !void {
         const rect = node.computed_layout orelse return;
         if (rect.width <= 0 or rect.height <= 0) return;
+        if (!self.visible(node, rect, clip)) {
+            if (node.node_type == .scroll or (node.props.surface orelse false)) return;
+            for (node.children.items) |child| try self.build(child, clip);
+            return;
+        }
 
         const radius = node.props.border_radius orelse 0;
         const states = self.ctx.statesFor(node);
@@ -301,7 +321,7 @@ const Builder = struct {
 
     fn buildText(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
         const text_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
-        if (text_clip.x1 <= text_clip.x0 or text_clip.y1 <= text_clip.y0) return;
+        if (text_clip.empty()) return;
         const block = try layout_mod.Paragraph.build(self.ctx.arena, self.text_stack, node.props, rect.width);
         var y = rect.y;
         for (block.lines) |line| {
@@ -477,25 +497,27 @@ pub fn buildSceneWithStack(allocator: Allocator, core: *ViewerCore, root: ?*Rend
 /// `scale` is target pixels per layout unit. The scene stays in layout units,
 /// but a stack's glyphs are drawn at the target's resolution.
 pub fn buildSceneScaled(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32) !Scene {
-    return buildLayers(allocator, core, &.{root}, atlas, text_stack, scale, false);
+    return buildLayers(allocator, core, &.{root}, atlas, text_stack, scale, null);
 }
 
 /// Emit each overlay after all preceding glyphs. Resolve UVs only once,
 /// after every layer has had a chance to grow the same atlas.
-pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, embedded: bool) !Scene {
+/// `window` is set for an app that owns its window: elements outside it are
+/// skipped, and surfaces are left for the app to draw.
+pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout) !Scene {
     try atlas.begin(if (text_stack) |stack| stack.font_context orelse stack.ptr else null);
-    return assemble(allocator, core, roots, atlas, text_stack, scale, embedded) catch |err| switch (err) {
+    return assemble(allocator, core, roots, atlas, text_stack, scale, window) catch |err| switch (err) {
         error.AtlasFull => {
             // Repack just the live scene. In particular, continuous zoom and
             // user font changes cannot grow the texture without bound.
             try atlas.reset();
-            return assemble(allocator, core, roots, atlas, text_stack, scale, embedded);
+            return assemble(allocator, core, roots, atlas, text_stack, scale, window);
         },
         else => return err,
     };
 }
 
-fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, embedded: bool) !Scene {
+fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     var ctx = Ctx{ .arena = arena_state.allocator(), .core = core, .text_stack = text_stack };
@@ -504,7 +526,8 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
     var scene = Scene{ .allocator = allocator, .clear_color = Color.from(surface) };
     errdefer scene.deinit();
 
-    var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack, .scale = scale, .embedded = embedded };
+    var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack, .scale = scale, .embedded = window != null };
+    if (window) |w| builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
     for (roots) |root| {
         if (root) |r| {
             try scene.layers.append(allocator, .{});

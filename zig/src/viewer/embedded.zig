@@ -152,7 +152,7 @@ pub const Frame = struct {
         if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScale;
         const a = self.arena;
         const atlas = &self.viewer.atlas;
-        const result = try scene.buildLayers(a, &self.viewer.core, self.roots.items, atlas, self.stack, scale, true);
+        const result = try scene.buildLayers(a, &self.viewer.core, self.roots.items, atlas, self.stack, scale, self.size);
         const counts = result.counts();
         const rects = try a.alloc(instances.RectInstance, counts.rects);
         const glyphs = try a.alloc(instances.GlyphInstance, counts.glyphs);
@@ -215,6 +215,43 @@ test "embedded controls share IDs, hit testing and semantics through modal overl
     try t.expect(out.layers[0].glyphs > 0 and out.layers[1].rects > 0);
     const again = try f.drawList(2);
     try t.expectEqual(out.atlas_revision, again.atlas_revision);
+}
+
+test "elements outside the window are skipped, and nothing visible is" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var v = try Viewer.init(arena.allocator());
+    const c = controls.Controls{ .arena = arena.allocator() };
+    const rows = try c.arena.alloc(types.VNode, 200);
+    for (rows, 0..) |*row, i| row.* = c.field(@intCast(10 + i), .{ .name = "Height", .value = "96" });
+    var f = v.begin(c.arena, null, 300, 200);
+    try f.layoutRoot(.{ .id = 1, .node_type = .box, .props = .{}, .children = rows });
+    // Turned lines and focus rings draw outside their own box.
+    f.tree.root.?.children.items[150].stroke_axis = .{ 0, 1 };
+    var random = std.Random.DefaultPrng.init(3);
+    for (0..200) |_| {
+        f.size.x = random.random().float(f32) * 400 - 200;
+        f.size.y = random.random().float(f32) * 9000 - 500;
+        try f.router(0).focus(10 + random.random().uintLessThan(u32, 200), true);
+        const some = try f.drawList(1);
+        const all = try scene.buildLayers(c.arena, &v.core, f.roots.items, &v.atlas, null, 1, .{ .x = -1e6, .y = -1e6, .width = 2e6, .height = 2e6 });
+        var kept: usize = 0;
+        const list = some.rects[0..some.rect_count];
+        for (all.layers.items[0].rects.items) |r| {
+            const item = instances.rectInstance(r, 1);
+            if (kept < list.len and std.meta.eql(item, list[kept])) {
+                kept += 1;
+                continue;
+            }
+            const reach: f32 = if (r.stroke_axis != null) @max(r.w, r.h) else 0;
+            const apart = r.x - reach >= f.size.x + f.size.width or r.x + r.w + reach <= f.size.x or
+                r.y - reach >= f.size.y + f.size.height or r.y + r.h + reach <= f.size.y;
+            try t.expect(apart);
+        }
+        try t.expectEqual(list.len, kept);
+        try t.expect(some.rect_count < 60);
+    }
 }
 
 test "an inactive window keeps its place, and a field keeps its undo history" {

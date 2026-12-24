@@ -287,7 +287,19 @@ compiler.
   about 0.02 ms. A separator in the innermost box still makes that case slow (0.7 ms), because its size depends
   on the space offered.
 - A test compares 1,500 random layouts with and without the remembered sizes.
-- Next, if needed: elements are 960 bytes each, mostly unset properties.
+- Elements outside the window or a scroll area are not drawn. 1,000 rows in a scroll area took 619 µs to draw, now
+  95 µs. They still take layout time and stay in the accessibility tree.
+
+**Compared with others** (measurements in `specs/research/ui-framework-survey.org`). Dear ImGui is far faster, and
+does much less: no accessibility, one-pass layout. When everything is redrawn we are in GPUI's range. GPUI is well ahead
+when little changed, because it reuses unchanged views and we reuse nothing between frames.
+
+The model does not prevent that reuse. Our frame is plain data, so the library can compare two frames itself. GPUI's
+elements hold callbacks, so the app must say what changed. Order of work, by measured cost:
+1. Send the host only the accessibility nodes that changed. This is the largest cost in a browser.
+2. A virtual list as a component, so long lists build only the rows on screen.
+3. Keep layout for unchanged subtrees between frames. Wait for a real screen that needs it.
+4. Smaller elements: 960 bytes each, mostly unset properties.
 
 **State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field),
 `include/viewport.h` (C). `examples/c` uses it, with a control of its own.
