@@ -85,6 +85,35 @@ try {
   for (let i = 0; i < 11; i++) await page.keyboard.press("Shift+Tab");
   assert.equal(await page.evaluate(() => document.activeElement.textContent), "Bar 1");
   assert.equal(await last.count(), 0);
+  // A menu and a dialog, which fade. The host asks for frames until they rest.
+  const more = first.getByRole("button", { name: "More" });
+  const rest = () => page.waitForFunction(() => window.viewport.snapshot().wake == null);
+  await more.click();
+  const menu = first.getByRole("menu", { name: "More" });
+  assert.equal(await menu.getByRole("menuitem").count(), 3);
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Fewest bars");
+  await rest();
+  const [button, sheet] = [await more.boundingBox(), await menu.boundingBox()];
+  assert(sheet.y >= button.y + button.height && sheet.x + sheet.width <= 450);
+  await page.keyboard.press("a");
+  await page.keyboard.press("Enter");
+  const about = first.getByRole("dialog", { name: "About this chart" });
+  assert.equal(await about.getAttribute("aria-modal"), "true");
+  assert(await first.getByRole("heading", { name: "Bar chart" }).evaluate(el => el.inert));
+  assert.equal(await menu.count(), 0);
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Close");
+  await rest();
+  await page.keyboard.press("Escape");
+  assert.equal(await about.count(), 0);
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "More");
+  assert((await state())[0].wake === 0);
+  await rest();
+  // A tooltip comes without an event, after a rest.
+  await first.getByRole("button", { name: "Reset" }).hover();
+  await first.getByRole("tooltip", { name: "Back to three bars" }).waitFor();
+  await page.mouse.move(5, 5);
+  assert.equal(await first.getByRole("tooltip").count(), 0);
+  await rest();
   const check = first.getByRole("checkbox", { name: "Show chart" });
   await check.click();
   assert.equal(await check.getAttribute("aria-checked"), "false");

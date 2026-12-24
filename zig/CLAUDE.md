@@ -52,7 +52,8 @@ src/
     example.zig              Smoke test / usage example
     constraints.zig          Size rules between elements: dependency graph, loop detection
     embedded.zig             Viewer for apps that own their window and GPU (no platform code)
-    interaction.zig          Router: hit testing, focus, Tab order, keys, drags
+    interaction.zig          Router: hit testing, layers, focus, Tab order, keys, drags
+    popup.zig                Where a popup goes
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry
     look_test.zig            Whole-frame tests of layout, look and input properties
     paragraph.zig            Wrapping, clipping, "…" and shrinking for labels
@@ -66,6 +67,7 @@ src/
     ft_hb.zig                Runtime-loaded (dlopen) bindings to system FreeType/HarfBuzz
     gpu/                     Draw lists for ../gfx, which owns the device
       scene.zig               Typed primitive scene (rects/glyphs, layers, clip rects)
+      animator.zig            Transitions, and pictures of elements that are leaving
       atlas.zig               Alpha-only glyph atlas, grown as glyphs are needed
       instances.zig           C layout of the instances the shaders read
       rect.wgsl, glyph.wgsl   Shaders, compiled by ../gfx

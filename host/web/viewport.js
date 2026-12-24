@@ -102,7 +102,10 @@ function updateControl(el, n, parent, active, composing, prefix) {
   }
   if (n.role === "checkbox" || n.role === "radio") attr(el, "aria-checked", !!n.checked);
   if (["option", "tab", "row", "treeitem"].includes(n.role)) attr(el, "aria-selected", !!n.selected);
-  if (n.role === "button") attr(el, "aria-pressed", n.selected || n.toggle ? !!n.selected : null);
+  if (n.role === "button") {
+    attr(el, "aria-pressed", n.selected || n.toggle ? !!n.selected : null);
+    attr(el, "aria-expanded", n.expanded || null);
+  }
   if (n.role === "heading") attr(el, "aria-level", n.level ?? 2);
   if (n.role === "combobox") {
     attr(el, "aria-expanded", !!n.expanded);
@@ -175,7 +178,7 @@ export class ViewportHost {
         if (el.vpHash === n.hash && !changed.has(n.parent) && !scoped && !check.has(n.id)) continue;
         if (el.vpHash !== n.hash) changed.add(n.id);
         el.vpHash = n.hash;
-        el.inert = !!ui.scope && !n.parent && n.id !== ui.scope && !(n.role === "combobox" && n.expanded);
+        el.inert = !!n.inert && !(n.role === "combobox" && n.expanded);
         updateControl(el, n, nodes.get(n.parent), this.prefix + ui.scope, this.composing === n.id, this.prefix);
       }
       const focus = this.controls.get(ui.focus);

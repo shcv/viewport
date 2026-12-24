@@ -56,7 +56,7 @@ the accessibility + scriptability story as the pitch (agent-drivability as the t
 bonus); and defer everything not needed for it.
 
 **Deliberately deferred (moved off "settled" where mislabeled):** canvas/WebGPU,
-audio, remote video, mosh-style sync, declarative transitions, the Tier-0 ANSI shim,
+audio, remote video, mosh-style sync, the Tier-0 ANSI shim,
 and structured-data pipeline routing. Deferred means "designed direction, not now."
 
 ---

@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 2u
+#define VP_ABI_VERSION 3u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -68,7 +68,8 @@ typedef struct VpDrawList {
 typedef struct VpFrame {
     VpDrawList scene;
     /* JSON object containing the semantic UI snapshot, cursor and issues.
-     * An item in ui.nodes leaves out whatever is null or false. Its "hash"
+     * "wake" is how many milliseconds later to send a "frame" event, zero for
+     * the next refresh of the screen, or null. An item in ui.nodes leaves out whatever is null or false. Its "hash"
      * changes when anything else in it does. */
     VpBytes state;
 } VpFrame;
@@ -100,7 +101,8 @@ enum VpFlags {
 enum VpRole {
     VP_ROLE_AUTO, VP_ROLE_GRID, VP_ROLE_ROWGROUP, VP_ROLE_ROW,
     VP_ROLE_COLUMNHEADER, VP_ROLE_ROWHEADER, VP_ROLE_GRIDCELL,
-    VP_ROLE_TREE, VP_ROLE_TREEITEM, VP_ROLE_LIST, VP_ROLE_LISTITEM
+    VP_ROLE_TREE, VP_ROLE_TREEITEM, VP_ROLE_LIST, VP_ROLE_LISTITEM,
+    VP_ROLE_MENU, VP_ROLE_MENUITEM, VP_ROLE_TOOLTIP
 };
 enum VpSort { VP_UNSORTED, VP_ASCENDING, VP_DESCENDING };
 typedef struct VpCollection {
@@ -133,6 +135,42 @@ enum VpCursor {
     VP_CURSOR_EW_RESIZE, VP_CURSOR_NS_RESIZE, VP_CURSOR_NWSE_RESIZE,
     VP_CURSOR_NESW_RESIZE, VP_CURSOR_NOT_ALLOWED, VP_CURSOR_WAIT, VP_CURSOR_NONE
 };
+
+/* Shows an element over everything declared before it. It takes no space where
+ * it is declared, but belongs there for keys, state and the Tab order. It is
+ * always inside the window: it flips to the side with more room, and gets
+ * smaller if it must. */
+enum VpSide { VP_BELOW, VP_ABOVE, VP_RIGHT, VP_LEFT, VP_WINDOW /* its center */ };
+enum VpAlign { VP_START, VP_MIDDLE, VP_END };
+enum VpPopupFlags {
+    VP_MODAL = 1u << 0,       /* Only it and what is inside it take input. */
+    VP_PASSIVE = 1u << 1,     /* It takes no input itself, like a tooltip. */
+    VP_MATCH_WIDTH = 1u << 2, /* At least as wide as the anchor. */
+    VP_AT_POINT = 1u << 3     /* Open at x, y from the top left of the anchor. */
+};
+typedef struct VpPopup {
+    uint32_t side, align, flags;
+    uint32_t anchor; /* An element's ID. Zero is the one it is declared in. */
+    float x, y, gap; /* The gap is added to the usual 4 units. */
+    const char *backdrop; /* A color that covers the window below it. */
+} VpPopup;
+
+/* How an element is drawn with everything in it, compared to its place in the
+ * layout. All zero changes nothing. */
+typedef struct VpPose {
+    float fade; /* 1 is invisible. */
+    float x, y;
+    float scale; /* Around its center. Zero means 1. */
+} VpPose;
+enum VpEasing { VP_EASE_OUT, VP_EASE_IN_OUT, VP_LINEAR };
+/* Changes of the pose, background and border color take time, in milliseconds.
+ * It starts from the pose enter when it first appears, and leaves in the pose
+ * exit when it is gone. Only for elements with a key. */
+typedef struct VpMotion {
+    VpPose pose, enter, exit;
+    float duration, delay; /* Zero duration means 150. */
+    uint32_t easing;
+} VpMotion;
 
 /* A parent precedes its children. The first node is the root (parent 0).
  * IDs 1..0x7fffffff are app-owned and must be unique across all layers.
@@ -178,14 +216,16 @@ typedef struct VpNode {
     /* VP_SCROLL whose app builds only the part on screen: the full size,
      * and where that part starts. scroll_top and scroll_left count from there. */
     float content_width, content_height, content_x, content_y;
+    const VpPopup *popup;
+    const VpMotion *motion;
 } VpNode;
 
 enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
 enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
 /* kind is one of layout, down, move, up, click, cancel, focus, blur,
  * key, repeat, release, text, paste, preedit, ime, select, replace, cut,
- * adjust, blink, scroll, gesture, inactive or action (text is its name;
- * only for vp_begin). Blur ends editing. Inactive
+ * adjust, blink, scroll, gesture, inactive, frame (time has passed) or action
+ * (text is its name; only for vp_begin). Blur ends editing. Inactive
  * means the window lost the keyboard: focus, selection and undo stay. The host reports UTF-8 separately from key names.
  * a/b are anchor/caret in UTF-8 bytes for select/replace, click count
  * and pointer type for pointer events, or preedit caret (UINT32_MAX
@@ -198,6 +238,10 @@ typedef struct VpEvent {
     /* gesture uses x/y as the new centroid, dx/dy as its translation
      * and zoom as the ratio of this span to the previous one. */
     float dx, dy, zoom;
+    /* In milliseconds, from any starting point. Set it in every event for
+     * vp_begin. Zero means unknown: nothing animates then. */
+    double time;
+    uint32_t less_motion; /* The user's preference: fade, but do not move. */
 } VpEvent;
 typedef struct VpResult {
     uint32_t handled, activated, edited, submitted, focus;
@@ -254,6 +298,8 @@ int32_t vp_ui_frame(VpUi *ui, VpFrame *out);
  *
  * The loop body runs again if a component used the event, so every element
  * shows the new data. It must do nothing else that should happen only once.
+ * For a "frame" event it often does not run at all: the last frame is drawn
+ * again, and drawing on surfaces has no effect.
  * Calls made in the loop report no errors: vp_next returns -1 instead.
  * Do not mix this with vp_ui_layout and vp_ui_event on one instance.
  *
@@ -279,6 +325,15 @@ int32_t vp_adjusted(VpUi *ui, uint32_t id, float *value);
  * The first to ask gets it. */
 int32_t vp_pressed(VpUi *ui, uint32_t id, const char *key);
 void vp_focus(VpUi *ui, uint32_t id);
+int32_t vp_hovered(VpUi *ui, uint32_t id);
+/* The user pressed outside this popup, or Escape: stop building it. Ask after
+ * building what is in it. */
+int32_t vp_dismissed(VpUi *ui, uint32_t id);
+/* Run again after this many milliseconds, if nothing else happens first. */
+void vp_wake(VpUi *ui, double after);
+/* A number that moves to target in this many milliseconds, for sizes. For
+ * colors, fading and moving, VpMotion does less work. */
+float vp_animate(VpUi *ui, const char *key, float target, float duration);
 /* Private memory of a component, zero at first and aligned to 16 bytes. It is
  * freed when a frame is built without asking for it. */
 void *vp_state(VpUi *ui, const char *key, size_t size);
@@ -288,6 +343,15 @@ uint32_t vp_object_id(VpUi *ui, uint32_t surface, uint64_t number);
 /* Ready-made components. These return the new value, or the one passed in. */
 size_t vp_tabs(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected);
 double vp_number(VpUi *ui, const char *key, const char *name, double value, double min, double max, double step, uint32_t decimals);
+/* Returns the new choice, or selected. count means none is selected. */
+size_t vp_select(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected);
+/* A button that opens a list of commands. Returns the one chosen, or count. */
+size_t vp_menu(VpUi *ui, const char *key, const char *label, const char *const *items, size_t count);
+/* A window over the page. What follows goes inside, until vp_close. Close it
+ * when vp_dismissed says so. */
+uint32_t vp_dialog(VpUi *ui, const char *key, const char *title, float width);
+/* Explains a keyed element while the pointer rests on it. */
+void vp_tooltip(VpUi *ui, uint32_t id, const char *text);
 /* A list of any length. Only the rows on screen are built:
  *
  *     VpList list = {.name = "Walls", .count = count, .row_height = 32};

@@ -134,6 +134,8 @@ test {
     _ = editor;
     _ = field;
     _ = embedded;
+    _ = @import("viewer/popup.zig");
+    _ = @import("source/popup_test.zig");
     _ = semantics;
     _ = icons;
     _ = layout;

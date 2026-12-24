@@ -143,6 +143,10 @@ const look_fields = [_]Entry{
     .{ .id = 31, .prop = "height", .tag = "string" },
     .{ .id = 32, .prop = "fit" },
     .{ .id = 33, .prop = "cursor" },
+    .{ .id = 34, .prop = "pose" },
+    .{ .id = 35, .prop = "transition" },
+    .{ .id = 36, .prop = "enter" },
+    .{ .id = 37, .prop = "exit" },
 };
 
 /// Properties of one element, which it does not share.
@@ -175,6 +179,7 @@ const own_fields = [_]Entry{
     .{ .id = 26, .prop = "extent" },
     .{ .id = 27, .prop = "schema" },
     .{ .id = 28, .prop = "style" },
+    .{ .id = 29, .prop = "popup" },
 };
 
 const SplitRange = @typeInfo(@FieldType(types.ValueRange, "split")).optional.child;
@@ -241,6 +246,30 @@ fn fieldsOf(comptime T: type) []const Entry {
             .{ .id = 2, .prop = "height", .req = true },
             .{ .id = 3, .prop = "x", .req = true },
             .{ .id = 4, .prop = "y", .req = true },
+        },
+        types.Pose => &[_]Entry{
+            .{ .id = 1, .prop = "opacity", .omit = true },
+            .{ .id = 2, .prop = "x", .omit = true },
+            .{ .id = 3, .prop = "y", .omit = true },
+            .{ .id = 4, .prop = "scale", .omit = true },
+        },
+        types.Transition => &[_]Entry{
+            .{ .id = 1, .prop = "duration", .req = true },
+            .{ .id = 2, .prop = "delay", .omit = true },
+            .{ .id = 3, .prop = "easing", .omit = true },
+        },
+        types.Popup => &[_]Entry{
+            .{ .id = 1, .prop = "side", .omit = true },
+            .{ .id = 2, .prop = "align", .omit = true },
+            .{ .id = 3, .prop = "gap", .omit = true },
+            .{ .id = 4, .prop = "anchor" },
+            .{ .id = 5, .prop = "x" },
+            .{ .id = 6, .prop = "y" },
+            .{ .id = 7, .prop = "match_width", .omit = true },
+            .{ .id = 8, .prop = "modal", .omit = true },
+            .{ .id = 9, .prop = "passive", .omit = true },
+            .{ .id = 10, .prop = "backdrop", .tag = "literal" },
+            .{ .id = 11, .prop = "backdrop", .tag = "slot" },
         },
         types.DataMessage => &[_]Entry{
             .{ .id = 1, .prop = "schema_ref", .name = "schema" },

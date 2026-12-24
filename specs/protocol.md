@@ -454,6 +454,8 @@ evidence for every property is in `research/property-review.org`.
 |---|---|
 | Layout | `direction` `wrap` `justify` `align` `gap` `padding` |
 | Look | `border` `borderRadius` `background` `shadow` |
+| Change over time | `pose` `transition` `enter` `exit` (§4.5) |
+| Layer | `popup` (§4.6) |
 | Size | `width` `height` `flex` `minWidth` `minHeight` `maxWidth` `maxHeight` `rules` |
 | Text | `content` `runs` `face` `size` `weight` `color` `decoration` `textAlign` `textOverflow` `minTextSize` `lineHeight` `italic` |
 | Scroll | `scrollTop` `scrollLeft` `extent` `schema` |
@@ -482,7 +484,7 @@ evidence for every property is in `research/property-review.org`.
 
 Removed: `margin` (use `gap` and `padding`), `fontFamily` (use `face: 'mono'`), `virtualWidth` and `virtualHeight` (use
 `extent`), `disabled`, `altText`, `data` and `format` (use `picture`), `mode` (a canvas is always drawn by the
-app), and `opacity` and `transition` until animation exists.
+app), and `opacity` (use `pose`).
 
 **Wire.** The field numbers are in `specs/schema/viewport.json`, under `Look` and `Own`. Names that are values are
 numbers on the wire; the schema lists them. A viewer that does not know a property, or a new name for one, ignores it and passes it on unchanged. In
@@ -522,20 +524,55 @@ PATCH {target: 2, replace: {id: 2, type: "box", dir: "column", children: [...]}}
 Patches are applied atomically. Multiple patches can be batched in a single protocol
 message for frame coherence.
 
-### 4.5 Declarative Transitions
+### 4.5 Declarative Transitions (adopted 2026-12-24)
 
-Style property changes can be animated declaratively:
+The app says how an element should look now. The viewer moves it there over time. So an animation is one message
+instead of 60 a second, and the viewer can leave out motion for users who prefer that.
 
-```
-PATCH {target: 3, set: {background: @5}, transition: @64}
-```
+| Property | Meaning |
+|---|---|
+| `pose` `{opacity, x, y, scale}` | How the element is drawn with everything in it, compared to its place in the layout |
+| `transition` `{duration, delay, easing}` | How long changes of the pose, background and border color take, in milliseconds |
+| `enter` | The pose it starts from when it first appears |
+| `exit` | The pose it leaves in after it is gone |
 
-> **Not implemented.** `transition` was also an element property, and `opacity` existed, but no viewer animated
-> either. Both were removed on 2026-12-24 and return together with animation.
+- **Layout and input ignore the pose.** An element that slides in is at its final place from the start, and one that
+  is leaving is only a picture: it takes no input and is not in the accessibility tree.
+- **A change half way starts from what is on screen.** There is never a jump. This includes an element that comes back
+  while it is leaving.
+- **Easings** are `out` (cubic, the default), `in-out` and `linear`.
+- **With reduced motion** (preference cell `reduced-motion`) things still fade, but do not move or change size.
+- **Sizes do not animate** in the viewer, because each step needs layout. A component can do that itself (`ui.animate`).
 
-The viewer interpolates the property over the duration and easing specified in slot 64.
-This keeps animation efficient over remote connections (one message instead of 60) and
-allows the viewer to disable motion for accessibility.
+Implemented by the viewer for embedded apps. The CPU painter and the TypeScript viewers show the end result at once.
+
+An operation in a PATCH can also name a transition in a slot, `transition: @64`. That is **not implemented**.
+
+### 4.6 Popups (adopted 2026-12-24)
+
+`popup` shows an element in a layer of its own, over everything declared before it. The element takes no space where it
+is declared, but belongs there for keys, the Tab order and dismissal.
+
+| Field | Meaning | Default |
+|---|---|---|
+| `side` | `below` `above` `right` `left` of the anchor, or centered in the `window` | `below` |
+| `align` | `start` `center` `end` along that side | `start` |
+| `gap` | Distance from the anchor | 4 |
+| `anchor` | An element's ID | the element it is declared in |
+| `x`, `y` | A point to open at instead, from the anchor's top left | |
+| `matchWidth` | At least as wide as the anchor | no |
+| `modal` | Only it and what is declared inside it take input | no |
+| `passive` | It takes no input itself, like a tooltip | no |
+| `backdrop` | A color over the window below it | none |
+
+- **It is always inside the window**, 8 units from the edge. If it needs more room than its side has, and the other
+  side has more, it goes there. If neither is enough it gets smaller, so a scroll area in it scrolls.
+- **A point inside a popup never reaches what is below it.**
+- **The app closes it.** The viewer reports a press outside it or an unused Escape, and the app stops sending it. The
+  element it opened from does not count as outside, so its own click can close it.
+- **Focus.** A modal popup gets the focus when it opens. When any popup closes that had the focus, the focus returns to
+  where it was.
+- **Viewers without layers** show the element where it is declared, so its content is never lost.
 
 ---
 

@@ -95,6 +95,10 @@ struct State {
     ui: Snapshot,
     #[serde(default)]
     cursor: String,
+    /// When to send a "frame" event, in milliseconds from now. Zero: once the
+    /// frame is on the screen.
+    #[serde(default)]
+    wake: Option<f64>,
 }
 
 const BLINK: Duration = Duration::from_millis(530);
@@ -117,6 +121,7 @@ struct Surface<A> {
     focused: bool,
     caret_on: bool,
     blink: Option<Instant>,
+    wake: Option<Instant>,
     ime: bool,
     scale: f64,
 }
@@ -124,6 +129,7 @@ struct Surface<A> {
 impl<A: Application> Surface<A> {
     fn publish(&mut self) -> Result<(), String> {
         self.state = serde_json::from_str(self.app.state()).map_err(|e| format!("invalid semantic snapshot: {e}"))?;
+        self.wake = self.state.wake.filter(|ms| *ms > 0.).map(|ms| Instant::now() + Duration::from_secs_f64((ms / 1000.).min(1e6)));
         let ui = &self.state.ui;
         let window = &self.window;
         window.set_cursor_visible(self.state.cursor != "none");
@@ -160,7 +166,7 @@ impl<A: Application> Surface<A> {
     }
 
     fn send(&mut self, event: Event) -> Result<bool, String> {
-        if !matches!(event.kind, "move" | "blink" | "release") {
+        if !matches!(event.kind, "move" | "blink" | "release" | "frame") {
             self.caret_on = true;
             self.blink = None;
         }
@@ -269,10 +275,10 @@ impl<A: Application> Surface<A> {
             Touch(t) => {
                 let p: Point = t.location.to_logical(self.scale);
                 let surface = t.phase == TouchPhase::Started && self.state.ui.scope.is_none() &&
-                    self.state.ui.nodes.iter().any(|n| {
+                    self.state.ui.nodes.iter().rfind(|n| {
                         let b = n.bounds;
-                        n.surface && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
-                    });
+                        (n.surface || n.popup) && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
+                    }).is_some_and(|n| n.surface);
                 match self.touch.update(t.id, t.phase, p, surface) {
                     contacts::Step::Pointer(kind) => self.pointer(kind, p, true)?,
                     contacts::Step::Transform(event) => { self.send(event)?; }
@@ -343,7 +349,7 @@ where
             let mut s = Surface {
                 app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
                 mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
-                focused: false, caret_on: true, blink: None, ime: false,
+                focused: false, caret_on: true, blink: None, wake: None, ime: false,
             };
             s.publish()?;
             s.window.set_visible(true);
@@ -375,7 +381,7 @@ where
                         } else if !drawn && !s.window.is_minimized().unwrap_or(false) {
                             s.window.request_redraw();
                         }
-                        Ok(())
+                        if drawn && s.state.wake == Some(0.) { s.send(Event::new("frame")).map(|_| ()) } else { Ok(()) }
                     }
                 }
             }
@@ -418,7 +424,16 @@ where
                 return;
             }
         }
-        event_loop.set_control_flow(s.blink.map(ControlFlow::WaitUntil).unwrap_or(ControlFlow::Wait));
+        if s.wake.is_some_and(|t| t <= Instant::now()) {
+            s.wake = None;
+            if let Err(e) = s.send(Event::new("frame")) {
+                self.error = Some(e);
+                event_loop.exit();
+                return;
+            }
+        }
+        let next = [s.blink, s.wake].into_iter().flatten().min();
+        event_loop.set_control_flow(next.map(ControlFlow::WaitUntil).unwrap_or(ControlFlow::Wait));
     }
 }
 

@@ -32,6 +32,11 @@ pub const Item = struct {
     secret: bool = false,
     input_mode: ?types.InputMode = null,
     range: ?types.ValueRange = null,
+    /// An item without a parent that a modal popup keeps from the user, with
+    /// everything inside it.
+    inert: bool = false,
+    /// Covers what comes before it in the list, also for wheel and touch.
+    popup: bool = false,
 };
 
 /// The items as JSON. Properties that are null or false are left out. "hash"
@@ -92,11 +97,13 @@ fn string(w: *std.Io.Writer, text: []const u8) !void {
     try w.writeByte('"');
 }
 
-pub fn collect(a: std.mem.Allocator, root: ?*Node) ![]const Item {
-    var items: std.ArrayList(Item) = .empty;
-    errdefer items.deinit(a);
-    if (root) |node| try visit(a, node, null, false, &items);
-    return items.toOwnedSlice(a);
+/// Add what is in one layer.
+pub fn collect(a: std.mem.Allocator, root: *Node, inert: bool, items: *std.ArrayList(Item)) !void {
+    const first = items.items.len;
+    try visit(a, root, null, false, items);
+    if (inert) for (items.items[first..]) |*item| {
+        item.inert = item.parent == null;
+    };
 }
 
 pub fn find(items: []const Item, role: types.Role, name: []const u8) ?Item {
@@ -114,6 +121,7 @@ fn firstText(n: *const Node) ?[]const u8 {
 
 fn roleFor(n: *const Node) ?types.Role {
     if (n.props.role) |role| return role;
+    if (n.extra.popup) |p| return if (p.modal) .dialog else if (p.passive) .tooltip else .group;
     if (n.node_type == .input) return .textbox;
     if (n.props.interactive == .clickable) return .button;
     if (n.node_type == .canvas or (n.node_type == .image and n.props.name != null)) return .img;
@@ -150,6 +158,7 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
             .secret = p.secret orelse false,
             .input_mode = p.input_mode,
             .range = n.extra.range,
+            .popup = if (n.extra.popup) |o| !o.passive else false,
         });
         parent = n.id;
         switch (role) {

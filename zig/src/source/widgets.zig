@@ -16,7 +16,7 @@ fn tint(comptime style: looks.Style) types.ColorRef {
 }
 
 // Each look is a constant. Making a control copies it once and fills in the rest.
-const pressable: Props = .{ .direction = .row, .@"align" = .center, .interactive = .clickable, .min_height = looks.HEIGHT, .border_radius = 6 };
+const pressable: Props = .{ .direction = .row, .@"align" = .center, .interactive = .clickable, .min_height = looks.HEIGHT, .border_radius = 6, .transition = .{ .duration = 100 } };
 const button_look = look: {
     var p = pressable;
     p.role = .button;
@@ -71,6 +71,18 @@ pub const field_look: Props = .{
     .color = tint(.field_text),
 };
 
+/// A raised panel over the page. It fades and moves a little as it opens.
+const sheet_look: Props = .{
+    .direction = .column,
+    .background = .token(Token.surface_raised),
+    .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.border) },
+    .border_radius = 8,
+    .shadow = .{ .y = 6, .blur = 18, .color = .{ .literal = "#00000040" } },
+    .transition = .{ .duration = 120 },
+    .enter = .{ .opacity = 0, .y = -6 },
+    .exit = .{ .opacity = 0 },
+};
+
 pub fn text(ui: *Ui, content: []const u8) *Node {
     const node = ui.add(null, .text, .{ .color = .token(Token.text_primary) });
     node.props.content = content;
@@ -123,6 +135,11 @@ pub fn button(ui: *Ui, key: anytype, o: Button) bool {
 
 /// The button itself, for components which change more of it.
 pub fn buttonNode(ui: *Ui, key: anytype, o: Button) *Node {
+    defer ui.end();
+    return openButton(ui, key, o);
+}
+
+fn openButton(ui: *Ui, key: anytype, o: Button) *Node {
     return if (o.primary)
         buttonFrom(ui, key, o, primary_look, tint(.primary_text))
     else
@@ -138,7 +155,6 @@ fn buttonFrom(ui: *Ui, key: anytype, o: Button, comptime look: Props, comptime c
     };
     const bare = o.icon != null and o.icon_only;
     const node = if (bare) ui.begin(key, .box, square) else ui.begin(key, .box, look);
-    defer ui.end();
     const on = states(.{ .selected = o.selected, .disabled = o.disabled });
     node.props.name = o.label;
     node.props.states = on;
@@ -282,6 +298,228 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
     draft.on = false;
     const v = std.math.clamp(o.value + step, o.min, o.max);
     return if (v != o.value) v else null;
+}
+
+// ── Popups ─────────────────────────────────────────────────────────
+
+pub const Item = struct {
+    label: []const u8,
+    icon: ?types.Icon = null,
+    disabled: bool = false,
+    action: ?[]const u8 = null,
+};
+
+const Choices = struct {
+    open: bool = false,
+    at: usize = 0,
+    /// The focus was sent to the list.
+    entered: bool = false,
+    offset: f64 = 0,
+
+    fn toggle(self: *Choices, at: usize) void {
+        self.* = .{ .open = !self.open, .at = at };
+    }
+
+    /// The next item that can be chosen, going round.
+    fn step(self: *Choices, items: []const Item, from: usize, by: usize) void {
+        for (0..items.len) |i| {
+            const to = (from + i * by) % items.len;
+            if (!items[to].disabled) {
+                self.at = to;
+                return;
+            }
+        }
+    }
+};
+
+const CHOICE_HEIGHT = 32;
+
+/// A list that opens from the element around it. Returns the item chosen.
+fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const Item, selected: ?usize, s: *Choices) ?usize {
+    if (items.len == 0) s.open = false;
+    if (!s.open) return null;
+    const sheet = comptime sheet: {
+        var p = sheet_look;
+        p.role = if (menu_role) .menu else .listbox;
+        p.padding = .{ .uniform = 4 };
+        p.popup = .{ .match_width = true };
+        break :sheet p;
+    };
+    const item_look = comptime look: {
+        var p = pressable;
+        p.role = if (menu_role) .menuitem else .option;
+        p.height = .{ .number = CHOICE_HEIGHT };
+        p.min_height = null;
+        p.gap = 8;
+        p.padding = .{ .axis = .{ 0, 10 } };
+        p.background = tint(.item);
+        break :look p;
+    };
+    const node = ui.begin("choices", .scroll, sheet);
+    defer ui.end();
+    node.props.name = name;
+    var chosen: ?usize = null;
+    const height: f64 = @max(0, ui.size(node)[1] - 8);
+    const limit = @as(f64, @floatFromInt(items.len * CHOICE_HEIGHT)) - height;
+
+    const last = items.len - 1;
+    s.at = @min(s.at, last);
+    const before = s.at;
+    if (!s.entered) s.step(items, s.at, 1);
+    if (ui.pressed(node, "ArrowDown")) s.step(items, s.at + 1, 1);
+    if (ui.pressed(node, "ArrowUp")) s.step(items, s.at + last, last);
+    if (ui.pressed(node, "Home")) s.step(items, 0, 1);
+    if (ui.pressed(node, "End")) s.step(items, last, last);
+    if (ui.typed(node)) |letter| for (1..items.len + 1) |i| {
+        const to = (s.at + i) % items.len;
+        if (items[to].disabled or !std.ascii.startsWithIgnoreCase(items[to].label, letter)) continue;
+        s.at = to;
+        break;
+    };
+    const moved = s.at != before or !s.entered;
+    var inside = false;
+    if (moved and height > 0) {
+        const top: f64 = @floatFromInt(s.at * CHOICE_HEIGHT);
+        s.offset = std.math.clamp(s.offset, @max(0, top + CHOICE_HEIGHT - height), top);
+    }
+    for (items, 0..) |item, i| {
+        const option = ui.begin(i, .box, item_look);
+        defer ui.end();
+        const on = states(.{ .selected = selected == i, .disabled = item.disabled });
+        option.props.name = item.label;
+        option.props.action = item.action;
+        option.props.states = on;
+        option.props.tab_index = if (i == s.at) 0 else -1;
+        if (item.icon) |kind| icon(ui, kind, 16, tint(.item_text), on);
+        caption(ui, item.label, tint(.item_text), on);
+        if (moved and i == s.at) ui.focus(option);
+        if (ui.clicked(option)) chosen = i;
+        inside = inside or ui.focused(option);
+    }
+    s.entered = height > 0;
+    _ = ui.scrolled(node, &s.offset, limit);
+    s.offset = std.math.clamp(s.offset, 0, @max(0, limit));
+    node.props.scroll_top = @floatCast(s.offset);
+    // The Tab key went on to something else.
+    const left = !moved and !inside and ui.host.focus_after == null and ui.host.viewer.core.focus_node != null and ui.host.viewer.core.modality == .keyboard;
+    if (chosen != null or ui.dismissed(node) or left) {
+        s.* = .{};
+        ui.refresh();
+    }
+    return chosen;
+}
+
+pub const Select = struct {
+    name: []const u8,
+    labels: []const []const u8,
+    selected: ?usize,
+    placeholder: []const u8 = "",
+    disabled: bool = false,
+};
+
+/// One choice out of many. It shows the one chosen, and the others in a list
+/// that opens. Returns the new choice.
+pub fn select(ui: *Ui, key: anytype, o: Select) ?usize {
+    const look = comptime look: {
+        var p = field_look;
+        p.role = .combobox;
+        p.direction = .row;
+        p.@"align" = .center;
+        p.gap = 6;
+        p.interactive = .clickable;
+        break :look p;
+    };
+    const node = ui.begin(key, .box, look);
+    defer ui.end();
+    const s = ui.state("choices", Choices, .{});
+    const at = if (o.selected) |i| (if (i < o.labels.len) i else null) else null;
+    if (ui.clicked(node)) s.toggle(at orelse 0);
+    if (!s.open and ui.focused(node)) {
+        if (ui.pressed(node, "ArrowDown") or ui.pressed(node, "ArrowUp")) s.toggle(at orelse 0);
+    }
+    const on = states(.{ .expanded = s.open, .disabled = o.disabled });
+    node.props.name = o.name;
+    node.props.value = if (at) |i| o.labels[i] else "";
+    node.props.states = on;
+    const shown = ui.add(null, .text, .{ .flex = 1, .text_overflow = .ellipsis, .color = tint(.field_text) });
+    shown.props.content = if (at) |i| o.labels[i] else o.placeholder;
+    shown.props.states = on;
+    icon(ui, .chevron_down, 16, tint(.field_text), on);
+    if (!s.open) return null;
+    const items = ui.arena.alloc(Item, o.labels.len) catch |err| {
+        ui.fail(err);
+        return null;
+    };
+    for (items, o.labels) |*item, label| item.* = .{ .label = label };
+    const chosen = choices(ui, false, o.name, items, at, s) orelse return null;
+    return if (chosen != at) chosen else null;
+}
+
+/// A button that opens a list of commands. Returns the one chosen.
+pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
+    const node = openButton(ui, key, o);
+    defer ui.end();
+    const s = ui.state("choices", Choices, .{});
+    if (ui.clicked(node)) s.toggle(0);
+    if (s.open) node.props.states = states(.{ .expanded = true, .selected = o.selected, .disabled = o.disabled });
+    return choices(ui, true, o.label, items, null, s);
+}
+
+/// Open a window over the page, which takes no input until this closes. Put
+/// anything in it, then close it with `ui.end()`:
+///
+///     const box = widgets.dialog(ui, "rename", "Rename wall", 360);
+///     defer ui.end();
+///     ...
+///     if (ui.dismissed(box)) app.renaming = false;
+pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
+    const node = ui.begin(key, .box, comptime look: {
+        var p = sheet_look;
+        p.role = .dialog;
+        p.padding = .{ .uniform = 20 };
+        p.gap = 14;
+        p.border_radius = 12;
+        p.enter = .{ .opacity = 0, .scale = 0.97 };
+        p.popup = .{ .side = .window, .modal = true, .backdrop = .{ .literal = "#00000066" } };
+        break :look p;
+    });
+    node.props.name = title;
+    ui.look(node).width = .{ .number = width };
+    _ = heading(ui, title);
+    return node;
+}
+
+/// Explain an element while the pointer rests on it, or the keyboard is there.
+/// Call it after the element is closed.
+pub fn tooltip(ui: *Ui, node: *Node, content: []const u8) void {
+    const Rest = struct { since: ?f64 = null };
+    if (node.props.description == null) node.props.description = content;
+    ui.group(node.id);
+    defer ui.endGroup();
+    const rest = ui.state("tooltip", Rest, .{});
+    const core = &ui.host.viewer.core;
+    const keyboard = ui.focused(node) and core.modality == .keyboard;
+    if (!keyboard and (!ui.hovered(node) or core.pressed_node != null)) {
+        rest.since = null;
+        return;
+    }
+    if (ui.time()) |now| if (!keyboard) {
+        const since = rest.since orelse now;
+        rest.since = since;
+        if (now - since < 500) return ui.wake(500 - (now - since));
+    };
+    const box = ui.begin("tip", .box, comptime look: {
+        var p = sheet_look;
+        p.role = .tooltip;
+        p.padding = .{ .axis = .{ 5, 9 } };
+        p.max_width = 280;
+        p.popup = .{ .side = .above, .@"align" = .center, .passive = true };
+        break :look p;
+    });
+    defer ui.end();
+    box.props.name = content;
+    ui.extra(box).popup.?.anchor = node.id;
+    _ = text(ui, content);
 }
 
 pub const List = struct {

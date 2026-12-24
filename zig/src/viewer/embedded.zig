@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
 const tree_mod = @import("../core/tree.zig");
 const layout = @import("layout.zig");
+const popups = @import("popup.zig");
 const controls = @import("../source/controls.zig");
 const core_mod = @import("viewer_core.zig");
 const interaction = @import("interaction.zig");
@@ -15,6 +16,7 @@ const TextStack = @import("text_stack.zig").TextStack;
 const scene = @import("gpu/scene.zig");
 const instances = @import("gpu/instances.zig");
 const Atlas = @import("gpu/atlas.zig").Atlas;
+const Animator = @import("gpu/animator.zig").Animator;
 const Rect = types.ComputedLayout;
 
 /// Counts in a pair of contiguous streams, one entry per paint layer.
@@ -65,6 +67,8 @@ fn ignore(_: ?*anyopaque, _: core_mod.OutMessage) void {}
 pub const Viewer = struct {
     core: core_mod.ViewerCore,
     atlas: Atlas,
+    /// Give it the time before each frame to animate. See `Animator`.
+    animator: Animator,
 
     pub fn init(a: Allocator) !Viewer {
         var core = try core_mod.ViewerCore.init(a, ignore, null);
@@ -73,7 +77,7 @@ pub const Viewer = struct {
         defer scratch.deinit();
         const c = controls.Controls{ .arena = scratch.allocator() };
         for (try c.styles()) |d| if (!try core.handleDefine(d.slot, d.value)) return error.InvalidStyle;
-        return .{ .core = core, .atlas = try Atlas.build(a, 1024) };
+        return .{ .core = core, .atlas = try Atlas.build(a, 1024), .animator = .{ .allocator = a } };
     }
 
     pub fn setDark(self: *Viewer, dark: bool) !void {
@@ -83,6 +87,7 @@ pub const Viewer = struct {
     }
 
     pub fn deinit(self: *Viewer) void {
+        self.animator.deinit();
         self.atlas.deinit();
         self.core.deinit();
     }
@@ -106,7 +111,10 @@ pub const Frame = struct {
     size: Rect,
     tree: types.RenderTree,
     stack: ?*const TextStack,
-    roots: std.ArrayList(?*types.RenderNode) = .empty,
+    layers: std.ArrayList(interaction.Layer) = .empty,
+    /// False if it is known that no element is a popup.
+    popups: bool = true,
+    /// The root of the modal layer that has all input.
     scope: ?u32 = null,
     issues: std.ArrayList(@import("constraints.zig").Issue) = .empty,
 
@@ -123,13 +131,45 @@ pub const Frame = struct {
         if (modal) self.scope = root.id;
     }
 
-    /// Lay out a finished tree whose elements are already in the index.
+    /// Lay out a finished tree whose elements are already in the index. Then
+    /// do the same for the popups in it, each in a layer of its own.
     pub fn arrange(self: *Frame, root: *types.RenderNode, rect: Rect) !void {
+        const first = self.layers.items.len;
+        try self.layers.append(self.arena, .{ .root = root });
+        if (self.popups) try self.lift(root, first);
         var engine = layout.LayoutEngine.init(self.arena);
         engine.setTextStack(self.stack);
         _ = try engine.layoutAt(root, rect);
         try self.issues.appendSlice(self.arena, engine.issues.items);
-        try self.roots.append(self.arena, root);
+        for (self.layers.items[first + 1 ..]) |layer| {
+            const p = layer.root.extra.popup.?;
+            const anchor = (if (p.anchor) |id| self.tree.node_index.get(id) else null) orelse layer.owner.?;
+            const at = anchor.computed_layout orelse Rect{};
+            const free = popups.area(self.size);
+            var size = try engine.sizeOf(layer.root, free.width, free.height);
+            if (p.match_width) size[0] = @min(free.width, @max(size[0], at.width));
+            _ = try engine.layoutAt(layer.root, popups.place(self.size, at, size, p));
+            try self.issues.appendSlice(self.arena, engine.issues.items);
+            if (p.modal) self.scope = layer.root.id;
+        }
+    }
+
+    /// Take the popups out of the tree, outer ones first.
+    fn lift(self: *Frame, node: *types.RenderNode, layer: usize) Allocator.Error!void {
+        var kept: usize = 0;
+        const all = node.children.items;
+        for (all) |child| {
+            var base = layer;
+            if (child.extra.popup != null) {
+                base = self.layers.items.len;
+                try self.layers.append(self.arena, .{ .root = child, .owner = node, .base = layer });
+            } else {
+                all[kept] = child;
+                kept += 1;
+            }
+            try self.lift(child, base);
+        }
+        node.children.shrinkRetainingCapacity(kept);
     }
 
     pub fn bounds(self: *const Frame, id: u32) ?Rect {
@@ -138,13 +178,14 @@ pub const Frame = struct {
     }
 
     pub fn router(self: *const Frame, now_ms: i64) interaction.Router {
-        return .{ .tree = &self.tree, .core = &self.viewer.core, .stack = self.stack, .now_ms = now_ms, .scope = self.scope, .layers = self.roots.items };
+        return .{ .tree = &self.tree, .core = &self.viewer.core, .stack = self.stack, .now_ms = now_ms, .scope = self.scope, .layers = self.layers.items };
     }
 
     pub fn snapshot(self: *const Frame) !Snapshot {
         const core = &self.viewer.core;
         var items: std.ArrayList(semantics.Item) = .empty;
-        for (self.roots.items) |root| try items.appendSlice(self.arena, try semantics.collect(self.arena, root));
+        const router_now = self.router(0);
+        for (self.layers.items, 0..) |layer, i| try semantics.collect(self.arena, layer.root, !router_now.reachable(i), &items);
         var state: Snapshot = .{
             .nodes = items.items,
             .focus = core.focus_node,
@@ -167,7 +208,9 @@ pub const Frame = struct {
         if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScale;
         const a = self.arena;
         const atlas = &self.viewer.atlas;
-        const result = try scene.buildLayers(a, &self.viewer.core, self.roots.items, atlas, self.stack, scale, self.size);
+        const roots = try a.alloc(?*types.RenderNode, self.layers.items.len);
+        for (roots, self.layers.items) |*root, layer| root.* = layer.root;
+        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index });
         const counts = result.counts();
         const rects = try a.alloc(instances.RectInstance, counts.rects);
         const glyphs = try a.alloc(instances.GlyphInstance, counts.glyphs);
@@ -250,7 +293,7 @@ test "elements outside the window are skipped, and nothing visible is" {
         f.size.y = random.random().float(f32) * 9000 - 500;
         try f.router(0).focus(10 + random.random().uintLessThan(u32, 200), true);
         const some = try f.drawList(1);
-        const all = try scene.buildLayers(c.arena, &v.core, f.roots.items, &v.atlas, null, 1, .{ .x = -1e6, .y = -1e6, .width = 2e6, .height = 2e6 });
+        const all = try scene.buildLayers(c.arena, &v.core, &.{f.tree.root}, &v.atlas, null, 1, .{ .x = -1e6, .y = -1e6, .width = 2e6, .height = 2e6 }, null);
         var kept: usize = 0;
         const list = some.rects[0..some.rect_count];
         for (all.layers.items[0].rects.items) |r| {

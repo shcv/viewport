@@ -34,6 +34,22 @@ pub struct Input {
     dx: f32,
     dy: f32,
     zoom: f32,
+    time: f64,
+    less_motion: u32,
+}
+
+/// Milliseconds from some starting point, never zero.
+#[cfg(not(target_arch = "wasm32"))]
+fn now() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000. + 1.
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance)]
+    fn now() -> f64;
 }
 
 #[repr(C)]
@@ -50,6 +66,8 @@ pub(crate) struct CApp {
     user: *mut c_void,
     view: View,
     pub(crate) state: String,
+    /// The user prefers less motion.
+    pub(crate) less_motion: bool,
 }
 
 impl CApp {
@@ -60,7 +78,7 @@ impl CApp {
         let (w,h) = gfx.size;
         if !scale.is_finite() || scale <= 0. { return Err("invalid display scale".into()); }
         let view = View { width: w as f32 / scale, height: h as f32 / scale, scale };
-        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new() };
+        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new(), less_motion: false };
         app.device.painter = painter;
         app.event(Event::new("layout"))?;
         Ok(app)
@@ -78,6 +96,7 @@ impl CApp {
         let input = Input {
             kind: e.kind.into(), text: e.text.into(), x: e.x, y: e.y,
             target: e.target, modifiers: e.modifiers, a: e.a, b: e.b, dx: e.dx, dy: e.dy, zoom: e.zoom,
+            time: now(), less_motion: self.less_motion.into(),
         };
         let mut frame = std::mem::MaybeUninit::<Frame>::uninit();
         // SAFETY: callback and user context remain valid for the entire

@@ -66,6 +66,7 @@ impl BrowserApp {
     pub fn dispatch(&mut self, kind: &str, text: &str, target: u32, x: f32, y: f32, modifiers: u32, a: u32, b: u32, dx: f32, dy: f32, zoom: f32) -> Result<bool,String> {
         self.app.event(Event { kind, text, target, x, y, modifiers, a, b, dx, dy, zoom })
     }
+    pub fn set_less_motion(&mut self, yes: bool) { self.app.less_motion = yes; }
     pub fn state(&self) -> String { self.app.state.clone() }
     pub fn backend(&self) -> String { format!("{:?} {}", self.app.device.gfx.info.backend, self.app.device.gfx.info.name) }
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(),String> { self.app.resize_view(width, height, scale) }

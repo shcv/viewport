@@ -14,14 +14,13 @@
 // cannot disagree on *how* something resolves — only on where the result
 // goes.
 //
-// Painter's-algorithm layering: everything lands in one `Layer` today,
+// Painter's-algorithm layering: a tree lands in one `Layer`,
 // drawn rects-then-glyphs (GPUI's shadows→rects→glyphs→icons→images type
 // order, minus the primitive kinds Viewport doesn't have yet). That's only
 // safe because Viewport's layout is flex-only — siblings never overlap —
 // so "all rects, then all glyphs, in tree order" paints identically to
-// interleaving them per node the way `paintNode` does. A future absolute/
-// overlay positioning feature would need multiple `Layer`s (one per
-// stacking context) to keep that guarantee.
+// interleaving them per node the way `paintNode` does. Popups can overlap
+// the rest, so each has a `Layer`, as has each element that is leaving.
 //
 // Clipping matches `Framebuffer`'s clip-rect stack (`raster.zig`) exactly:
 // scroll regions and wrapped text push an intersected clip rect; each
@@ -49,6 +48,9 @@ const RGBA = raster.RGBA;
 const ViewerCore = viewer_core_mod.ViewerCore;
 const Ctx = paint.Ctx;
 const Atlas = atlas_mod.Atlas;
+const animator_mod = @import("animator.zig");
+const Animator = animator_mod.Animator;
+const Picture = animator_mod.Picture;
 
 pub const Color = struct {
     r: u8 = 0,
@@ -70,6 +72,10 @@ pub const ClipRect = struct {
     y1: f32 = 1e30,
 
     pub const FULL: ClipRect = .{};
+
+    fn both(self: ClipRect, other: ClipRect) ClipRect {
+        return .{ .x0 = @max(self.x0, other.x0), .y0 = @max(self.y0, other.y0), .x1 = @min(self.x1, other.x1), .y1 = @min(self.y1, other.y1) };
+    }
 
     fn intersect(self: ClipRect, x: f32, y: f32, w: f32, h: f32) ClipRect {
         return .{
@@ -172,6 +178,39 @@ pub const Scene = struct {
     }
 };
 
+/// Moves, resizes and fades what an element and everything in it drew.
+const Mover = struct {
+    opacity: f32,
+    scale: f32,
+    x: f32,
+    y: f32,
+    clip: ClipRect,
+
+    fn init(pose: types.Pose, box: ComputedLayout, clip: ClipRect) Mover {
+        // On whole pixels, or text would blur and lines flicker.
+        const dx = @round(pose.x);
+        const dy = @round(pose.y);
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        return .{ .opacity = pose.opacity, .scale = pose.scale, .x = dx + cx * (1 - pose.scale), .y = dy + cy * (1 - pose.scale), .clip = clip };
+    }
+
+    fn apply(m: Mover, item: anytype) void {
+        item.color.a *= m.opacity;
+        item.x = item.x * m.scale + m.x;
+        item.y = item.y * m.scale + m.y;
+        item.w *= m.scale;
+        item.h *= m.scale;
+        const c = item.clip;
+        item.clip = m.clip.both(.{ .x0 = c.x0 * m.scale + m.x, .y0 = c.y0 * m.scale + m.y, .x1 = c.x1 * m.scale + m.x, .y1 = c.y1 * m.scale + m.y });
+        if (@TypeOf(item) == *RectPrimitive) {
+            item.corner_radius *= m.scale;
+            item.border_width *= m.scale;
+            item.blur *= m.scale;
+        }
+    }
+};
+
 /// For stacks when the node gives no size. The text engine uses the same.
 const DEFAULT_SIZE: f32 = 14;
 
@@ -195,6 +234,11 @@ const Builder = struct {
     embedded: bool = false,
     /// The window. Elements entirely outside it are not drawn.
     window: ClipRect = .FULL,
+    /// The window's own box, for backdrops.
+    screen: ComputedLayout = .{ .width = 1e6, .height = 1e6 },
+    animator: ?*Animator = null,
+    /// The nearest open element that is drawn again after it is gone.
+    inside: ?u32 = null,
 
     /// Whether any of a node's own drawing can show. Children may still show,
     /// because only scroll areas and surfaces clip them.
@@ -205,7 +249,97 @@ const Builder = struct {
         return !shown.intersect(rect.x - extra, rect.y - extra, rect.width + 2 * extra, rect.height + 2 * extra).empty();
     }
 
-    fn build(self: *Builder, node: *RenderNode, clip: ClipRect) !void {
+    const Error = Failure(buildText) || Failure(buildInput) || Failure(icons.draw);
+
+    fn Failure(comptime function: anytype) type {
+        return @typeInfo(@typeInfo(@TypeOf(function)).@"fn".return_type.?).error_union.error_set;
+    }
+
+    fn backdrop(self: *Builder, color: ?Color, opacity: f32) !void {
+        var c = color orelse return;
+        c.a *= opacity;
+        const s = self.screen;
+        try self.scene.pushRect(.{ .x = s.x, .y = s.y, .w = s.width, .h = s.height, .color = c, .clip = .FULL });
+    }
+
+    fn colorOf(self: *Builder, ref: ?types.ColorRef, states: []const []const u8) ?Color {
+        return .from(self.ctx.resolveColorRef(ref orelse return null, states) orelse return null);
+    }
+
+    fn build(self: *Builder, node: *RenderNode, clip: ClipRect) Error!void {
+        const look = node.look;
+        const cover = if (node.extra.popup) |p| self.colorOf(p.backdrop, &.{}) else null;
+        if (look.pose == null and look.transition == null and look.enter == null and look.exit == null) {
+            try self.backdrop(cover, 1);
+            return self.draw(node, clip, null);
+        }
+        const states = self.ctx.statesFor(node);
+        const target: animator_mod.Shown = .{
+            .pose = look.pose orelse .{},
+            .background = self.colorOf(look.background, states),
+            .border = if (look.border) |b| self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER) else null,
+        };
+        const shown = if (self.animator) |a| try a.show(node.id, look, target, self.inside) else target;
+        const kept = if (self.animator) |a| a.keep(node.id) else null;
+        const pose = animator_mod.finite(shown.pose);
+        try self.backdrop(cover, pose.opacity);
+        if (kept == null and std.meta.eql(pose, types.Pose{})) return self.draw(node, clip, &shown);
+
+        const box = node.computed_layout orelse return;
+        const layer = try self.scene.lastLayer();
+        const r = layer.rects.items.len;
+        const g = layer.glyphs.items.len;
+        const outer = .{ self.window, self.inside };
+        // It may come into view, or out of it, when it moves.
+        self.window = .FULL;
+        if (kept != null) self.inside = node.id;
+        try self.draw(node, .FULL, &shown);
+        self.window, self.inside = outer;
+        // Drawing may have moved the table of tracks, but not this picture.
+        if (kept != null) if (self.animator.?.keep(node.id)) |picture| {
+            const a = self.animator.?.allocator;
+            picture.rects.clearRetainingCapacity();
+            picture.glyphs.clearRetainingCapacity();
+            try picture.rects.appendSlice(a, layer.rects.items[r..]);
+            try picture.glyphs.appendSlice(a, layer.glyphs.items[g..]);
+            picture.clip = clip;
+            picture.box = box;
+            picture.backdrop = cover;
+        };
+        move(layer, r, g, .init(pose, box, clip));
+    }
+
+    fn move(layer: *Layer, r: usize, g: usize, m: Mover) void {
+        if (m.opacity <= 0 or m.scale <= 0) {
+            layer.rects.shrinkRetainingCapacity(r);
+            layer.glyphs.shrinkRetainingCapacity(g);
+            return;
+        }
+        for (layer.rects.items[r..]) |*item| m.apply(item);
+        for (layer.glyphs.items[g..]) |*item| m.apply(item);
+    }
+
+    /// Draw the elements that are gone but still leaving, over the others.
+    fn leave(self: *Builder) !void {
+        const a = self.animator orelse return;
+        var i: usize = 0;
+        while (a.leaving(&i)) |it| {
+            try self.scene.layers.append(self.scene.allocator, .{});
+            try self.backdrop(it.picture.backdrop, it.pose.opacity);
+            const layer = try self.scene.lastLayer();
+            const r = layer.rects.items.len;
+            try layer.rects.appendSlice(self.scene.allocator, it.picture.rects.items);
+            for (it.picture.glyphs.items) |glyph| {
+                // Text sizes may have changed since, and with them the atlas.
+                const key = glyph.atlas_key orelse continue;
+                if (self.atlas.lookupUvFor(key) != null) try layer.glyphs.append(self.scene.allocator, glyph);
+            }
+            move(layer, r, 0, .init(it.pose, it.picture.box, it.picture.clip));
+        }
+    }
+
+    /// `shown` has the colors to use while they change.
+    fn draw(self: *Builder, node: *RenderNode, clip: ClipRect, shown: ?*const animator_mod.Shown) Error!void {
         const rect = node.computed_layout orelse return;
         if (rect.width <= 0 or rect.height <= 0) return;
         if (!self.visible(node, rect, clip)) {
@@ -228,24 +362,22 @@ const Builder = struct {
                 .clip = clip,
             });
         };
-        if (node.look.background) |ref| {
-            if (self.ctx.resolveColorRef(ref, states)) |bg| try self.scene.pushRect(.{
-                .x = rect.x,
-                .y = rect.y,
-                .w = rect.width,
-                .h = rect.height,
-                .color = Color.from(bg),
-                .corner_radius = radius,
-                .stroke_axis = node.stroke_axis,
-                .clip = clip,
-            });
-        }
+        if (if (shown) |s| s.background else self.colorOf(node.look.background, states)) |bg| try self.scene.pushRect(.{
+            .x = rect.x,
+            .y = rect.y,
+            .w = rect.width,
+            .h = rect.height,
+            .color = bg,
+            .corner_radius = radius,
+            .stroke_axis = node.stroke_axis,
+            .clip = clip,
+        });
         if (node.look.border) |b| {
-            const bc = if (b.color) |c| (self.ctx.resolveColorRef(c, states) orelse paint.FALLBACK_BORDER) else paint.FALLBACK_BORDER;
+            const bc = if (shown) |s| s.border orelse Color{ .a = 0 } else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
             if (b.even()) |width| {
-                if (width > 0) try self.pushStrokeRect(rect, width, Color.from(bc), clip, radius);
+                if (width > 0) try self.pushStrokeRect(rect, width, bc, clip, radius);
             } else for (b.lines(rect.x, rect.y, rect.width, rect.height)) |l| {
-                if (l[2] > 0 and l[3] > 0) try self.scene.pushRect(.{ .x = l[0], .y = l[1], .w = l[2], .h = l[3], .color = Color.from(bc), .clip = clip });
+                if (l[2] > 0 and l[3] > 0) try self.scene.pushRect(.{ .x = l[0], .y = l[1], .w = l[2], .h = l[3], .color = bc, .clip = clip });
             }
         }
 
@@ -524,27 +656,30 @@ pub fn buildSceneWithStack(allocator: Allocator, core: *ViewerCore, root: ?*Rend
 /// `scale` is target pixels per layout unit. The scene stays in layout units,
 /// but a stack's glyphs are drawn at the target's resolution.
 pub fn buildSceneScaled(allocator: Allocator, core: *ViewerCore, root: ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32) !Scene {
-    return buildLayers(allocator, core, &.{root}, atlas, text_stack, scale, null);
+    return buildLayers(allocator, core, &.{root}, atlas, text_stack, scale, null, null);
 }
 
 /// Emit each overlay after all preceding glyphs. Resolve UVs only once,
 /// after every layer has had a chance to grow the same atlas.
 /// `window` is set for an app that owns its window: elements outside it are
 /// skipped, and surfaces are left for the app to draw.
-pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout) !Scene {
+pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion) !Scene {
     try atlas.begin(if (text_stack) |stack| stack.font_context orelse stack.ptr else null);
-    return assemble(allocator, core, roots, atlas, text_stack, scale, window) catch |err| switch (err) {
+    return assemble(allocator, core, roots, atlas, text_stack, scale, window, motion) catch |err| switch (err) {
         error.AtlasFull => {
             // Repack just the live scene. In particular, continuous zoom and
             // user font changes cannot grow the texture without bound.
             try atlas.reset();
-            return assemble(allocator, core, roots, atlas, text_stack, scale, window);
+            return assemble(allocator, core, roots, atlas, text_stack, scale, window, motion);
         },
         else => return err,
     };
 }
 
-fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout) !Scene {
+/// What changes over time, for elements that are in `index`.
+pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode) };
+
+fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     var ctx = Ctx{ .arena = arena_state.allocator(), .core = core, .text_stack = text_stack };
@@ -554,12 +689,23 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
     errdefer scene.deinit();
 
     var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack, .scale = scale, .embedded = window != null };
-    if (window) |w| builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
+    if (window) |w| {
+        builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
+        builder.screen = w;
+    }
+    if (motion) |m| {
+        builder.animator = m.animator;
+        m.animator.begin();
+    }
     for (roots) |root| {
         if (root) |r| {
             try scene.layers.append(allocator, .{});
             try builder.build(r, ClipRect.FULL);
         }
+    }
+    if (motion) |m| {
+        m.animator.sweep(m.index);
+        try builder.leave();
     }
     for (scene.layers.items) |*layer| {
         for (layer.glyphs.items) |*g| {

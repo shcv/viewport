@@ -135,7 +135,11 @@
       {"id": 30, "name": "widthText", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 31, "name": "heightText", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 32, "name": "fit", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true},
-      {"id": 33, "name": "cursor", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true}
+      {"id": 33, "name": "cursor", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true},
+      {"id": 34, "name": "pose", "kind": {"type": "message", "message": "Pose", "length_encoding": "varint"}, "optional": true},
+      {"id": 35, "name": "transition", "kind": {"type": "message", "message": "Transition", "length_encoding": "varint"}, "optional": true},
+      {"id": 36, "name": "enter", "kind": {"type": "message", "message": "Pose", "length_encoding": "varint"}, "optional": true},
+      {"id": 37, "name": "exit", "kind": {"type": "message", "message": "Pose", "length_encoding": "varint"}, "optional": true}
     ]},
     {"name": "Own", "unknown_policy": "skip", "doc": "What belongs to one element.", "fields": [
       {"id": 1, "name": "content", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
@@ -165,7 +169,8 @@
       {"id": 25, "name": "textAlt", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 26, "name": "extent", "kind": {"type": "message", "message": "Extent", "length_encoding": "varint"}, "optional": true},
       {"id": 27, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
-      {"id": 28, "name": "style", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true}
+      {"id": 28, "name": "style", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
+      {"id": 29, "name": "popup", "kind": {"type": "message", "message": "Popup", "length_encoding": "varint"}, "optional": true}
     ]},
     {"name": "Border", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "width", "bind_type": 10, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "optional": true},
@@ -227,6 +232,30 @@
       {"id": 3, "name": "x", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": false},
       {"id": 4, "name": "y", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": false}
     ]},
+    {"name": "Pose", "unknown_policy": "skip", "doc": "How an element is drawn, compared to where layout put it.", "fields": [
+      {"id": 1, "name": "opacity", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true, "doc": "1 if absent."},
+      {"id": 2, "name": "x", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
+      {"id": 3, "name": "y", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
+      {"id": 4, "name": "scale", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true, "doc": "1 if absent."}
+    ]},
+    {"name": "Transition", "unknown_policy": "skip", "doc": "In milliseconds.", "fields": [
+      {"id": 1, "name": "duration", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": false},
+      {"id": 2, "name": "delay", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
+      {"id": 3, "name": "easing", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Out if absent."}
+    ]},
+    {"name": "Popup", "unknown_policy": "skip", "doc": "Shows an element in a layer of its own.", "fields": [
+      {"id": 1, "name": "side", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Below if absent."},
+      {"id": 2, "name": "align", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Start if absent."},
+      {"id": 3, "name": "gap", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true, "doc": "4 if absent."},
+      {"id": 4, "name": "anchor", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "The element it is declared in if absent."},
+      {"id": 5, "name": "x", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
+      {"id": 6, "name": "y", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
+      {"id": 7, "name": "matchWidth", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true},
+      {"id": 8, "name": "modal", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true},
+      {"id": 9, "name": "passive", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true},
+      {"id": 10, "name": "backdrop", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
+      {"id": 11, "name": "backdropSlot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true}
+    ]},
     {"name": "Change", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "target", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
       {"id": 2, "name": "look", "kind": {"type": "message", "message": "Look", "length_encoding": "varint"}, "optional": true},
@@ -249,13 +278,16 @@
       "ColumnType": {"width": 1, "signed": false, "open": true, "variants": {"string": 0, "uint64": 1, "int64": 2, "float64": 3, "bool": 4, "timestamp": 5}},
       "Cursor": {"width": 1, "signed": false, "open": true, "variants": {"default": 0, "pointer": 1, "text": 2, "crosshair": 3, "grab": 4, "grabbing": 5, "move": 6, "ew-resize": 7, "ns-resize": 8, "nwse-resize": 9, "nesw-resize": 10, "not-allowed": 11, "wait": 12, "none": 13}},
       "Direction": {"width": 1, "signed": false, "open": true, "variants": {"row": 0, "column": 1}},
+      "Easing": {"width": 1, "signed": false, "open": true, "variants": {"out": 0, "in-out": 1, "linear": 2}},
       "Fit": {"width": 1, "signed": false, "open": true, "variants": {"contain": 0, "cover": 1, "fill": 2}},
       "Icon": {"width": 1, "signed": false, "open": true, "variants": {"check": 0, "chevron-down": 1, "chevron-right": 2, "plus": 3, "minus": 4, "undo": 5, "redo": 6, "save": 7, "fit": 8, "plan": 9, "cube": 10, "split": 11, "close": 12, "grid": 13, "home": 14, "arrow-left": 15, "arrow-right": 16, "settings": 17, "menu": 18, "edit": 19, "folder": 20, "typography": 21}},
       "InputMode": {"width": 1, "signed": false, "open": true, "variants": {"text": 0, "decimal": 1, "numeric": 2, "tel": 3, "search": 4, "email": 5, "url": 6}},
       "Interactive": {"width": 1, "signed": false, "open": true, "variants": {"clickable": 0, "focusable": 1}},
       "Justify": {"width": 1, "signed": false, "open": true, "variants": {"start": 0, "end": 1, "center": 2, "between": 3, "around": 4, "evenly": 5}},
       "NodeType": {"width": 1, "signed": false, "open": true, "variants": {"box": 0, "text": 1, "scroll": 2, "input": 3, "image": 4, "canvas": 5, "separator": 6}},
-      "Role": {"width": 1, "signed": false, "open": true, "variants": {"button": 0, "textbox": 1, "checkbox": 2, "radio": 3, "combobox": 4, "listbox": 5, "option": 6, "tab": 7, "tablist": 8, "group": 9, "heading": 10, "img": 11, "dialog": 12, "status": 13, "slider": 14, "separator": 15, "menu": 16, "menuitem": 17, "grid": 18, "rowgroup": 19, "row": 20, "columnheader": 21, "rowheader": 22, "gridcell": 23, "tree": 24, "treeitem": 25, "list": 26, "listitem": 27}},
+      "PopupAlign": {"width": 1, "signed": false, "open": true, "variants": {"start": 0, "center": 1, "end": 2}},
+      "PopupSide": {"width": 1, "signed": false, "open": true, "variants": {"below": 0, "above": 1, "right": 2, "left": 3, "window": 4}},
+      "Role": {"width": 1, "signed": false, "open": true, "variants": {"button": 0, "textbox": 1, "checkbox": 2, "radio": 3, "combobox": 4, "listbox": 5, "option": 6, "tab": 7, "tablist": 8, "group": 9, "heading": 10, "img": 11, "dialog": 12, "status": 13, "slider": 14, "separator": 15, "menu": 16, "menuitem": 17, "grid": 18, "rowgroup": 19, "row": 20, "columnheader": 21, "rowheader": 22, "gridcell": 23, "tree": 24, "treeitem": 25, "list": 26, "listitem": 27, "tooltip": 28}},
       "SizeUnit": {"width": 1, "signed": false, "open": true, "variants": {"px": 0, "cell": 1}},
       "Sort": {"width": 1, "signed": false, "open": true, "variants": {"ascending": 0, "descending": 1}},
       "TextAlign": {"width": 1, "signed": false, "open": true, "variants": {"left": 0, "center": 1, "right": 2}},
@@ -271,6 +303,7 @@
       {"message": "Look", "name": "heightKind", "required": false, "fields": [13, 31]},
       {"message": "Look", "name": "widthKind", "required": false, "fields": [12, 30]},
       {"message": "Own", "name": "pictureKind", "required": false, "fields": [7, 8]},
+      {"message": "Popup", "name": "backdropKind", "required": false, "fields": [10, 11]},
       {"message": "Rule", "name": "source", "required": true, "fields": [3, 4, 5, 6]},
       {"message": "Run", "name": "colorKind", "required": false, "fields": [2, 3]},
       {"message": "Shadow", "name": "colorKind", "required": false, "fields": [4, 5]},
@@ -294,10 +327,13 @@
       {"message": "Own", "field_id": 6, "enum": "Interactive"},
       {"message": "Own", "field_id": 7, "enum": "Icon"},
       {"message": "Own", "field_id": 18, "enum": "InputMode"},
+      {"message": "Popup", "field_id": 1, "enum": "PopupSide"},
+      {"message": "Popup", "field_id": 2, "enum": "PopupAlign"},
       {"message": "Rule", "field_id": 1, "enum": "Axis"},
       {"message": "Rule", "field_id": 2, "enum": "Bound"},
       {"message": "Run", "field_id": 6, "enum": "TextDecoration"},
-      {"message": "Subscription", "field_id": 4, "enum": "Coalesce"}
+      {"message": "Subscription", "field_id": 4, "enum": "Coalesce"},
+      {"message": "Transition", "field_id": 3, "enum": "Easing"}
     ]
   }
 }

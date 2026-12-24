@@ -33,11 +33,19 @@ pub const View = struct {
     width: f32,
     height: f32,
     stack: ?*const TextStack = null,
+    /// The time in milliseconds, from any starting point. Without it nothing
+    /// animates, and all changes show at once.
+    time: ?f64 = null,
+    /// The user prefers less motion.
+    still: bool = false,
 };
 
 pub const Event = union(enum) {
     /// Build again, for example after a resize or new app data.
     none,
+    /// Time has passed (see `Host.wait`). Components run only if one of them
+    /// asked to. Otherwise the frame on screen is to be drawn again.
+    frame,
     input: interaction.Event,
     /// Move the scroll area under the pointer by this much, x then y.
     scroll: [2]f32,
@@ -66,6 +74,10 @@ const Input = struct {
     scroll: [2]f32 = .{ 0, 0 },
     /// Everything under the pointer, for `scrolled`.
     under: []const u32 = &.{},
+    /// Popups that the pointer was pressed away from.
+    away: []const u32 = &.{},
+    /// The popup that Escape closes.
+    top: ?u32 = null,
 };
 
 pub const Ui = struct {
@@ -80,6 +92,8 @@ pub const Ui = struct {
     pending: std.ArrayList(*Node) = .empty,
     input: Input = .{},
     used: bool = false,
+    /// Some element may be a popup.
+    popups: bool = false,
     unkeyed: u32 = UNKEYED,
     /// The first problem. Building goes on with a spare element, so components
     /// need no error handling, and `Host.next` reports it.
@@ -130,6 +144,7 @@ pub const Ui = struct {
 
     /// The same for its rare properties.
     pub fn extra(ui: *Ui, node: *Node) *types.Extra {
+        ui.popups = true;
         return node.editExtra() catch |err| {
             ui.fail(err);
             ui.spare_extra = .{};
@@ -164,6 +179,7 @@ pub const Ui = struct {
     /// The same, but leave it open for more elements.
     pub fn beginWith(ui: *Ui, key: anytype, tree: types.VNode) *Node {
         const node = ui.beginFrom(key, tree.node_type, template(.{}));
+        ui.popups = ui.popups or tree.props.popup != null;
         node.merge(&tree.props) catch |err| ui.fail(err);
         for (tree.children) |child| _ = ui.put(null, child);
         return node;
@@ -222,6 +238,78 @@ pub const Ui = struct {
         offset.* = to;
         ui.input.under = &.{};
         return ui.take(true);
+    }
+
+    /// The user wants this popup closed: they pressed somewhere else, or Escape
+    /// while no control inside used it. Stop building it then.
+    ///
+    ///     if (ui.clicked(button)) open = !open;
+    ///     if (open) {
+    ///         const menu = ui.begin("menu", .box, .{ .popup = .{} });
+    ///         defer ui.end();
+    ///         ...
+    ///         if (ui.dismissed(menu)) open = false;
+    ///     }
+    pub fn dismissed(ui: *Ui, popup: *const Node) bool {
+        if (std.mem.indexOfScalar(u32, ui.input.away, popup.id) != null) return ui.take(true);
+        const name = ui.input.key orelse return false;
+        if (ui.input.top != popup.id or !std.ascii.eqlIgnoreCase(name, "Escape")) return false;
+        ui.input.key = null;
+        return ui.take(true);
+    }
+
+    /// The pointer is over this element, and not over something inside it that
+    /// takes input itself.
+    pub fn hovered(ui: *const Ui, node: *const Node) bool {
+        return ui.host.viewer.core.hover_node == node.id;
+    }
+
+    /// The character just typed, if no control used it and the focus was on
+    /// this element or inside it.
+    pub fn typed(ui: *Ui, node: *const Node) ?[]const u8 {
+        const name = ui.input.key orelse return null;
+        if (ui.input.modifiers & ~@as(u32, types.Modifiers.shift) != 0 or (std.unicode.utf8CountCodepoints(name) catch 0) != 1) return null;
+        return if (ui.pressed(node, name)) name else null;
+    }
+
+    /// The focus is on this element or inside it, not counting popups.
+    pub fn holdsFocus(ui: *const Ui, node: *const Node) bool {
+        return interaction.inScope(node, ui.host.viewer.core.focus_node orelse return false);
+    }
+
+    // ── Time ──────────────────────────────────────────────────────────
+
+    /// The time in milliseconds, or null if the host gives none.
+    pub fn time(ui: *const Ui) ?f64 {
+        return ui.host.view.time;
+    }
+
+    /// Build again after this many milliseconds, if nothing else happens first.
+    pub fn wake(ui: *Ui, after: f64) void {
+        const at = (ui.time() orelse return) + @max(0, after);
+        ui.host.due = @min(ui.host.due orelse at, at);
+    }
+
+    /// A number that moves to `target` over time, such as the height of a
+    /// section that opens. Everything is built again for each step, so prefer
+    /// the `transition` of an element for its colors and pose.
+    pub fn animate(ui: *Ui, name: anytype, target: f32, how: types.Transition) f32 {
+        const Move = struct { from: f32, to: f32, start: f64 };
+        const move = ui.state(name, Move, .{ .from = target, .to = target, .start = 0 });
+        const now = ui.time() orelse {
+            move.* = .{ .from = target, .to = target, .start = 0 };
+            return target;
+        };
+        if (ui.host.view.still) move.from = target;
+        const old = how.easing.at(how.progress(now - move.start));
+        const value = if (move.from == move.to) move.to else move.from + (move.to - move.from) * old;
+        if (move.to != target) move.* = .{ .from = if (ui.host.view.still) target else value, .to = target, .start = now };
+        if (move.from == move.to or how.progress(now - move.start) >= 1) {
+            move.from = move.to;
+            return target;
+        }
+        ui.wake(0);
+        return value;
     }
 
     /// The width and height of a keyed element, or zeros while unknown. This
@@ -333,6 +421,7 @@ pub const Ui = struct {
         } else ui.unkeyed += 1;
         const node = try ui.arena.create(Node);
         node.* = .{ .id = id, .node_type = kind, .props = from.own, .look = from.look, .extra = from.extra, .children = .empty, .computed_layout = null, .allocator = ui.arena };
+        if (from.extra.popup != null) ui.popups = true;
         try ui.index.put(id, node);
         try ui.pending.append(ui.arena, node);
         return node;
@@ -397,11 +486,18 @@ pub const Host = struct {
     /// The build now on screen.
     shown: u64 = 0,
     focus_after: ?u32 = null,
+    /// The popups on screen, and what had the focus when each opened.
+    opened: std.ArrayList(struct { id: u32, before: ?u32 }) = .empty,
     /// Sizes that components asked for.
     sizes: std.AutoHashMapUnmanaged(u32, struct { value: [2]f32, pass: u64 = 0 }) = .empty,
     pointer: [2]f32 = .{ -1, -1 },
+    /// When a component wants to be built again.
+    due: ?f64 = null,
+    /// The frame on screen is drawn again as it is, so do not add to what is
+    /// on its surfaces.
+    replayed: bool = false,
     ui: Ui = undefined,
-    view: View = undefined,
+    view: View = .{ .width = 0, .height = 0 },
     phase: enum { idle, ready, first, again, settle } = .idle,
 
     pub fn init(allocator: Allocator) !Host {
@@ -417,16 +513,22 @@ pub const Host = struct {
         while (it.next()) |e| if (e.state) |s| self.allocator.free(s);
         self.known.deinit(self.allocator);
         self.sizes.deinit(self.allocator);
+        self.opened.deinit(self.allocator);
         for (&self.arenas) |*a| a.deinit();
         self.viewer.deinit();
     }
 
     /// Give an event to the frame on screen and get ready to build the next.
     pub fn begin(self: *Host, view: View, event: Event) !void {
+        const same = view.width == self.view.width and view.height == self.view.height and view.stack == self.view.stack;
         self.phase = .idle;
         self.view = view;
+        self.viewer.animator.now = view.time;
+        self.viewer.animator.still = view.still;
         self.focus_after = null;
         self.handled = false;
+        self.replayed = event == .frame and self.frame != null and same and (self.due == null or (view.time orelse 0) < self.due.?);
+        if (self.replayed) return;
         const input: Input = if (self.frame) |*f| try self.dispatch(f, event) else .{};
         self.ui.input = input;
         self.phase = .ready;
@@ -437,29 +539,46 @@ pub const Host = struct {
         const core = &self.viewer.core;
         var in: Input = .{};
         switch (event) {
-            .none => return in,
+            .none, .frame => return in,
             .scroll => |by| {
                 in.scroll = by;
                 const x, const y = self.pointer;
                 var under: std.ArrayList(u32) = .empty;
-                try beneath(f.arena, f.tree.root, x, y, &under);
+                if (f.router(0).layerAt(x, y)) |i| try beneath(f.arena, f.layers.items[i].root, x, y, &under);
                 in.under = under.items;
             },
             .action => |name| {
-                const node = if (f.scope) |id| f.tree.node_index.get(id) else f.tree.root;
-                if (named(node, name)) |n| in.result = .{ .handled = true, .activated = n.id };
+                const router = f.router(0);
+                var i = f.layers.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (!router.reachable(i)) continue;
+                    if (named(f.layers.items[i].root, name)) |n| {
+                        in.result = .{ .handled = true, .activated = n.id };
+                        break;
+                    }
+                }
             },
             .input => |e| {
                 if (e == .input) switch (e.input.kind) {
                     .pointer_down, .pointer_move, .pointer_up => self.pointer = .{ e.input.x orelse -1, e.input.y orelse -1 },
                     else => {},
                 };
-                in.result = try f.router(0).dispatch(e);
+                const router = f.router(0);
+                in.top = router.top();
+                if (in.top != null and e == .input and (e.input.kind == .pointer_down or e.input.kind == .click)) {
+                    const point: ?[2]f32 = if (e.input.target == null) .{ e.input.x orelse -1, e.input.y orelse -1 } else null;
+                    const at = if (point) |p| router.layerAt(p[0], p[1]) else router.layerOf(e.input.target.?);
+                    var ids: std.ArrayList(u32) = .empty;
+                    for (f.layers.items, 0..) |layer, i| if (router.away(i, at, point)) try ids.append(f.arena, layer.root.id);
+                    in.away = ids.items;
+                }
+                in.result = try router.dispatch(e);
                 if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
                     in.key = e.input.key_name;
                     in.modifiers = core.modifiers;
                     var path: std.ArrayList(u32) = .empty;
-                    if (core.focus_node) |id| _ = try trace(f.arena, f.tree.root, id, &path);
+                    if (core.focus_node) |id| try around(f.arena, f, id, &path);
                     in.path = path.items;
                 }
             },
@@ -467,6 +586,14 @@ pub const Host = struct {
         if (in.result.edited) |id| in.value = f.tree.node_index.get(id).?.props.value orelse "";
         self.handled = in.result.handled;
         return in;
+    }
+
+    /// How many milliseconds from now to send `Event.frame`, or null if nothing
+    /// changes by itself. Zero means with the next refresh of the screen. Ask
+    /// after `Frame.drawList`.
+    pub fn wait(self: *const Host) ?f64 {
+        if (self.viewer.animator.busy) return 0;
+        return @max(0, (self.due orelse return null) - (self.view.time orelse return null));
     }
 
     /// The `Ui` to build with, or null once the frame is ready.
@@ -496,6 +623,7 @@ pub const Host = struct {
         const expected = if (self.frame) |f| f.tree.node_index.count() else 0;
         if (phase == .first) self.sweep();
         self.pass += 1;
+        self.due = null;
         const ui = &self.ui;
         ui.* = .{ .arena = a, .host = self, .index = .init(a), .root = undefined, .input = ui.input };
         try ui.index.ensureTotalCapacity(expected + 16);
@@ -512,6 +640,7 @@ pub const Host = struct {
         var f = self.viewer.begin(self.ui.arena, self.view.stack, self.view.width, self.view.height);
         f.tree.root = self.ui.root;
         f.tree.node_index = self.ui.index;
+        f.popups = self.ui.popups;
         try f.arrange(self.ui.root, f.size);
         var same = true;
         var it = self.sizes.iterator();
@@ -539,12 +668,40 @@ pub const Host = struct {
         if (self.phase != .idle or self.frame == null) return error.NotReady;
         const f = &self.frame.?;
         const router = f.router(0);
+        const core = &self.viewer.core;
+        const before = core.focus_node;
+        // Closing a popup that had the focus gives it back.
+        var restore: ?u32 = null;
+        var i = self.opened.items.len;
+        while (i > 0) {
+            i -= 1;
+            const old = self.opened.items[i];
+            for (f.layers.items) |layer| {
+                if (layer.owner != null and layer.root.id == old.id) break;
+            } else {
+                restore = old.before;
+                _ = self.opened.orderedRemove(i);
+            }
+        }
+        if (before != null and f.tree.node_index.contains(before.?)) restore = null;
         try router.reconcile();
-        if (self.focus_after) |id| {
+        if (restore) |id| if (f.tree.node_index.contains(id)) try router.focus(id, core.modality == .keyboard);
+        for (f.layers.items) |layer| {
+            const popup = layer.root.extra.popup orelse continue;
+            if (popup.passive) continue;
+            for (self.opened.items) |old| {
+                if (old.id == layer.root.id) break;
+            } else {
+                try self.opened.append(self.allocator, .{ .id = layer.root.id, .before = restore orelse before });
+                if (popup.modal) try router.enter(layer.root.id);
+            }
+        }
+        // The element may have been built only in the first of two runs.
+        if (self.focus_after) |id| if (f.tree.node_index.contains(id)) {
             self.focus_after = null;
             try router.focus(id, self.viewer.core.modality == .keyboard);
             if (self.viewer.core.editorFor(id)) |ed| ed.selectAll();
-        }
+        };
         return f;
     }
 
@@ -563,7 +720,9 @@ pub const Host = struct {
         while (it.next()) |e| {
             if (e.value_ptr.pass >= self.shown) continue;
             if (e.value_ptr.state) |s| self.allocator.free(s);
-            self.known.removeByPtr(e.key_ptr);
+            e.value_ptr.state = null;
+            // While it is still leaving the screen, it may come back.
+            if (!self.viewer.animator.tracks.contains(e.value_ptr.id)) self.known.removeByPtr(e.key_ptr);
         }
     }
 
@@ -592,6 +751,19 @@ fn beneath(a: Allocator, maybe: ?*Node, x: f32, y: f32, out: *std.ArrayList(u32)
     const over = x >= r.x and y >= r.y and x < r.x + r.width and y < r.y + r.height;
     if (over) try out.append(a, node.id) else if (node.node_type == .scroll) return;
     for (node.children.items) |child| try beneath(a, child, x, y, out);
+}
+
+/// The element and everything it is in. A popup is in the element it was
+/// declared in.
+fn around(a: Allocator, f: *const embedded.Frame, id: u32, out: *std.ArrayList(u32)) !void {
+    var at = id;
+    var i = f.router(0).layerOf(id) orelse return;
+    while (true) {
+        const layer = f.layers.items[i];
+        _ = try trace(a, layer.root, at, out);
+        at = (layer.owner orelse return).id;
+        i = layer.base;
+    }
 }
 
 fn trace(a: Allocator, maybe: ?*Node, id: u32, out: *std.ArrayList(u32)) !bool {

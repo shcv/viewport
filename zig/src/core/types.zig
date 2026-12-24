@@ -166,7 +166,7 @@ pub const ValueRange = struct {
 
 pub const InputMode = enum { text, decimal, numeric, tel, search, email, url };
 
-pub const Role = enum { button, textbox, checkbox, radio, combobox, listbox, option, tab, tablist, group, heading, img, dialog, status, slider, separator, menu, menuitem, grid, rowgroup, row, columnheader, rowheader, gridcell, tree, treeitem, list, listitem };
+pub const Role = enum { button, textbox, checkbox, radio, combobox, listbox, option, tab, tablist, group, heading, img, dialog, status, slider, separator, menu, menuitem, grid, rowgroup, row, columnheader, rowheader, gridcell, tree, treeitem, list, listitem, tooltip };
 
 /// Optional collection semantics. Indices and levels are one-based. Zero
 /// means unspecified. Counts include any rows outside a virtual window.
@@ -206,6 +206,73 @@ pub const Fit = enum { contain, cover, fill };
 /// starts in it. The scroll position counts from that part, so it stays exact
 /// in very long lists. Zero sizes are measured instead.
 pub const Extent = struct { width: f32 = 0, height: f32 = 0, x: f32 = 0, y: f32 = 0 };
+
+/// Shows an element in a layer of its own, over everything declared before it.
+/// It takes no space where it is declared, but keeps its place there for state,
+/// keys and the Tab order. viewer/popup.zig decides where it goes.
+pub const Popup = struct {
+    /// Which side of the anchor it opens on. It moves to the opposite side if
+    /// that has more room and it needs it. `window` centers it in the window.
+    side: enum { below, above, right, left, window } = .below,
+    /// Along that side.
+    @"align": enum { start, center, end } = .start,
+    gap: f32 = 4,
+    /// By default, the element it is declared in.
+    anchor: ?u32 = null,
+    /// A point to open at instead, from the top left of the anchor.
+    x: ?f32 = null,
+    y: ?f32 = null,
+    /// At least as wide as the anchor.
+    match_width: bool = false,
+    /// Only it and what is declared inside it take input.
+    modal: bool = false,
+    /// It takes no input itself, like a tooltip.
+    passive: bool = false,
+    /// Covers the window below it.
+    backdrop: ?ColorRef = null,
+};
+
+/// How an element is drawn, with everything inside it, compared to where layout
+/// put it. Layout and input ignore this.
+pub const Pose = struct {
+    opacity: f32 = 1,
+    x: f32 = 0,
+    y: f32 = 0,
+    /// Around its center.
+    scale: f32 = 1,
+};
+
+/// How long a change of an element's pose, background or border color takes, in
+/// milliseconds. Only for elements that a later frame can recognize: those
+/// with a key, or an ID below 2^30.
+pub const Transition = struct {
+    duration: f32 = 150,
+    delay: f32 = 0,
+    easing: Easing = .out,
+
+    /// How much of it is done, from 0 to 1, this long after it began.
+    pub fn progress(how: Transition, passed: f64) f32 {
+        if (!(how.duration > 0)) return 1;
+        const delay = if (std.math.isFinite(how.delay)) how.delay else 0;
+        return @floatCast(std.math.clamp((passed - delay) / how.duration, 0, 1));
+    }
+
+    pub const Easing = enum {
+        /// Fast at first.
+        out,
+        in_out,
+        linear,
+
+        pub fn at(e: Easing, t: f32) f32 {
+            const u = 1 - t;
+            return switch (e) {
+                .linear => t,
+                .out => 1 - u * u * u,
+                .in_out => if (t < 0.5) 4 * t * t * t else 1 - 4 * u * u * u,
+            };
+        }
+    };
+};
 
 /// Names as in CSS.
 pub const Cursor = enum { default, pointer, text, crosshair, grab, grabbing, move, ew_resize, ns_resize, nwse_resize, nesw_resize, not_allowed, wait, none,
@@ -369,6 +436,12 @@ pub const NodeProps = struct {
     border_radius: ?f32 = null,
     background: ?ColorRef = null,
     shadow: ?ShadowStyle = null,
+    pose: ?Pose = null,
+    transition: ?Transition = null,
+    /// The pose it starts from when it first appears, and the one it leaves in
+    /// after it is gone. Both take the time of `transition`.
+    enter: ?Pose = null,
+    exit: ?Pose = null,
 
     // Sizing
     width: ?Dimension = null,
@@ -410,6 +483,7 @@ pub const NodeProps = struct {
     extent: ?Extent = null,
     /// The slot of a data schema. Rows sent for it belong to this area's text.
     schema: ?u32 = null,
+    popup: ?Popup = null,
 
     // Input
     input_mode: ?InputMode = null,
@@ -472,7 +546,8 @@ pub const Look = Part(&.{
     "border",        "border_radius", "background", "shadow",     "width",      "height",
     "flex",          "min_width",     "min_height", "max_width",  "max_height", "face",
     "size",          "weight",        "color",      "decoration", "text_align", "text_overflow",
-    "min_text_size", "line_height",   "italic",     "fit",        "cursor",
+    "min_text_size", "line_height",   "italic",     "fit",        "cursor",     "pose",
+    "transition",    "enter",         "exit",
 });
 
 /// What belongs to one element.
@@ -485,7 +560,7 @@ pub const Own = Part(&.{
 
 /// What few elements have. Takes space only in those that do.
 pub const Extra = Part(&.{
-    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "unknown_props",
+    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "popup", "unknown_props",
 });
 
 pub const no_look: Look = .{};

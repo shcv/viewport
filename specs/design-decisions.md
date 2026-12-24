@@ -1257,7 +1257,6 @@ Which interactive behaviors should be viewer-built-ins vs app-level?
 Current built-ins: clickable, focusable, input (text editing).
 
 Open questions:
-- Dropdown/select behavior: enough demand for a built-in?
 - Drag-and-drop: probably not in the initial stable release. But
   **declarative drag** is now the named candidate (2026-07-06, from the
   scaling analysis): app marks a node draggable with constraints
@@ -1272,7 +1271,9 @@ Open questions:
   coarse rate for virtualization/LOD. This is what keeps Miro-class apps
   on the tree (tri-consumption intact) instead of the canvas escape hatch.
   See `specs/research/input-scaling.org`.
-- Tooltips/popovers: viewer-rendered or app-rendered?
+
+Settled 2026-12-24: selects, menus, dialogs and tooltips are app components made of the `popup` property. The viewer
+places the layer, isolates input and animates (protocol.md §4.5 and §4.6, app-framework.md §13).
 
 ### Layout engine selection
 

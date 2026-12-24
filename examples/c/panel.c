@@ -16,7 +16,7 @@
 typedef struct {
     VpUi *ui;
     char *title;
-    int bars, show, selected;
+    int bars, show, selected, about;
     /* From the last frame, for the check below. */
     uint32_t field, add, reset, slider, chart;
 } Panel;
@@ -78,6 +78,13 @@ static const char *build(Panel *app) {
         app->bars = 3;
         app->selected = 0;
     }
+    vp_tooltip(ui, app->reset, "Back to three bars");
+    static const char *const more[] = { "Fewest bars", "Most bars", "About" };
+    switch (vp_menu(ui, "more", "More", more, COUNT(more))) {
+        case 0: app->bars = 1; break;
+        case 1: app->bars = 12; break;
+        case 2: app->about = 1; break;
+    }
     vp_close(ui);
 
     vp_open(ui, NULL, &(VpNode){ .kind = VP_ROW, .flags = VP_CENTER, .gap = 12 });
@@ -108,6 +115,16 @@ static const char *build(Panel *app) {
     }
     vp_list_close(ui, &list);
     vp_close(ui);
+    if (app->about) {
+        uint32_t box = vp_dialog(ui, "about", "About this chart", 300);
+        vp_add(ui, NULL, &(VpNode){ .kind = VP_TEXT, .label = "An example of the C interface. The bars show made-up numbers." });
+        vp_open(ui, NULL, &(VpNode){ .kind = VP_ROW });
+        vp_add(ui, NULL, &(VpNode){ .kind = VP_ROW, .flex = 1 });
+        if (vp_button(ui, "close", "Close")) app->about = 0;
+        vp_close(ui);
+        if (vp_dismissed(ui, box)) app->about = 0;
+        vp_close(ui);
+    }
     app->chart = vp_add(ui, "chart", &(VpNode){ .kind = VP_SURFACE, .label = "Chart", .description = app->title, .flex = 1 });
     vp_close(ui);
     vp_close(ui);
@@ -279,6 +296,73 @@ static int check_looks(const VpTextTable *table) {
     return 0;
 }
 
+static const char *find(const VpFrame *frame, const char *text) {
+    size_t n = strlen(text);
+    for (size_t i = 0; i + n <= frame->state.len; ++i)
+        if (!memcmp(frame->state.ptr + i, text, n)) return (const char *)frame->state.ptr + i;
+    return NULL;
+}
+
+/* An app's own popup, in time, down to pixels. */
+static int check_popups(const VpTextTable *table) {
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    VpDevice *device = vp_device_new(400, 300, VP_AUTO);
+    uint8_t *pixels = (uint8_t *)malloc(400 * 300 * 4);
+    CHECK(ui && device && pixels);
+    int open = 0, builds = 0;
+    size_t material = 1;
+    static const char *const materials[] = {"Wood", "Brick", "Stone"};
+    uint32_t button = 0, card = 0;
+    VpRect box = {0};
+    struct { VpEvent event; int open, builds; int red; } steps[] = {
+        /* red: 0 no, 1 partly, 2 fully, at the middle of the card. */
+        {{.kind = BYTES("layout"), .time = 1000}, 0, 1, 0},
+        {{.kind = BYTES("action"), .text = BYTES("open"), .time = 1000}, 1, 2, 0},
+        {{.kind = BYTES("frame"), .time = 1050}, 1, 0, 1},
+        {{.kind = BYTES("frame"), .time = 1200}, 1, 0, 2},
+        {{.kind = BYTES("key"), .text = BYTES("Escape"), .time = 1300}, 0, 2, 2},
+        {{.kind = BYTES("frame"), .time = 1350}, 0, 0, 1},
+        {{.kind = BYTES("frame"), .time = 1500}, 0, 0, 0},
+    };
+    for (size_t i = 0; i < COUNT(steps); ++i) {
+        builds = 0;
+        CHECK(!vp_begin(ui, &steps[i].event, 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            ++builds;
+            button = vp_add(ui, "open", &(VpNode){.kind = VP_BUTTON, .label = "Open", .action = "open", .width = 90});
+            if (vp_clicked(ui, button)) open = 1;
+            material = vp_select(ui, "material", "Material", materials, 3, material);
+            if (!open) continue;
+            card = vp_open(ui, "card", &(VpNode){.kind = VP_COLUMN, .label = "Card", .width = 120, .height = 60, .background = "#ff0000",
+                .popup = &(VpPopup){.side = VP_RIGHT, .anchor = button},
+                .motion = &(VpMotion){.enter = {.fade = 1}, .exit = {.fade = 1}, .duration = 100}});
+            vp_close(ui);
+            if (vp_dismissed(ui, card)) open = 0;
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(open == steps[i].open && builds == steps[i].builds);
+        CHECK(!vp_device_render(device, &frame.scene) && !vp_device_read(device, pixels, 400 * 300 * 4));
+        CHECK(!vp_ui_bounds(ui, button, &box));
+        const uint8_t *p = pixels + (400 * (size_t)(box.y + 30) + (size_t)(box.x + box.width + 64)) * 4;
+        int red = p[0] == 255 && p[1] == 0 ? 2 : p[0] > p[1] + 20 ? 1 : 0;
+        CHECK(red == steps[i].red);
+        /* It asks for frames only while something moves. */
+        int still = red == 0 && i != 1;
+        still |= i == 3;
+        CHECK((find(&frame, "\"wake\":null") != NULL) == still);
+        if (open) {
+            CHECK(!vp_ui_bounds(ui, card, &box) && box.width == 120 && box.height == 60);
+            CHECK(find(&frame, "\"popup\":true"));
+        }
+    }
+    CHECK(material == 1);
+    free(pixels);
+    vp_device_free(device);
+    vp_ui_free(ui);
+    return 0;
+}
+
 /* Drive the same callback without a window manager. */
 static int check_panel(Panel *app) {
     VpView view = {640, 400, 1};
@@ -340,7 +424,7 @@ static int check_panel(Panel *app) {
     CHECK(!vp_device_resize(device, 320, 200));
     CHECK(vp_device_resize(device, 0, 0) < 0);
     vp_device_free(device);
-    puts("PASS  C components, layout, text, input, modal layer, GPU draw and RGBA readback");
+    puts("PASS  C components, popups, animation, layout, text, input, modal layer, GPU draw and RGBA readback");
     return 0;
 }
 
@@ -359,6 +443,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
         if (!status) status = check_looks(&table);
+        if (!status) status = check_popups(&table);
         if (!status) status = check_panel(app);
     } else {
         VpWindow options = {.title = "Viewport C example", .width = 640, .height = 400};

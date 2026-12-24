@@ -33,6 +33,10 @@ pub(super) struct Item {
     range: Option<Range>,
     collection: Option<Collection>,
     activatable: bool,
+    /// Kept from the user by a modal popup, with everything inside it.
+    inert: bool,
+    /// Covers what comes before it.
+    pub(super) popup: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -211,13 +215,9 @@ impl Item {
     }
 
     fn included(&self, ui: &Snapshot) -> bool {
-        let Some(scope) = ui.scope else { return true };
         let mut n = self;
-        loop {
-            if n.id == scope { return true; }
-            let Some(parent) = n.parent.and_then(|id| ui.item(id)) else { return false };
-            n = parent;
-        }
+        while let Some(parent) = n.parent.and_then(|id| ui.item(id)) { n = parent; }
+        !n.inert
     }
 
     fn clickable(&self) -> bool {
@@ -235,7 +235,7 @@ impl Snapshot {
         for item in self.nodes.iter().filter(|n| n.included(self)) {
             let id = node(item.id);
             if self.focus == Some(item.id) { focus = id; }
-            if item.parent.is_none() || self.scope == Some(item.id) { root.push_child(id); }
+            if item.parent.is_none() { root.push_child(id); }
             let mut n = Node::new(item.role());
             for child in self.nodes.iter().filter(|c| c.parent == Some(item.id)) {
                 n.push_child(node(child.id));

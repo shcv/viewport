@@ -32,12 +32,14 @@ const LOOK_FLAGS: u32 = c.VP_BOLD | c.VP_ITALIC | c.VP_WRAP_ROW;
 /// The fields of a `VpNode` that decide its look.
 const Style = struct {
     from: ?*const Look,
-    bits: [6]u32,
-    numbers: [21]f32,
+    bits: [8]u32,
+    /// Those of the motion come last, and may be negative.
+    numbers: [21 + 14]f32,
     colors: [4]?[]const u8,
 
     fn of(n: *const c.VpNode, node_type: ?vp.types.NodeType, from: ?*const Look) Style {
         const simple = node_type != null;
+        const m: c.VpMotion = if (n.motion != null) n.motion[0] else std.mem.zeroes(c.VpMotion);
         return .{
             .from = from,
             .bits = .{
@@ -47,10 +49,16 @@ const Style = struct {
                 @intFromBool(simple and n.parent == 0),
                 n.weight,
                 n.cursor,
+                @intFromBool(n.motion != null),
+                m.easing,
             },
-            .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur },
+            .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur } ++ parts(m.pose) ++ parts(m.enter) ++ parts(m.exit) ++ .{ m.duration, m.delay },
             .colors = .{ text(n.foreground), text(n.background), text(n.border), text(n.shadow) },
         };
+    }
+
+    fn parts(p: c.VpPose) [4]f32 {
+        return .{ p.fade, p.x, p.y, p.scale };
     }
 
     fn text(ptr: [*c]const u8) ?[]const u8 {
@@ -101,6 +109,11 @@ const App = struct {
     fn fail(self: *App, err: anyerror) i32 {
         self.last = @errorName(err);
         return -1;
+    }
+
+    /// Whether what the app draws on its surfaces is still there.
+    fn drawn(self: *const App) bool {
+        return self.components and self.host.replayed;
     }
 
     fn getFrame(self: *App) !*Frame {
@@ -275,6 +288,9 @@ const App = struct {
             c.VP_ROLE_TREEITEM => .treeitem,
             c.VP_ROLE_LIST => .list,
             c.VP_ROLE_LISTITEM => .listitem,
+            c.VP_ROLE_MENU => .menu,
+            c.VP_ROLE_MENUITEM => .menuitem,
+            c.VP_ROLE_TOOLTIP => .tooltip,
             else => return error.InvalidRole,
         };
         if (n.flags & c.VP_SECRET != 0) p.secret = true;
@@ -309,6 +325,24 @@ const App = struct {
         if (n.content_width != 0 or n.content_height != 0) {
             for ([_]f32{ n.content_width, n.content_height, n.content_x, n.content_y }) |v| if (!std.math.isFinite(v) or v < 0) return error.InvalidSize;
             p.extent = .{ .width = n.content_width, .height = n.content_height, .x = n.content_x, .y = n.content_y };
+        }
+        if (n.popup != null) {
+            const o = n.popup[0];
+            if (o.side > c.VP_WINDOW or o.@"align" > c.VP_END) return error.InvalidPopup;
+            for ([_]f32{ o.x, o.y, o.gap }) |v| if (!std.math.isFinite(v) or @abs(v) > 1e7) return error.InvalidSize;
+            const at = o.flags & c.VP_AT_POINT != 0;
+            p.popup = .{
+                .side = @enumFromInt(o.side),
+                .@"align" = @enumFromInt(o.@"align"),
+                .gap = o.gap + @as(f32, if (at) 0 else 4),
+                .anchor = if (o.anchor != 0) o.anchor else null,
+                .x = if (at) o.x else null,
+                .y = if (at) o.y else null,
+                .match_width = o.flags & c.VP_MATCH_WIDTH != 0,
+                .modal = o.flags & c.VP_MODAL != 0,
+                .passive = o.flags & c.VP_PASSIVE != 0,
+                .backdrop = try paintColor(a, o.backdrop),
+            };
         }
         if (n.rule_count != 0) {
             if (n.rules == null or n.rule_count > 65535) return error.InvalidRules;
@@ -355,7 +389,15 @@ const App = struct {
     fn style(a: Allocator, n: *const c.VpNode, p: anytype) !void {
         const numbers = Style.of(n, null, null).numbers;
         // A shadow may move up or left.
-        for (numbers, 0..) |v, i| if (!std.math.isFinite(v) or v > 1e7 or v < @as(f32, if (i == 18 or i == 19) -1e7 else 0)) return error.InvalidSize;
+        for (numbers, 0..) |v, i| if (!std.math.isFinite(v) or v > 1e7 or v < @as(f32, if (i == 18 or i == 19 or i > 20) -1e7 else 0)) return error.InvalidSize;
+        if (n.motion != null) {
+            const m = n.motion[0];
+            if (m.easing > c.VP_LINEAR) return error.InvalidEasing;
+            p.pose = pose(m.pose);
+            p.enter = pose(m.enter);
+            p.exit = pose(m.exit);
+            p.transition = .{ .duration = if (m.duration > 0) m.duration else 150, .delay = m.delay, .easing = @enumFromInt(m.easing) };
+        }
         if (n.flags & c.VP_BOLD != 0) p.weight = .bold;
         if (n.weight != 0) {
             if (n.weight < 100 or n.weight > 900) return error.InvalidWeight;
@@ -389,6 +431,11 @@ const App = struct {
         if (try paintColor(a, n.shadow)) |color| p.shadow = .{ .x = n.shadow_x, .y = n.shadow_y, .blur = n.shadow_blur, .color = color };
     }
 
+    fn pose(p: c.VpPose) ?vp.types.Pose {
+        if (std.meta.eql(p, std.mem.zeroes(c.VpPose))) return null;
+        return .{ .opacity = 1 - p.fade, .x = p.x, .y = p.y, .scale = if (p.scale == 0) 1 else p.scale };
+    }
+
     /// The look for `n`, shared with the frame's earlier elements that asked
     /// for the same one. `node_type` is null for a standard control, which
     /// starts from its own look.
@@ -411,7 +458,7 @@ const App = struct {
     fn dress(self: *App, a: Allocator, n: *const c.VpNode, node_type: ?vp.types.NodeType, node: *vp.types.RenderNode) !void {
         if (node_type) |t| try own(a, n, t, &node.props) else try adjust(a, n, &node.props);
         node.look = try self.look(a, n, node_type, node.look);
-        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0) try rare(a, n, try node.editExtra());
+        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0 or n.popup != null) try rare(a, n, try node.editExtra());
     }
 
     fn numberChildren(self: *App, children: []VNode) !void {
@@ -433,8 +480,10 @@ const App = struct {
         try f.router(0).reconcile();
         const snapshot = try f.snapshot();
         const cursor = f.router(0).cursor().name();
-        const state = try std.json.Stringify.valueAlloc(f.arena, .{ .ui = snapshot, .cursor = cursor, .issues = f.issues.items }, .{});
-        out.* = .{ .scene = try f.drawList(self.scale), .state = bytes(state) };
+        const scene = try f.drawList(self.scale);
+        const wake = if (self.components) self.host.wait() else null;
+        const state = try std.json.Stringify.valueAlloc(f.arena, .{ .ui = snapshot, .cursor = cursor, .wake = wake, .issues = f.issues.items }, .{});
+        out.* = .{ .scene = scene, .state = bytes(state) };
     }
 };
 
@@ -541,6 +590,7 @@ export fn vp_ui_bounds(app: *const App, id: u32, out: *c.VpRect) i32 {
 }
 
 export fn vp_ui_draw(app: *App, id: u32, box: c.VpRect, tint: [*c]const u8, label: [*c]const u8, size: f32) i32 {
+    if (app.drawn()) return 0;
     const frame = app.getFrame() catch |err| return app.fail(err);
     const area = vp.Surface.get(&frame.tree, id) orelse return app.fail(error.UnknownSurface);
     const rect = bounds(box) catch |err| return app.fail(err);
@@ -584,11 +634,13 @@ fn addObject(app: *App, id: u32, box: c.VpRect, n: *const c.VpNode) !void {
 }
 
 export fn vp_ui_object(app: *App, id: u32, box: c.VpRect, n: ?*const c.VpNode) i32 {
+    if (app.drawn()) return 0;
     addObject(app, id, box, n orelse return app.fail(error.InvalidNode)) catch |err| return app.fail(err);
     return 0;
 }
 
 export fn vp_ui_line(app: *App, id: u32, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, tint: [*c]const u8) i32 {
+    if (app.drawn()) return 0;
     const frame = app.getFrame() catch |err| return app.fail(err);
     const area = vp.Surface.get(&frame.tree, id) orelse return app.fail(error.UnknownSurface);
     const color = (paintColor(frame.arena, tint) catch |err| return app.fail(err)) orelse return app.fail(error.MissingColor);
@@ -601,7 +653,7 @@ export fn vp_ui_frame(app: *App, out: *Presentation) i32 {
     return 0;
 }
 
-const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture, inactive, action };
+const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture, inactive, action, frame };
 
 fn translate(app: *App, e: *const c.VpEvent) !vp.ui.Event {
     const kind = std.meta.stringToEnum(Kind, try slice(e.kind)) orelse return error.UnknownEvent;
@@ -612,6 +664,7 @@ fn translate(app: *App, e: *const c.VpEvent) !vp.ui.Event {
     const selection: vp.editor.Selection = .{ .anchor = e.a, .caret = e.b };
     const ev: vp.interaction.Event = switch (kind) {
         .layout, .gesture => return .none,
+        .frame => return .frame,
         .scroll => return .{ .scroll = .{ e.x, e.y } },
         .action => return .{ .action = text },
         .adjust => return .{ .input = .{ .adjust = .{ .id = e.target, .value = e.x } } },
@@ -668,7 +721,7 @@ fn translate(app: *App, e: *const c.VpEvent) !vp.ui.Event {
 fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
     const f = try app.getFrame();
     return switch (try translate(app, e)) {
-        .none => .{ .handled = std.mem.eql(u8, try slice(e.kind), "blink") },
+        .none, .frame => .{ .handled = std.mem.eql(u8, try slice(e.kind), "blink") },
         .input => |ev| try f.router(0).dispatch(ev),
         .scroll => .{},
         .action => error.UnknownEvent,
@@ -714,7 +767,14 @@ fn startBuild(app: *App, e: ?*const c.VpEvent, width: f32, height: f32, scale: f
     app.scale = scale;
     const ev: vp.ui.Event = if (e == null or app.host.frame == null) .none else try translate(app, e.?);
     try app.host.viewer.setDark(dark != 0);
-    try app.host.begin(.{ .width = width, .height = height, .stack = if (app.stack) |*s| s else null }, ev);
+    const time: ?f64 = if (e) |v| (if (v.time > 0 and std.math.isFinite(v.time)) v.time else null) else null;
+    try app.host.begin(.{
+        .width = width,
+        .height = height,
+        .stack = if (app.stack) |*s| s else null,
+        .time = time,
+        .still = if (e) |v| v.less_motion != 0 else false,
+    }, ev);
 }
 
 /// 1 while there is something to build, 0 once the frame is ready.
@@ -750,6 +810,7 @@ fn keyOf(ptr: [*c]const u8) ?[]const u8 {
 
 fn place(app: *App, key: [*c]const u8, n: ?*const c.VpNode, open: bool) u32 {
     const ui = build(app) orelse return 0;
+    if (n) |it| ui.popups = ui.popups or it.popup != null;
     var spec = (n orelse {
         ui.fail(error.InvalidNode);
         return 0;
@@ -837,6 +898,25 @@ export fn vp_focus(app: *App, id: u32) void {
     ui.focus(node);
 }
 
+export fn vp_hovered(app: *App, id: u32) i32 {
+    const ui, const node = nodeOf(app, id) orelse return 0;
+    return @intFromBool(ui.hovered(node));
+}
+
+export fn vp_dismissed(app: *App, id: u32) i32 {
+    const ui, const node = nodeOf(app, id) orelse return 0;
+    return @intFromBool(ui.dismissed(node));
+}
+
+export fn vp_wake(app: *App, after: f64) void {
+    if (build(app)) |ui| ui.wake(after);
+}
+
+export fn vp_animate(app: *App, key: [*c]const u8, target: f32, duration: f32) f32 {
+    const ui = build(app) orelse return target;
+    return ui.animate(keyOf(key), target, .{ .duration = duration });
+}
+
 export fn vp_state(app: *App, key: [*c]const u8, size: usize) ?*anyopaque {
     const ui = build(app) orelse return null;
     const m = ui.memory(keyOf(key), size, null) catch |err| {
@@ -852,12 +932,44 @@ export fn vp_object_id(app: *App, surface: u32, number_: u64) u32 {
 
 export fn vp_tabs(app: *App, key: [*c]const u8, name: [*c]const u8, labels: ?[*]const [*c]const u8, count: usize, selected: usize) usize {
     const ui = build(app) orelse return selected;
-    const list = ui.arena.alloc([]const u8, if (labels == null) 0 else count) catch |err| {
+    return widgets.tabs(ui, keyOf(key), str(ui, name), strings(ui, labels, count), selected) orelse selected;
+}
+
+fn strings(ui: *vp.ui.Ui, list: ?[*]const [*c]const u8, count: usize) []const []const u8 {
+    const out = ui.arena.alloc([]const u8, if (list == null) 0 else count) catch |err| {
         ui.fail(err);
-        return selected;
+        return &.{};
     };
-    for (list, 0..) |*l, i| l.* = str(ui, labels.?[i]);
-    return widgets.tabs(ui, keyOf(key), str(ui, name), list, selected) orelse selected;
+    for (out, 0..) |*s, i| s.* = str(ui, list.?[i]);
+    return out;
+}
+
+export fn vp_select(app: *App, key: [*c]const u8, name: [*c]const u8, labels: ?[*]const [*c]const u8, count: usize, selected: usize) usize {
+    const ui = build(app) orelse return selected;
+    return widgets.select(ui, keyOf(key), .{ .name = str(ui, name), .labels = strings(ui, labels, count), .selected = selected }) orelse selected;
+}
+
+export fn vp_menu(app: *App, key: [*c]const u8, label: [*c]const u8, items: ?[*]const [*c]const u8, count: usize) usize {
+    const ui = build(app) orelse return count;
+    const labels = strings(ui, items, count);
+    const list = ui.arena.alloc(widgets.Item, labels.len) catch |err| {
+        ui.fail(err);
+        return count;
+    };
+    for (list, labels) |*item, text| item.* = .{ .label = text };
+    return widgets.menu(ui, keyOf(key), .{ .label = str(ui, label) }, list) orelse count;
+}
+
+export fn vp_dialog(app: *App, key: [*c]const u8, title: [*c]const u8, width: f32) u32 {
+    const ui = build(app) orelse return 0;
+    if (!std.math.isFinite(width) or width < 0) ui.fail(error.InvalidSize);
+    return widgets.dialog(ui, keyOf(key), str(ui, title), width).id;
+}
+
+export fn vp_tooltip(app: *App, id: u32, text: [*c]const u8) void {
+    const ui = build(app) orelse return;
+    const node = ui.index.get(id) orelse return;
+    widgets.tooltip(ui, node, str(ui, text));
 }
 
 export fn vp_number(app: *App, key: [*c]const u8, name: [*c]const u8, value: f64, min: f64, max: f64, step: f64, decimals: u32) f64 {

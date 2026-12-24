@@ -20,12 +20,17 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
     canvas.remove();
     throw e;
   }
-  let snapshot, pending = 0, closed = false;
+  let snapshot, pending = 0, timer = 0, closed = false;
+  const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  const prefer = () => app.set_less_motion(calm.matches);
+  prefer();
+  calm.addEventListener("change", prefer);
   let scale = devicePixelRatio;
   const host = new ViewportHost(stage, {
     send, fail,
-    gesture: p => snapshot?.ui.nodes.some(({ surface, bounds: r }) => surface &&
-      p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height) ? "surface" : "panel",
+    // The last of these is on top.
+    gesture: p => snapshot?.ui.nodes.findLast(({ surface, popup, bounds: r }) => (surface || popup) &&
+      p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height)?.surface ? "surface" : "panel",
     wheel: () => {},
     scroll: y => send("scroll", { y }),
   });
@@ -35,12 +40,17 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
     if (closed) return;
     try {
       if (!app.draw()) pending = requestAnimationFrame(draw);
+      else if (snapshot.wake === 0) send("frame");
     } catch (e) { fail(e); }
   }
   function render() {
     snapshot = JSON.parse(app.state());
     host.render(snapshot.ui, snapshot.cursor);
     if (!pending) pending = requestAnimationFrame(draw);
+    clearTimeout(timer);
+    if (snapshot.wake > 0) timer = setTimeout(() => {
+      try { send("frame"); } catch (e) { fail(e); }
+    }, snapshot.wake);
   }
   function send(kind, { text = "", target = 0, x = 0, y = 0, modifiers = 0, a = 0, b = 0, dx = 0, dy = 0, zoom = 0 } = {}) {
     if (closed) return false;
@@ -68,6 +78,8 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
     observer.disconnect();
     window.removeEventListener("resize", resize);
     cancelAnimationFrame(pending);
+    clearTimeout(timer);
+    calm.removeEventListener("change", prefer);
     host.dispose();
     app.free();
     canvas.remove();

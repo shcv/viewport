@@ -307,7 +307,7 @@ elements hold callbacks, so the app must say what changed. Both do layout on the
 - *Lists.* `widgets.list` and `vp_list` build only the rows on screen, so a million rows cost the same as a hundred,
   about 0.12 ms. All rows have one height. The list needs two general primitives:
   - `ui.size(node)`: the size from the last layout. If the next layout gives another, the interface is built once
-    more, so no frame is shown with a wrong size. Popups can use this too.
+    more, so no frame is shown with a wrong size.
   - `ui.scrolled(node, ...)`: the innermost area under the pointer scrolls, and passes it on when at its end.
   When a focused row scrolls away, the list itself takes the focus, so that Tab and Page Down still work.
 
@@ -330,10 +330,40 @@ move the others; and one struct per kind of element, because any kind can have m
 
 **Not done:** keeping layout for unchanged subtrees between frames. Wait for a real screen that needs it.
 
-**State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field, list),
+**State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field, list,
+select, menu, dialog, tooltip), `zig/src/viewer/popup.zig` (placement), `zig/src/viewer/gpu/animator.zig`,
 `include/viewport.h` (C). `examples/c` uses it, with a control of its own.
 
+**Popups and time (adopted 2026-12-24).** The properties are in protocol.md §4.5 and §4.6. In components:
+
+```zig
+if (ui.clicked(button)) open = !open;
+if (open) {
+    const menu = ui.begin("menu", .box, .{ .popup = .{}, .enter = .{ .opacity = 0 }, .exit = .{ .opacity = 0 } });
+    defer ui.end();
+    // Anything.
+    if (ui.dismissed(menu)) open = false;
+}
+```
+
+- *A popup is a property, not a control.* Menus, selects, dialogs and tooltips are ordinary components in `widgets.zig`,
+  which an app can copy and change.
+- *The host gives the time* with each event and sends a "frame" event when the last frame asked for one (`wake` in the
+  state: zero for the next refresh, or a number of milliseconds). Nothing in the library has a timer, so an idle window
+  does nothing, and tests choose the time.
+- *Most animation frames do not run the app.* Colors, fading and poses change in the draw list of the same tree. Only
+  `ui.animate` and `ui.wake` build again, for sizes and delays.
+- *An element that leaves is a picture.* The viewer keeps what it drew last. The app has no closing state to manage.
+
+Rejected: free absolute positioning, because popups need rules for the edge of the window, not coordinates; popups as
+separate trees placed by the app (`vp_ui_overlay`, still there for the older interface), because the owner, focus and
+Escape were then the app's work; animation objects that the app starts and stops, because they can disagree with the
+data; and drawing a fading group to a texture first. Each shape fades by itself, so overlapping shapes in a fading
+element show through each other for a moment.
+
+Limits: desktop windows do not know the user's reduced-motion setting, only browsers do. There are no springs, and an
+element that changes its place in the layout jumps.
+
 **Not done, in order:**
-1. Primitives: general popups, animation, right-click, images and app-supplied icons. Shortcuts inside components,
-   dragging a scroll bar (they only show the position so far), and scrolling by touch on the desktop.
+1. Primitives: right-click, images and app-supplied icons. Shortcuts inside components, dragging a scroll bar (they only show the position so far), and scrolling by touch on the desktop.
 4. A markup layer in the style of QML, producing the same calls.

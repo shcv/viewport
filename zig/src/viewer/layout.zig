@@ -366,8 +366,29 @@ pub const LayoutEngine = struct {
         return self.layoutAt(root, .{ .width = width, .height = height });
     }
 
+    /// The size a layer would take by itself, at most `width` by `height`.
+    pub fn sizeOf(self: *LayoutEngine, root: *RenderNode, width: f32, height: f32) ![2]f32 {
+        var result = try self.prepare(root, .{ .width = width, .height = height });
+        result.deinit(self.allocator);
+        const size = try self.measure(root, width, height);
+        return .{ @min(width, @ceil(size.w)), @min(height, @ceil(size.h)) };
+    }
+
     /// Lay out an independent layer at a caller-selected origin.
     pub fn layoutAt(self: *LayoutEngine, root: *RenderNode, rect: ComputedLayout) !LayoutResult {
+        var result = try self.prepare(root, rect);
+        errdefer result.deinit(self.allocator);
+        for ([_]Axis{ .width, .height }, [_]f32{ rect.width, rect.height }) |axis, size| {
+            if (self.map(axis).get(root.id)) |range| {
+                if (range.min > size + 0.01) try self.issues.append(self.arena.allocator(), axis.shortage(root.id, range.min - size));
+            }
+        }
+        try self.arrange(root, rect.x, rect.y, rect.width, rect.height, &result);
+        return result;
+    }
+
+    /// Solve the size rules for a layer.
+    fn prepare(self: *LayoutEngine, root: *RenderNode, rect: ComputedLayout) !LayoutResult {
         _ = self.arena.reset(.retain_capacity);
         self.ranges = .empty;
         self.height_ranges = .empty;
@@ -400,12 +421,6 @@ pub const LayoutEngine = struct {
             try self.solve(&plan);
             forget(root);
         }
-        for ([_]Axis{ .width, .height }, [_]f32{ rect.width, rect.height }) |axis, size| {
-            if (self.map(axis).get(root.id)) |range| {
-                if (range.min > size + 0.01) try self.issues.append(a, axis.shortage(root.id, range.min - size));
-            }
-        }
-        try self.arrange(root, rect.x, rect.y, rect.width, rect.height, &result);
         return result;
     }
 

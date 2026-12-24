@@ -108,11 +108,17 @@ pub fn inScope(node: *const Node, id: u32) bool {
     return false;
 }
 
-fn tabOrder(a: std.mem.Allocator, node: *Node, out: *std.ArrayList(*Node)) !void {
-    if (disabled(node)) return;
-    if (focusable(node) and (node.props.tab_index orelse 0) >= 0) try out.append(a, node);
-    for (node.children.items) |child| try tabOrder(a, child, out);
-}
+/// One tree of elements, over the layers before it.
+pub const Layer = struct {
+    root: *Node,
+    /// The element a popup is declared in, and that element's layer.
+    owner: ?*Node = null,
+    base: usize = 0,
+
+    fn passive(self: Layer) bool {
+        return if (self.root.extra.popup) |p| p.passive else false;
+    }
+};
 
 fn earlier(_: void, x: *Node, y: *Node) bool {
     const a = x.props.tab_index orelse 0;
@@ -130,21 +136,82 @@ pub const Router = struct {
     /// Set this to the root of an open modal to trap focus inside it.
     scope: ?u32 = null,
 
-    /// In paint order. A non-modal overlay participates in traversal and
-    /// wins a hit over the underlying content. A modal isolates its subtree.
-    layers: []const ?*Node = &.{},
+    /// In paint order. A popup takes part in traversal and wins a hit over what
+    /// is below. A modal one isolates itself and the popups declared in it.
+    layers: []const Layer = &.{},
+
+    /// Without layers, the tree is the only one.
+    fn count(self: Router) usize {
+        return @max(1, self.layers.len);
+    }
+
+    /// A layer that takes input now, or null.
+    fn active(self: Router, i: usize) ?Layer {
+        if (self.layers.len == 0) return .{ .root = (if (self.scope) |id| self.tree.node_index.get(id) else self.tree.root) orelse return null };
+        const layer = self.layers[i];
+        return if (!layer.passive() and self.reachable(i)) layer else null;
+    }
+
+    /// Whether no modal popup keeps this layer from the user.
+    pub fn reachable(self: Router, i: usize) bool {
+        const scope = self.scope orelse return true;
+        var at = i;
+        while (self.layers[at].root.id != scope) at = if (self.layers[at].owner != null) self.layers[at].base else return false;
+        return true;
+    }
+
+    /// The layer that a point belongs to: the highest one that covers it. The
+    /// whole window belongs to the first.
+    pub fn layerAt(self: Router, x: f32, y: f32) ?usize {
+        var i = self.count();
+        while (i > 0) {
+            i -= 1;
+            const layer = self.active(i) orelse continue;
+            if (i == 0 or inside(layer.root.computed_layout orelse continue, x, y)) return i;
+        }
+        return null;
+    }
+
+    /// The layer that has the element.
+    pub fn layerOf(self: Router, id: u32) ?usize {
+        for (0..self.count()) |i| if (self.active(i)) |layer| {
+            if (inScope(layer.root, id)) return i;
+        };
+        return null;
+    }
+
+    /// Whether layer `i` is `outer`, or a popup from inside it.
+    fn within(self: Router, i: usize, outer: usize) bool {
+        var at = i;
+        while (at != outer) at = if (self.layers[at].owner != null) self.layers[at].base else return false;
+        return true;
+    }
+
+    /// Whether a press at a point, on layer `at`, is a press away from the popup
+    /// in layer `i`. The element it opened from has its own say.
+    pub fn away(self: Router, i: usize, at: ?usize, point: ?[2]f32) bool {
+        const layer = self.active(i) orelse return false;
+        const popup = layer.root.extra.popup orelse return false;
+        if (at) |n| if (self.within(n, i)) return false;
+        if (popup.side == .window or popup.modal or popup.x != null) return true;
+        const anchor = (if (popup.anchor) |id| self.tree.node_index.get(id) else layer.owner) orelse return true;
+        const p = point orelse return true;
+        return !inside(anchor.computed_layout orelse return true, p[0], p[1]);
+    }
+
+    /// The popup that Escape closes: the last one opened.
+    pub fn top(self: Router) ?u32 {
+        var i = self.layers.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.active(i)) |layer| if (layer.root.extra.popup != null) return layer.root.id;
+        }
+        return null;
+    }
 
     fn lookup(self: Router, id: ?u32) ?*Node {
         const node = self.tree.node_index.get(id orelse return null) orelse return null;
-        if (self.scope) |scope| {
-            const n = self.tree.node_index.get(scope) orelse return null;
-            return if (inScope(n, node.id)) node else null;
-        }
-        for (self.layers) |maybe| if (maybe) |n| {
-            if (inScope(n, node.id)) return node;
-        };
-        if (self.layers.len == 0 and inScope(self.tree.root orelse return null, node.id)) return node;
-        return null;
+        return if (self.layerOf(node.id) != null) node else null;
     }
 
     /// The pointer's shape where it is now. An element being dragged keeps
@@ -152,25 +219,13 @@ pub const Router = struct {
     pub fn cursor(self: Router) types.Cursor {
         if (self.lookup(self.core.pressed_node)) |n| return ownCursor(n) orelse .default;
         const x, const y = self.core.pointer orelse return .default;
-        if (self.scope) |id| return cursorAt(self.tree.node_index.get(id), x, y) orelse .default;
-        if (self.layers.len == 0) return cursorAt(self.tree.root, x, y) orelse .default;
-        var i = self.layers.len;
-        while (i > 0) {
-            i -= 1;
-            if (cursorAt(self.layers[i], x, y)) |c| return c;
-        }
-        return .default;
+        const layer = self.active(self.layerAt(x, y) orelse return .default).?;
+        return cursorAt(layer.root, x, y) orelse .default;
     }
 
     pub fn hit(self: Router, x: f32, y: f32) ?*Node {
-        if (self.scope) |id| return targetAt(self.tree.node_index.get(id), x, y);
-        if (self.layers.len == 0) return targetAt(self.tree.root, x, y);
-        var i = self.layers.len;
-        while (i > 0) {
-            i -= 1;
-            if (targetAt(self.layers[i], x, y)) |n| return n;
-        }
-        return null;
+        const layer = self.active(self.layerAt(x, y) orelse return null).?;
+        return targetAt(layer.root, x, y);
     }
 
     fn adjust(self: Router, id: u32, value: f32) Result {
@@ -242,26 +297,51 @@ pub const Router = struct {
         if (self.core.focus_node != null) try self.send(.{ .kind = .blur });
     }
 
+    /// A popup comes after what is in the element it is declared in.
+    fn tabOrder(self: Router, node: *Node, out: *std.ArrayList(*Node)) !void {
+        if (disabled(node)) return;
+        if (focusable(node) and (node.props.tab_index orelse 0) >= 0) try out.append(self.core.allocator, node);
+        for (node.children.items) |child| try self.tabOrder(child, out);
+        for (self.layers, 0..) |layer, i| if (layer.owner == node) {
+            if (self.active(i) != null) try self.tabOrder(layer.root, out);
+        };
+    }
+
+    /// What Tab visits, for the caller to free.
+    fn order(self: Router) !std.ArrayList(*Node) {
+        var out: std.ArrayList(*Node) = .empty;
+        errdefer out.deinit(self.core.allocator);
+        for (0..self.count()) |i| if (self.active(i)) |layer| {
+            // Popups are found from their owners, unless those take no input.
+            if (layer.owner == null or self.active(layer.base) == null) try self.tabOrder(layer.root, &out);
+        };
+        std.mem.sort(*Node, out.items, {}, earlier);
+        return out;
+    }
+
+    /// Put the focus on the first thing in a popup that just opened.
+    pub fn enter(self: Router, id: u32) !void {
+        const root = self.lookup(id) orelse return;
+        var all: std.ArrayList(*Node) = .empty;
+        defer all.deinit(self.core.allocator);
+        try self.tabOrder(root, &all);
+        std.mem.sort(*Node, all.items, {}, earlier);
+        try self.focus(if (all.items.len > 0) all.items[0].id else null, self.core.modality == .keyboard);
+    }
+
     pub fn tab(self: Router, backwards: bool) !void {
-        const a = self.core.allocator;
-        var order: std.ArrayList(*Node) = .empty;
-        defer order.deinit(a);
-        if (self.scope) |id| {
-            if (self.tree.node_index.get(id)) |n| try tabOrder(a, n, &order);
-        } else if (self.layers.len != 0) {
-            for (self.layers) |root| if (root) |n| try tabOrder(a, n, &order);
-        } else if (self.tree.root) |n| try tabOrder(a, n, &order);
-        const len = order.items.len;
+        var all = try self.order();
+        defer all.deinit(self.core.allocator);
+        const len = all.items.len;
         if (len == 0) return self.focus(null, true);
-        std.mem.sort(*Node, order.items, {}, earlier);
         var next: usize = if (backwards) len - 1 else 0;
-        for (order.items, 0..) |n, i| {
+        for (all.items, 0..) |n, i| {
             if (n.id == self.core.focus_node) {
                 next = (i + (if (backwards) len - 1 else @as(usize, 1))) % len;
                 break;
             }
         }
-        try self.focus(order.items[next].id, true);
+        try self.focus(all.items[next].id, true);
         if (self.core.editor) |*ed| ed.selectAll();
     }
 
@@ -337,7 +417,9 @@ pub const Router = struct {
                 if (hover != self.core.hover_node) try self.send(.{ .kind = .hover, .target = hover });
                 try self.send(ev);
                 const down = ev.kind == .pointer_down or ev.kind == .click;
-                if (down and (node == null or !(node.?.props.preserve_focus orelse false))) try self.focus(ev.target, false);
+                // Beside the controls of a modal popup, the focus stays in it.
+                const keep = if (node) |n| n.props.preserve_focus orelse false else self.scope != null;
+                if (down and !keep) try self.focus(ev.target, false);
                 if (self.lookup(if (down) ev.target else press)) |drag| {
                     if (drag.extra.range) |range| if (ev.x) |x| {
                         const bounds = drag.computed_layout orelse return handled;

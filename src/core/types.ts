@@ -201,6 +201,50 @@ export function isCompound(v: CellValue): v is CompoundValue {
 }
 
 /**
+ * How an element is drawn, with everything inside it, compared to where layout
+ * put it. Leave out what has its default.
+ */
+export interface Pose {
+  /** 1 by default. */
+  opacity?: number;
+  x?: number;
+  y?: number;
+  /** Around its center, 1 by default. */
+  scale?: number;
+}
+
+/** In milliseconds. */
+export interface Transition {
+  duration: number;
+  delay?: number;
+  /** 'out' by default: fast at first. */
+  easing?: 'out' | 'in-out' | 'linear';
+}
+
+/** See specs/protocol.md §4.6. Leave out what has its default. */
+export interface Popup {
+  /** 'below' by default. It flips if the other side has more room and it needs it. */
+  side?: 'below' | 'above' | 'right' | 'left' | 'window';
+  /** Along that side, 'start' by default. */
+  align?: 'start' | 'center' | 'end';
+  /** 4 by default. */
+  gap?: number;
+  /** By default, the element it is declared in. */
+  anchor?: number;
+  /** A point to open at instead, from the top left of the anchor. */
+  x?: number;
+  y?: number;
+  /** At least as wide as the anchor. */
+  matchWidth?: boolean;
+  /** Only it and what is declared inside it take input. */
+  modal?: boolean;
+  /** It takes no input itself, like a tooltip. */
+  passive?: boolean;
+  /** A color that covers the window below it. */
+  backdrop?: string | number;
+}
+
+/**
  * Union of all possible node properties. Which fields are relevant
  * depends on the node type. This keeps the type system simple while
  * allowing the protocol to carry any property.
@@ -221,6 +265,12 @@ export interface NodeProps {
   borderRadius?: number;
   background?: string | number;
   shadow?: ShadowStyle;
+  pose?: Pose;
+  transition?: Transition;
+  /** The pose it starts from when it first appears. */
+  enter?: Pose;
+  /** The pose it leaves in after it is gone. */
+  exit?: Pose;
 
   // Sizing
   width?: number | string;
@@ -267,6 +317,11 @@ export interface NodeProps {
    */
   extent?: { width: number; height: number; x: number; y: number };
   schema?: number; // slot ref for data schema (display hints for data rows)
+  /**
+   * Shows this element in a layer of its own. Viewers without layers show it
+   * where it is declared.
+   */
+  popup?: Popup;
 
   // Input
   value?: string;
