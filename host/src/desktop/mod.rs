@@ -25,7 +25,26 @@ pub trait Application {
     fn dispatch(&mut self, window: &Window, event: Event) -> Result<bool, String>;
     fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), String>;
     fn draw(&mut self) -> Result<bool, String>;
+    /// After `Waker::wake`. Take what another thread left for this one.
+    fn woken(&mut self, _window: &Window) -> Result<(), String> { Ok(()) }
     fn close_requested(&mut self, _window: &Window) -> bool { true }
+}
+
+/// Asks the window for attention from another thread.
+#[derive(Clone)]
+pub struct Waker(EventLoopProxy<Message>);
+
+impl Waker {
+    pub fn wake(&self) {
+        // The only error is that the window has closed.
+        let _ = self.0.send_event(Message::Wake);
+    }
+}
+
+enum Message { Access(AccessEvent), Wake }
+
+impl From<AccessEvent> for Message {
+    fn from(e: AccessEvent) -> Self { Self::Access(e) }
 }
 
 pub struct Options {
@@ -283,7 +302,7 @@ struct Runner<A, F> {
     options: Options,
     open: Option<F>,
     surface: Option<Surface<A>>,
-    proxy: EventLoopProxy<AccessEvent>,
+    proxy: EventLoopProxy<Message>,
     error: Option<String>,
 }
 
@@ -296,10 +315,10 @@ impl<A, F> Runner<A, F> {
     }
 }
 
-impl<A, F> ApplicationHandler<AccessEvent> for Runner<A, F>
+impl<A, F> ApplicationHandler<Message> for Runner<A, F>
 where
     A: Application,
-    F: FnOnce(Arc<Window>) -> Result<A, String>,
+    F: FnOnce(Arc<Window>, Waker) -> Result<A, String>,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let Some(open) = self.open.take() else { return; };
@@ -312,7 +331,7 @@ where
                 .with_visible(false);
             let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
             let adapter = Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
-            let app = open(window.clone())?;
+            let app = open(window.clone(), Waker(self.proxy.clone()))?;
             let scale = window.scale_factor();
             let mut s = Surface {
                 app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
@@ -358,8 +377,13 @@ where
         self.check(event_loop, result);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, e: AccessEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, e: Message) {
         let Some(s) = &mut self.surface else { return; };
+        let Message::Access(e) = e else {
+            let result = s.app.woken(&s.window).and_then(|()| s.publish());
+            s.window.request_redraw();
+            return self.check(event_loop, result);
+        };
         if s.window.id() != e.window_id { return; }
         let result = (|| {
             match e.window_event {
@@ -396,9 +420,9 @@ where
 pub fn run<A, F>(options: Options, open: F) -> Result<(), String>
 where
     A: Application,
-    F: FnOnce(Arc<Window>) -> Result<A, String>,
+    F: FnOnce(Arc<Window>, Waker) -> Result<A, String>,
 {
-    let event_loop = EventLoop::<AccessEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+    let event_loop = EventLoop::<Message>::with_user_event().build().map_err(|e| e.to_string())?;
     let mut runner = Runner { options, open: Some(open), surface: None, proxy: event_loop.create_proxy(), error: None };
     event_loop.run_app(&mut runner).map_err(|e| e.to_string())?;
     runner.error.map_or(Ok(()), Err)

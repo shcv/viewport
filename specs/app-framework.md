@@ -243,3 +243,4 @@ direction. Record cases that are not, and change the model only when a real one 
 
 Rejected: a general solver such as Apple's Auto Layout. Conflicts are harder to trace, and text height
 depends on width in a way its equations do not fit. One could be added later inside a single container.
+

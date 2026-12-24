@@ -42,7 +42,7 @@ pub unsafe extern "C" fn vp_window_run(settings: *const Settings, callback: Opti
         if s.height > 0 { opts.height = s.height; }
         opts.frames = (s.frame_limit != 0).then_some(s.frame_limit);
         let backend = backends(s.backend)?;
-        desktop::run(opts, move |window| {
+        desktop::run(opts, move |window, _| {
             let size = window.inner_size();
             let scale = window.scale_factor() as f32;
             let gfx = pollster::block_on(Gfx::window(window, size.width, size.height, backend))?;
