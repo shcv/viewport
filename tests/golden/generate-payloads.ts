@@ -305,6 +305,17 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
 
   // ── RUNS (NodeKey 53) explicit round-trip ────────────────────────────
   {
+    // IDs out of order and up to the largest.
+    name: 'tree-ids',
+    message: {
+      type: MessageType.TREE,
+      root: {
+        id: 300, type: 'box', props: {},
+        children: [4294967295, 5, 4, 2147483648, 2147483647].map((id) => ({ id, type: 'text' as const, props: { content: 'x' } })),
+      },
+    },
+  },
+  {
     name: 'tree-runs-only',
     message: {
       type: MessageType.TREE,

@@ -156,11 +156,13 @@ fn fieldsOf(comptime T: type) []const Entry {
     };
 }
 
-/// Bytes before each item of a list, for its size.
-fn prefixOf(comptime T: type) type {
+/// How a list gives the size of each item.
+const Prefix = enum { byte, varint };
+
+fn prefixOf(comptime T: type) Prefix {
     return switch (T) {
-        []const u8, types.SizeRule => u8,
-        types.TextRun => u32,
+        []const u8, types.SizeRule => .byte,
+        types.TextRun => .varint,
         else => @compileError("no list of " ++ @typeName(T)),
     };
 }
@@ -175,7 +177,7 @@ fn Bits(comptime T: type) ?type {
     };
 }
 
-pub const Error = error{ Missing, WrongForm, NoSuchLook, NoSuchElement, OutOfRange, TooLong } || isoform.Malformed || Allocator.Error;
+pub const Error = error{ Missing, WrongForm, NoSuchLook, NoSuchElement, OutOfRange } || isoform.Malformed || Allocator.Error;
 
 // ── Encoding ───────────────────────────────────────────────────────
 
@@ -183,7 +185,6 @@ const Writer = isoform.TaggedWriter;
 
 fn put(w: *Writer, id: u32, v: anytype) anyerror!void {
     const T = @TypeOf(v);
-    const a = w.allocator;
     if (comptime Bits(T)) |B| {
         const bits: B = switch (@typeInfo(T)) {
             .bool => @intFromBool(v),
@@ -199,47 +200,49 @@ fn put(w: *Writer, id: u32, v: anytype) anyerror!void {
     });
     if (@typeInfo(T) == .pointer) {
         const Item = std.meta.Child(T);
-        var out: std.ArrayList(u8) = .empty;
-        for (v) |item| try appendItem(a, &out, prefixOf(Item), if (Item == []const u8) item else try message(a, &.{&item}));
-        return w.fieldBlob(id, .varint, out.items);
+        const prefix: isoform.ListItemPrefix = if (prefixOf(Item) == .byte) .fixed1 else .varint;
+        try w.beginList(id, .varint);
+        for (v) |item| {
+            if (Item == []const u8) try w.itemBlob(prefix, item) else {
+                try w.beginItem(prefix);
+                try fields(w, comptime fieldsOf(Item), item);
+                try w.endItem();
+            }
+        }
+        return w.endList();
     }
-    return w.fieldBlob(id, .varint, try message(a, &.{&v}));
+    try w.beginBlob(id, .varint);
+    try fields(w, comptime fieldsOf(T), v);
+    try w.endBlob();
 }
 
-fn appendItem(a: Allocator, out: *std.ArrayList(u8), comptime Prefix: type, bytes: []const u8) !void {
-    const size = std.mem.nativeToLittle(Prefix, std.math.cast(Prefix, bytes.len) orelse return error.TooLong);
-    try out.appendSlice(a, std.mem.asBytes(&size));
-    try out.appendSlice(a, bytes);
-}
-
-/// `parts` are pointers to the structs that hold the message's properties.
-fn message(a: Allocator, parts: anytype) anyerror![]const u8 {
-    const First = std.meta.Child(@TypeOf(parts[0]));
-    return fieldsFrom(a, if (First == Own) &own_fields else fieldsOf(First), parts);
-}
-
-fn fieldsFrom(a: Allocator, comptime entries: []const Entry, parts: anytype) anyerror![]const u8 {
-    var w: Writer = .init(a);
+/// Write the properties of `value` that have a field.
+fn fields(w: *Writer, comptime entries: []const Entry, value: anytype) anyerror!void {
+    const T = @TypeOf(value);
     inline for (entries) |e| {
-        inline for (parts) |part| if (@hasField(std.meta.Child(@TypeOf(part)), e.prop)) {
-            const T = std.meta.Child(@TypeOf(part));
-            const v = @field(part, e.prop);
-            const set = if (@typeInfo(@TypeOf(v)) == .optional) v else @as(?@TypeOf(v), v);
-            // Most collection fields are zero, meaning unspecified.
-            const unspecified = T == types.CollectionInfo and std.meta.eql(v, comptime std.meta.fieldInfo(T, @field(std.meta.FieldEnum(T), e.prop)).defaultValue().?);
-            if (!unspecified) if (set) |x| {
-                if (e.tag) |tag| {
-                    if (x == @field(std.meta.Tag(@TypeOf(x)), tag)) try put(&w, e.id, @field(x, tag));
-                } else try put(&w, e.id, x);
-            };
+        const v = @field(value, e.prop);
+        const set = if (@typeInfo(@TypeOf(v)) == .optional) v else @as(?@TypeOf(v), v);
+        // Most collection fields are zero, meaning unspecified.
+        const unspecified = T == types.CollectionInfo and std.meta.eql(v, comptime std.meta.fieldInfo(T, @field(std.meta.FieldEnum(T), e.prop)).defaultValue().?);
+        if (!unspecified) if (set) |x| {
+            if (e.tag) |tag| {
+                if (x == @field(std.meta.Tag(@TypeOf(x)), tag)) try put(w, e.id, @field(x, tag));
+            } else try put(w, e.id, x);
         };
     }
+}
+
+fn bytesOf(a: Allocator, comptime entries: []const Entry, value: anytype) ![]const u8 {
+    var w: Writer = .init(a);
+    try fields(&w, entries, value);
     return w.list.items;
 }
 
 /// One connection, in one direction. Remembers the looks sent.
 pub const Encoder = struct {
-    looks: std.StringHashMapUnmanaged(u16) = .empty,
+    looks: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The look being written, in the allocator of the current message.
+    scratch: std.ArrayList(u8) = .empty,
     /// Holds the keys of `looks`.
     arena: std.heap.ArenaAllocator,
 
@@ -251,74 +254,99 @@ pub const Encoder = struct {
         self.arena.deinit();
     }
 
-    const Parts = struct { looks: std.ArrayList(u8) = .empty, elements: std.ArrayList(u8) = .empty, changes: std.ArrayList(u8) = .empty };
+    /// The lists of an update, each being written by itself. Fields 1 to 7.
+    const Columns = struct {
+        w: [7]Writer,
+
+        fn init(a: Allocator) !Columns {
+            var self: Columns = .{ .w = @splat(.init(a)) };
+            for (&self.w, 1..) |*w, id| try w.beginList(@intCast(id), .varint);
+            return self;
+        }
+
+        /// The lists that have items, one after the other.
+        fn finish(self: *Columns, a: Allocator) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (&self.w) |*w| {
+                // A field's number and size take a byte each until the list is closed.
+                if (w.list.items.len == 2) continue;
+                try w.endList();
+                try out.appendSlice(a, w.list.items);
+            }
+            return out.items;
+        }
+    };
 
     pub fn tree(self: *Encoder, a: Allocator, root: *const types.VNode) ![]const u8 {
         self.looks = .empty;
+        self.scratch = .empty;
         _ = self.arena.reset(.retain_capacity);
-        var parts: Parts = .{};
-        try self.add(a, &parts, root);
-        return finish(a, &parts);
+        var out: Columns = try .init(a);
+        var expected: u32 = 0;
+        try self.add(a, &out, &expected, root);
+        return out.finish(a);
     }
 
     pub fn patch(self: *Encoder, a: Allocator, ops: []const types.PatchOp) ![]const u8 {
-        var parts: Parts = .{};
+        self.scratch = .empty;
+        var out: Columns = try .init(a);
+        var expected: u32 = 0;
+        const w = &out.w[6];
         for (ops) |*op| {
-            var w: Writer = .init(a);
-            try put(&w, 1, op.target);
+            try w.beginItem(.varint);
+            try put(w, 1, op.target);
             if (op.set) |*set| {
-                const look = try fieldsFrom(a, &look_fields, .{set});
-                const own = try fieldsFrom(a, &own_fields, .{set});
+                const look = try bytesOf(a, &look_fields, set.*);
+                const own = try bytesOf(a, &own_fields, set.*);
                 if (look.len > 0) try w.fieldBlob(2, .varint, look);
                 if (own.len > 0) try w.fieldBlob(3, .varint, own);
             }
             if (op.children_insert) |*c| {
-                try put(&w, 4, c.index);
-                try self.add(a, &parts, &c.node);
+                try put(w, 4, c.index);
+                try self.add(a, &out, &expected, &c.node);
             }
-            if (op.children_remove) |c| try put(&w, 5, c.index);
+            if (op.children_remove) |c| try put(w, 5, c.index);
             if (op.children_move) |c| {
-                try put(&w, 6, c.from);
-                try put(&w, 7, c.to);
+                try put(w, 6, c.from);
+                try put(w, 7, c.to);
             }
-            if (op.remove) try put(&w, 8, true);
+            if (op.remove) try put(w, 8, true);
             if (op.replace) |*node| {
-                try put(&w, 9, true);
-                try self.add(a, &parts, node);
+                try put(w, 9, true);
+                try self.add(a, &out, &expected, node);
             }
-            if (op.transition_ref) |ref| try put(&w, 10, ref);
-            try appendItem(a, &parts.changes, u32, w.list.items);
+            if (op.transition_ref) |ref| try put(w, 10, ref);
+            try w.endItem();
         }
-        return finish(a, &parts);
+        return out.finish(a);
     }
 
-    fn finish(a: Allocator, parts: *const Parts) ![]const u8 {
+    fn add(self: *Encoder, a: Allocator, out: *Columns, expected: *u32, node: *const types.VNode) !void {
+        self.scratch.clearRetainingCapacity();
         var w: Writer = .init(a);
-        if (parts.looks.items.len > 0) try w.fieldBlob(1, .varint, parts.looks.items);
-        if (parts.elements.items.len > 0) try w.fieldBlob(2, .varint, parts.elements.items);
-        if (parts.changes.items.len > 0) try w.fieldBlob(3, .varint, parts.changes.items);
-        return w.list.items;
-    }
-
-    fn add(self: *Encoder, a: Allocator, parts: *Parts, node: *const types.VNode) !void {
-        var w: Writer = .init(a);
-        try put(&w, 1, node.id);
-        try put(&w, 2, node.node_type);
-        const look = try fieldsFrom(a, &look_fields, .{&node.props});
+        w.list = self.scratch;
+        try fields(&w, &look_fields, node.props);
+        self.scratch = w.list;
+        const look = w.list.items;
+        var shown: u32 = 0;
         if (look.len > 0) {
             const known = try self.looks.getOrPut(self.arena.allocator(), look);
             if (!known.found_existing) {
                 known.key_ptr.* = try self.arena.allocator().dupe(u8, look);
-                known.value_ptr.* = std.math.cast(u16, self.looks.count() - 1) orelse return error.TooLong;
-                try appendItem(a, &parts.looks, u16, look);
+                known.value_ptr.* = self.looks.count();
+                try out.w[0].itemBlob(.varint, look);
             }
-            try put(&w, 3, known.value_ptr.*);
+            shown = known.value_ptr.*;
         }
-        if (node.children.len > 0) try put(&w, 4, @as(u32, @intCast(node.children.len)));
-        const own = try fieldsFrom(a, &own_fields, .{&node.props});
-        if (own.len > 0) try w.fieldBlob(5, .varint, own);
-        try appendItem(a, &parts.elements, u32, w.list.items);
-        for (node.children) |*child| try self.add(a, parts, child);
+        try out.w[1].itemZigzag(4, node.id -% expected.*);
+        expected.* = node.id +% 1;
+        try out.w[2].itemFixed(&.{@intFromEnum(node.node_type)});
+        try out.w[3].itemVarint(4, shown);
+        try out.w[4].itemVarint(4, node.children.len);
+        try out.w[5].beginItem(.varint);
+        try fields(&out.w[5], &own_fields, node.props);
+        try out.w[5].endItem();
+        for (node.children) |*child| try self.add(a, out, expected, child);
     }
 };
 
@@ -375,7 +403,7 @@ fn get(comptime T: type, a: Allocator, field: isoform.Field) Error!?T {
     if (@typeInfo(T) == .pointer) {
         const Item = std.meta.Child(T);
         var out: std.ArrayList(Item) = .empty;
-        var it: Items(prefixOf(Item)) = .{ .bytes = bytes };
+        var it: Items = .{ .bytes = bytes, .prefix = prefixOf(Item) };
         while (try it.next()) |item| try out.append(a, if (Item == []const u8) try utf8(item) else try read(Item, a, item));
         return out.items;
     }
@@ -390,21 +418,40 @@ fn float(b: *const [4]u8) f32 {
     return @bitCast(std.mem.readInt(u32, b, .little));
 }
 
-fn Items(comptime Prefix: type) type {
-    return struct {
-        bytes: []const u8,
+const Items = struct {
+    bytes: []const u8,
+    prefix: Prefix = .varint,
 
-        fn next(self: *@This()) Error!?[]const u8 {
-            if (self.bytes.len == 0) return null;
-            if (self.bytes.len < @sizeOf(Prefix)) return error.Truncated;
-            const size = std.mem.readInt(Prefix, self.bytes[0..@sizeOf(Prefix)], .little);
-            const rest = self.bytes[@sizeOf(Prefix)..];
-            if (size > rest.len) return error.Truncated;
-            self.bytes = rest[size..];
-            return rest[0..size];
+    fn next(self: *Items) Error!?[]const u8 {
+        if (self.bytes.len == 0) return null;
+        const size: isoform.varint.Decoded = switch (self.prefix) {
+            .byte => .{ .value = self.bytes[0], .len = 1 },
+            .varint => try isoform.varint.decodeLength(self.bytes),
+        };
+        const rest = self.bytes[size.len..];
+        if (size.value > rest.len) return error.Truncated;
+        const n: usize = @intCast(size.value);
+        self.bytes = rest[n..];
+        return rest[0..n];
+    }
+};
+
+/// A list of 32-bit numbers, packed as varints.
+const Numbers = struct {
+    bytes: []const u8 = &.{},
+
+    /// The list must have another one.
+    fn next(self: *Numbers) Error!u32 {
+        // Most are under 128.
+        if (self.bytes.len > 0 and self.bytes[0] < 0x80) {
+            defer self.bytes = self.bytes[1..];
+            return self.bytes[0];
         }
-    };
-}
+        const n = try isoform.varint.decodeHeader(self.bytes);
+        self.bytes = self.bytes[n.len..];
+        return n.value;
+    }
+};
 
 /// Set the property that `field` holds, if `out` has it.
 fn assign(comptime e: Entry, a: Allocator, out: anytype, field: isoform.Field) Error!void {
@@ -483,53 +530,54 @@ pub const Decoder = struct {
 
     fn update(self: *Decoder, a: Allocator, payload: []const u8) Error!Update {
         var out: Update = .{};
+        var node_types: []const u8 = &.{};
+        var ids: Numbers = .{};
+        var shown: Numbers = .{};
+        var children: Numbers = .{};
+        var own: Items = .{ .bytes = &.{} };
         var r = try isoform.TaggedReader.init(payload, budgets);
         while (try r.next()) |field| switch (field.id) {
             1 => {
-                var it: Items(u16) = .{ .bytes = field.payload };
+                var it: Items = .{ .bytes = field.payload };
                 while (try it.next()) |bytes| {
                     const look = try a.create(Look);
                     look.* = try read(Look, a, bytes);
                     try self.looks.append(a, look);
                 }
             },
-            2 => {
-                var list: std.ArrayList(Element) = .empty;
-                var it: Items(u32) = .{ .bytes = field.payload };
-                while (try it.next()) |bytes| try list.append(a, try self.element(a, bytes));
-                out.elements = list.items;
-            },
-            3 => {
+            2 => ids.bytes = field.payload,
+            3 => node_types = field.payload,
+            4 => shown.bytes = field.payload,
+            5 => children.bytes = field.payload,
+            6 => own.bytes = field.payload,
+            7 => {
                 var list: std.ArrayList(Change) = .empty;
-                var it: Items(u32) = .{ .bytes = field.payload };
+                var it: Items = .{ .bytes = field.payload };
                 while (try it.next()) |bytes| try list.append(a, try change(a, bytes));
                 out.changes = list.items;
             },
             else => {},
         };
-        return out;
-    }
-
-    fn element(self: *Decoder, a: Allocator, bytes: []const u8) Error!Element {
-        var out: Element = .{ .id = 0, .node_type = .box };
-        var seen: u8 = 0;
-        var r = try isoform.TaggedReader.init(bytes, budgets);
-        while (try r.next()) |field| {
-            switch (field.id) {
-                1 => out.id = (try get(u32, a, field)).?,
-                2 => out.node_type = try get(types.NodeType, a, field) orelse return error.OutOfRange,
-                3 => {
-                    const number = (try get(u16, a, field)).?;
-                    if (number >= self.looks.items.len) return error.NoSuchLook;
-                    out.look = self.looks.items[number];
-                },
-                4 => out.children = (try get(u32, a, field)).?,
-                5 => try readOwn(a, field.payload, &out.own, &out.extra),
-                else => continue,
-            }
-            seen |= @as(u8, 1) << @intCast(field.id);
+        const elements = try a.alloc(Element, node_types.len);
+        var expected: u32 = 0;
+        for (elements, node_types) |*e, node_type| {
+            const step = try ids.next();
+            const id = expected +% ((step >> 1) ^ (0 -% (step & 1)));
+            expected = id +% 1;
+            const look = try shown.next();
+            if (look > self.looks.items.len) return error.NoSuchLook;
+            e.* = .{
+                .id = id,
+                .node_type = std.enums.fromInt(types.NodeType, node_type) orelse return error.OutOfRange,
+                .look = if (look == 0) &types.no_look else self.looks.items[look - 1],
+                .children = try children.next(),
+            };
+            const bytes = try own.next() orelse return error.Missing;
+            if (bytes.len > 0) try readOwn(a, bytes, &e.own, &e.extra);
         }
-        if (seen & 0b110 != 0b110) return error.Missing;
+        // Lists of different lengths.
+        if (ids.bytes.len + shown.bytes.len + children.bytes.len + own.bytes.len != 0) return error.WrongForm;
+        out.elements = elements;
         return out;
     }
 

@@ -9,6 +9,7 @@
  *   a color and `backgroundSlot` for a slot, `width` and `widthText`.
  * - Looks are messages of their own. Elements that look the same share one,
  *   by its number in the order sent. A tree starts the numbers over.
+ * - Elements are columns: a list of IDs, one of types, and so on.
  *
  * So one backend serves one connection, in one direction. The other message
  * types are passed to the canonical CBOR encoding.
@@ -64,6 +65,7 @@ export interface ElementSchema {
         | { type: 'bytes'; length_encoding: string }
         | { type: 'message'; message: string; length_encoding: string }
         | { type: 'list'; element: Element; length_encoding: string };
+      element_packing?: 'varint' | 'zigzag';
     }[];
   }[];
   profile: {
@@ -125,24 +127,89 @@ const SCALARS: Record<number, Codec> = {
   12: { write: (v) => utf8.encode(v as string), read: (b) => text.decode(b) },
 };
 
-function join(parts: Uint8Array[], prefix: number): Uint8Array {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length + prefix, 0));
-  let at = 0;
-  for (const p of parts) {
-    if (prefix && p.length >= 2 ** (8 * prefix)) throw new Error('list item too long');
-    for (let i = 0; i < prefix; i++) out[at++] = (p.length >>> (8 * i)) & 0xff;
-    out.set(p, at);
-    at += p.length;
+/** Bytes being written, for lists of many small items. */
+class Bytes {
+  private bytes = new Uint8Array(64);
+  length = 0;
+
+  private room(n: number) {
+    if (this.length + n <= this.bytes.length) return;
+    const bigger = new Uint8Array(Math.max(this.length + n, this.bytes.length * 2));
+    bigger.set(this.bytes);
+    this.bytes = bigger;
   }
-  return out;
+
+  byte(n: number) {
+    this.room(1);
+    this.bytes[this.length++] = n;
+  }
+
+  /** Of 32 bits. */
+  varint(n: number) {
+    if (n !== n >>> 0) throw new Error(`${n} does not fit`);
+    this.room(5);
+    for (; n > 0x7f; n >>>= 7) this.bytes[this.length++] = (n & 0x7f) | 0x80;
+    this.bytes[this.length++] = n;
+  }
+
+  add(part: Uint8Array) {
+    this.room(part.length);
+    this.bytes.set(part, this.length);
+    this.length += part.length;
+  }
+
+  finish(): Uint8Array {
+    return this.bytes.subarray(0, this.length);
+  }
 }
 
-function split(bytes: Uint8Array, prefix: number): Uint8Array[] {
+/** A varint below 2^32 in the fewest bytes, and where it ends. */
+function varint(bytes: Uint8Array, at: number): [value: number, end: number] {
+  let n = 0;
+  for (let i = 0; i < 5 && at < bytes.length; i++) {
+    const b = bytes[at++];
+    n += (b & 0x7f) * 2 ** (7 * i);
+    if (b > 0x7f) continue;
+    if ((b === 0 && i > 0) || n > 0xffffffff) break;
+    return [n, at];
+  }
+  throw new Error('damaged number');
+}
+
+/** 32-bit numbers. Zigzag puts small negative ones, modulo 2^32, among the small. */
+function numbers(zigzag: boolean): Codec {
+  return {
+    write(value) {
+      const out = new Bytes();
+      for (const n of value as number[]) out.varint(zigzag ? ((n << 1) ^ (n >> 31)) >>> 0 : n);
+      return out.finish();
+    },
+    read(bytes) {
+      const out: number[] = [];
+      for (let at = 0, n; at < bytes.length; ) {
+        [n, at] = varint(bytes, at);
+        out.push(zigzag ? ((n >>> 1) ^ -(n & 1)) >>> 0 : n);
+      }
+      return out;
+    },
+  };
+}
+
+function join(parts: Uint8Array[], packed: boolean): Uint8Array {
+  const out = new Bytes();
+  for (const p of parts) {
+    if (packed) out.varint(p.length);
+    else if (p.length > 0xff) throw new Error('list item too long');
+    else out.byte(p.length);
+    out.add(p);
+  }
+  return out.finish();
+}
+
+function split(bytes: Uint8Array, packed: boolean): Uint8Array[] {
   const out: Uint8Array[] = [];
-  for (let at = 0; at < bytes.length; ) {
-    let size = 0;
-    if (at + prefix > bytes.length) throw new Error('damaged list');
-    for (let i = 0; i < prefix; i++) size += bytes[at++] * 2 ** (8 * i);
+  for (let at = 0, size; at < bytes.length; ) {
+    [size, at] = packed ? varint(bytes, at) : [bytes[at], at + 1];
     if (size > bytes.length - at) throw new Error('damaged list');
     out.push(bytes.subarray(at, (at += size)));
   }
@@ -166,7 +233,7 @@ class Messages {
           const { kind } = f;
           let codec: Codec;
           if (kind.type === 'message') codec = this.message(kind.message);
-          else if (kind.type === 'list') codec = this.list(kind.element, f.bind_type);
+          else if (kind.type === 'list') codec = this.list(kind.element, f, rule && this.names(schema.profile.enums[rule.enum].variants));
           else if (rule) codec = this.names(schema.profile.enums[rule.enum].variants);
           else codec = SCALARS[f.bind_type!];
           const short = f.name.replace(/(Slot|Text)$/, '');
@@ -217,24 +284,36 @@ class Messages {
     return { write: (v) => (v instanceof Uint8Array ? v : this.encode(name, v as Bag)), read: (b) => this.decode(name, b) };
   }
 
-  private list(element: Element, bind?: number): Codec {
+  private list(element: Element, f: ElementSchema['messages'][0]['fields'][0], names?: Codec): Codec {
     if (element.type === 'fixed') {
-      // Only sizes of sides, where a single number means all of them.
-      const one = SCALARS[bind!];
+      if (f.element_packing) return numbers(f.element_packing === 'zigzag');
+      const one = names ?? SCALARS[f.bind_type!];
+      const { width } = element;
+      const read = (b: Uint8Array) => {
+        if (b.length % width) throw new Error('damaged list');
+        return Array.from({ length: b.length / width }, (_, i) => one.read(b.subarray(i * width, (i + 1) * width)));
+      };
+      const write = (all: unknown[]) => {
+        const out = new Bytes();
+        for (const x of all) out.add(one.write(x));
+        return out.finish();
+      };
+      if (names) return { write: (v) => write(v as unknown[]), read };
+      // Sizes of sides, where a single number means all of them.
       return {
-        write: (v) => join((Array.isArray(v) ? v : [v]).map((x) => one.write(x)), 0),
+        write: (v) => write(Array.isArray(v) ? v : [v]),
         read: (b) => {
-          if (b.length % element.width) throw new Error('damaged list');
-          const all = Array.from({ length: b.length / element.width }, (_, i) =>
-            one.read(b.subarray(i * element.width, (i + 1) * element.width)));
+          const all = read(b);
           return all.length === 1 ? all[0] : all;
         },
       };
     }
-    const one = element.type === 'message' ? this.message(element.message) : SCALARS[bind!];
+    const one = element.type === 'message' ? this.message(element.message) : SCALARS[f.bind_type!];
+    const packed = f.element_packing === 'varint';
+    if (!packed && element.size_prefix !== 1) throw new Error(`${f.name}: sizes must be varints or one byte`);
     return {
-      write: (v) => join((v as unknown[]).map((x) => one.write(x)), element.size_prefix),
-      read: (b) => split(b, element.size_prefix).map((x) => one.read(x)),
+      write: (v) => join((v as unknown[]).map((x) => one.write(x)), packed),
+      read: (b) => split(b, packed).map((x) => one.read(x)),
     };
   }
 
@@ -288,7 +367,7 @@ export class IsoformBackend implements ProtocolBackend {
   readonly variant = 'isoform';
   private readonly messages: Messages;
   private readonly rest = createCanonicalBackend();
-  /** Numbers of the looks sent, by their bytes. */
+  /** Numbers of the looks sent, from 1, by their bytes. */
   private readonly sent = new Map<string, number>();
   private received: Bag[] = [];
 
@@ -300,7 +379,13 @@ export class IsoformBackend implements ProtocolBackend {
     if (message.type !== MessageType.TREE && message.type !== MessageType.PATCH) return this.rest.encode(message);
     if (message.type === MessageType.TREE) this.sent.clear();
     const looks: Uint8Array[] = [];
-    const elements: Uint8Array[] = [];
+    const ids: number[] = [];
+    const types: NodeType[] = [];
+    const shown: number[] = [];
+    const children: number[] = [];
+    const own: Uint8Array[] = [];
+    /** The ID after the last one. */
+    let expected = 0;
     /** Undefined if it would be empty. */
     const part = (name: string, props: Bag) => {
       const bytes = this.messages.encode(name, props);
@@ -308,23 +393,23 @@ export class IsoformBackend implements ProtocolBackend {
     };
     const add = (node: VNode) => {
       const look = part('Look', node.props);
-      let number: number | undefined;
+      let number = 0;
       if (look) {
         const key = latin1.decode(look);
-        number = this.sent.get(key);
-        if (number === undefined) {
-          number = this.sent.size;
+        number = this.sent.get(key) ?? 0;
+        if (!number) {
+          number = this.sent.size + 1;
           this.sent.set(key, number);
           looks.push(look);
         }
       }
-      elements.push(this.messages.encode('Element', {
-        id: node.id,
-        type: node.type,
-        look: number,
-        children: node.children?.length || undefined,
-        own: part('Own', node.textAlt === undefined ? node.props : { ...node.props, textAlt: node.textAlt }),
-      }));
+      if (node.id !== node.id >>> 0) throw new Error(`${node.id} is not an ID`);
+      ids.push((node.id - expected) >>> 0);
+      expected = node.id + 1;
+      types.push(node.type);
+      shown.push(number);
+      children.push(node.children?.length ?? 0);
+      own.push(this.messages.encode('Own', node.textAlt === undefined ? node.props : { ...node.props, textAlt: node.textAlt }));
       node.children?.forEach(add);
     };
     let changes: Uint8Array[] = [];
@@ -348,33 +433,41 @@ export class IsoformBackend implements ProtocolBackend {
       });
     }
     const some = <T>(list: T[]) => (list.length ? list : undefined);
-    return this.messages.encode('Update', { looks: some(looks), elements: some(elements), changes: some(changes) });
+    return this.messages.encode('Update', {
+      looks: some(looks), ids: some(ids), types: some(types), shown: some(shown), children: some(children), own: some(own), changes: some(changes),
+    });
   }
 
   private decodeUpdate(type: MessageType, bytes: Uint8Array): ProtocolMessage {
     const update = this.messages.decode('Update', bytes);
     if (type === MessageType.TREE) this.received = [];
     this.received.push(...((update.looks as Bag[] | undefined) ?? []));
-    const elements = (update.elements as Bag[] | undefined) ?? [];
+    const column = <T>(name: string) => (update[name] as T[] | undefined) ?? [];
+    const [ids, types, shown, children, own] = [
+      column<number>('ids'), column<NodeType | undefined>('types'), column<number>('shown'), column<number>('children'), column<Bag>('own'),
+    ];
+    if ([types, shown, children, own].some((c) => c.length !== ids.length)) throw new Error('columns of different lengths');
     let next = 0;
+    let expected = 0;
     /** The next element and all that is in it. */
     const take = (): VNode => {
       const open: { node: VNode; left: number }[] = [];
       for (;;) {
-        const e = elements[next++];
-        if (!e) throw new Error('an element is missing');
-        const look = e.look === undefined ? {} : this.received[e.look as number];
-        if (!look) throw new Error(`look ${String(e.look)} was not sent`);
-        const { textAlt, ...own } = (e.own as Bag | undefined) ?? {};
-        const node: VNode = { id: e.id as number, type: e.type as NodeType, props: { ...look, ...own } };
-        if (!node.type) throw new Error('unknown type of element');
+        if (next === ids.length) throw new Error('an element is missing');
+        const look = shown[next] ? this.received[shown[next] - 1] : {};
+        if (!look) throw new Error(`look ${shown[next] - 1} was not sent`);
+        const type = types[next];
+        if (!type) throw new Error('unknown type of element');
+        const { textAlt, ...rest } = own[next];
+        const node: VNode = { id: (ids[next] + expected) >>> 0, type, props: { ...look, ...rest } };
+        expected = node.id + 1;
         if (textAlt !== undefined) node.textAlt = textAlt as string;
         const parent = open.at(-1);
         if (parent) {
           (parent.node.children ??= []).push(node);
           parent.left--;
         }
-        open.push({ node, left: count(e.children) });
+        open.push({ node, left: children[next++] });
         while (open.at(-1)?.left === 0) if (open.length === 1) return open[0].node; else open.pop();
       }
     };
@@ -394,7 +487,7 @@ export class IsoformBackend implements ProtocolBackend {
       });
       message = { type: MessageType.PATCH, ops };
     }
-    if (next !== elements.length) throw new Error('elements without a place');
+    if (next !== ids.length) throw new Error('elements without a place');
     return message;
   }
 
@@ -405,7 +498,10 @@ export class IsoformBackend implements ProtocolBackend {
 
   encodeFrame(message: ProtocolMessage, session: SessionId = SESSION_NONE, seq: bigint = 0n): Uint8Array {
     const payload = this.encode(message);
-    return join([encodeHeader(message.type, payload.length, session, seq), payload], 0);
+    const out = new Bytes();
+    out.add(encodeHeader(message.type, payload.length, session, seq));
+    out.add(payload);
+    return out.finish();
   }
 
   decodeFrame(data: Uint8Array): { header: FrameHeader; message: ProtocolMessage } {

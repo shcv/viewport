@@ -431,6 +431,55 @@
       "cbor": "830a83851882f6f6f682188c188d851896181ef6666c6174657374f6851897f61896656261746368f68218a018a1"
     },
     {
+      "name": "tree-ids",
+      "message": {
+        "type": 2,
+        "root": {
+          "id": 300,
+          "type": "box",
+          "props": {},
+          "children": [
+            {
+              "id": 4294967295,
+              "type": "text",
+              "props": {
+                "content": "x"
+              }
+            },
+            {
+              "id": 5,
+              "type": "text",
+              "props": {
+                "content": "x"
+              }
+            },
+            {
+              "id": 4,
+              "type": "text",
+              "props": {
+                "content": "x"
+              }
+            },
+            {
+              "id": 2147483648,
+              "type": "text",
+              "props": {
+                "content": "x"
+              }
+            },
+            {
+              "id": 2147483647,
+              "type": "text",
+              "props": {
+                "content": "x"
+              }
+            }
+          ]
+        }
+      },
+      "cbor": "8203a30019012c0163626f780285a3001affffffff016474657874182d6178a30005016474657874182d6178a30004016474657874182d6178a3001a80000000016474657874182d6178a3001a7fffffff016474657874182d6178"
+    },
+    {
       "name": "tree-runs-only",
       "message": {
         "type": 2,

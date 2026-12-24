@@ -1,8 +1,9 @@
 /**
  * Isoform elements against canonical CBOR: bytes, and time to encode and
- * decode. "Same shape" is CBOR with shared looks and numbered names too, which
- * tells the format's share of the difference from the schema's. Run with `npx tsx tests/benchmarks/isoform.ts`; needs Isoform beside
- * this checkout, or at ISOFORM_DIR.
+ * decode. "Same shape" is CBOR with the same columns, shared looks and numbered
+ * names, which tells the format's share of the difference from the schema's.
+ * Run with `npx tsx tests/benchmarks/isoform.ts`; needs Isoform beside this
+ * checkout, or at ISOFORM_DIR.
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -75,7 +76,9 @@ function reshaped(message: string, value: Record<string, unknown>): Map<number, 
     const rule = schema.profile.fields.find((r: { message: string; field_id: number }) => r.message === message && r.field_id === f.id);
     const inner = f.kind.message ?? f.kind.element?.message;
     out.set(f.id, inner ? (f.kind.element ? (v as never[]).map((x) => reshaped(inner, x)) : reshaped(inner, v as never))
-      : rule && typeof v === 'string' ? schema.profile.enums[rule.enum].variants[v] : v);
+      : rule && Array.isArray(v) ? Uint8Array.from(v, (x) => schema.profile.enums[rule.enum].variants[x])
+      : rule && typeof v === 'string' ? schema.profile.enums[rule.enum].variants[v]
+      : f.element_packing === 'zigzag' ? (v as number[]).map((x) => x | 0) : v);
   }
   return out;
 }

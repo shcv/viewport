@@ -1,8 +1,9 @@
 #+TITLE: Feedback for Isoform from Viewport
 #+DATE: 2026-12-24
 
-From writing Viewport's element set as a schema (=specs/schema/elements.json=, 13 messages, 16 enums) with codecs in
-TypeScript and Zig, at Isoform commit =eb2d6fa=. Measurements are in =specs/design-decisions.md=, "Payload encoding".
+From writing Viewport's element set as a schema (=specs/schema/elements.json=, 12 messages, 16 enums) with codecs in
+TypeScript and Zig. First at Isoform commit =eb2d6fa=, then with the uncommitted changes of 2026-12-24. Measurements are
+in =specs/design-decisions.md=, "Payload encoding".
 
 * What worked
 - The guide was enough to write the schema. It compiled the first time.
@@ -10,26 +11,19 @@ TypeScript and Zig, at Isoform commit =eb2d6fa=. Measurements are in =specs/desi
 - =isoc decode= and =encode= were the quickest way to check our work.
 - Self-reference, one-of groups and open enums covered everything elements need.
 
-* Wanted, most important first
-1. *A variable-length integer kind.* Element IDs, counts and slot numbers are mostly small, but must allow 32 bits. In
-   our table they take 4 bytes where 1 or 2 would do. Minimal varints are already in the format for headers and
-   lengths, so there would still be one encoding for each value. They have no fixed size, so the positioned form would
-   store them at full width. A *list of varints* matters most: with elements stored as columns, it and item 2
-   take the 1,000-row table from 135 KB to 76 KB, where the same content is 107 KB in CBOR. Columns with fixed widths
-   reach only 126 KB.
-2. *Variable-length size prefixes for list items.* Our elements need the 4-byte prefix because a text may be long, and
-   nearly all are under 100 bytes. That is 3 wasted bytes for each element. Together these two are 25% of the table's bytes.
-3. *Writing nested messages in place.* =TaggedWriter= needs a finished inner message, so each level is built in its own
-   buffer and copied. A =begin(id)= and =end()= pair could close up the length afterwards.
-   Being added on 2026-12-24 for fields. Messages in a list need the same: open the list, then open and close each item
-   with its size prefix. Ours are nearly all in lists.
-4. *Generated Zig:*
-   - It drops unknown fields in messages with the =skip= policy. =docs/bindings.md= §3 says they are kept.
-     Being fixed on 2026-12-24.
-   - It copies every string. A choice to point into the input would suit viewers, which keep the message anyway.
-   - 4,158 lines for this schema. A small generic decoder with a table for each message would be shorter.
-5. *TypeScript has no typed layer yet.* The runtime gives bytes for each field, and does not read the binding profile,
-   so enum names had to come from the JSON file. A generator, or a reader of =bind_type= and the profile, would remove
-   most of our 250 lines of value handling.
-6. *Docs:* =codegen= is missing from =docs/schema-authoring.md=. The JSON example in =spec/binding-profile.org= shows
-   =messages= as an object, but it must be an array.
+* Added since, and used here
+- =element_packing=, for numbers and for the sizes of list items. With elements as columns it took our 1,000-row table
+  from 134,939 bytes to 74,934. The same content in CBOR takes 74,891.
+- Writing fields and list items in place, in Zig.
+
+* Still wanted, most important first
+1. *Zig: read a packed list of numbers.* =Elements= reads the sizes of blob items, but nothing public walks a packed
+   =fixed(W)= list. We call =varint.decodeHeader= ourselves.
+2. *TypeScript: varints of 32 bits without =BigInt=.* =itemVarint=, =itemZigZag= and =decodeVarintU64= convert every
+   number to a =BigInt=. We wrote our own for lists of thousands of numbers. Not measured against yours.
+3. *TypeScript has no typed layer.* The runtime gives bytes for each field and does not read the binding profile, so
+   enum names had to come from the JSON file.
+4. *Generated Zig* copies every string. A choice to point into the input would suit viewers, which keep the message.
+   It was also 4,158 lines for this schema. Not looked at again since the changes.
+5. *Single numbers* outside lists still have fixed widths. This is most of what is left between Isoform and CBOR on
+   small pages, up to 46 bytes in 272. Not worth a wire change for us.

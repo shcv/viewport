@@ -2,9 +2,13 @@
   "top": "Update",
   "messages": [
     {"name": "Update", "unknown_policy": "skip", "doc": "A TREE or PATCH message. A tree replaces the page: its elements are the whole page and its looks count from 0 again.", "fields": [
-      {"id": 1, "name": "looks", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Look", "size_prefix": 2}}, "optional": true, "doc": "New looks, numbered in the order sent."},
-      {"id": 2, "name": "elements", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Element", "size_prefix": 4}}, "optional": true, "doc": "New elements, each followed by its children."},
-      {"id": 3, "name": "changes", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Change", "size_prefix": 4}}, "optional": true}
+      {"id": 1, "name": "looks", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Look", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "New looks, numbered in the order sent."},
+      {"id": 2, "name": "ids", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "zigzag", "optional": true, "doc": "One for each new element, each followed by its children. As the difference from the ID before it plus 1, or from 0 for the first, modulo 2^32."},
+      {"id": 3, "name": "types", "bind_type": 2, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 1}}, "optional": true, "doc": "One for each new element."},
+      {"id": 4, "name": "shown", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each new element: the number of its look plus 1, or 0 for everything at its default."},
+      {"id": 5, "name": "children", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each new element: how many are its children, not counting theirs."},
+      {"id": 6, "name": "own", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Own", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each new element. Empty if it has nothing of its own."},
+      {"id": 7, "name": "changes", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Change", "size_prefix": 4}}, "element_packing": "varint", "optional": true}
     ]},
     {"name": "Look", "unknown_policy": "skip", "doc": "How an element looks and is laid out. Elements that look the same share one. In a Change, only what differs.", "fields": [
       {"id": 1, "name": "direction", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true},
@@ -41,13 +45,6 @@
       {"id": 32, "name": "fit", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true},
       {"id": 33, "name": "cursor", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true}
     ]},
-    {"name": "Element", "unknown_policy": "skip", "fields": [
-      {"id": 1, "name": "id", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
-      {"id": 2, "name": "type", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": false},
-      {"id": 3, "name": "look", "kind": {"type": "fixed", "width": 2}, "bind_type": 3, "optional": true, "doc": "The number of a look. Without one, everything is at its default."},
-      {"id": 4, "name": "children", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "How many follow as its children."},
-      {"id": 5, "name": "own", "kind": {"type": "message", "message": "Own", "length_encoding": "varint"}, "optional": true}
-    ]},
     {"name": "Own", "unknown_policy": "skip", "doc": "What belongs to one element.", "fields": [
       {"id": 1, "name": "content", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 2, "name": "name", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
@@ -62,7 +59,7 @@
       {"id": 11, "name": "tabIndex", "kind": {"type": "fixed", "width": 4}, "bind_type": 8, "optional": true},
       {"id": 12, "name": "scrollTop", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
       {"id": 13, "name": "scrollLeft", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
-      {"id": 14, "name": "runs", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Run", "size_prefix": 4}}, "optional": true},
+      {"id": 14, "name": "runs", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Run", "size_prefix": 4}}, "element_packing": "varint", "optional": true},
       {"id": 15, "name": "toggle", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true},
       {"id": 16, "name": "placeholder", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 17, "name": "multiline", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true},
@@ -183,7 +180,6 @@
     ],
     "fields": [
       {"message": "Collection", "field_id": 10, "enum": "Sort"},
-      {"message": "Element", "field_id": 2, "enum": "NodeType"},
       {"message": "Look", "field_id": 1, "enum": "Direction"},
       {"message": "Look", "field_id": 2, "enum": "Align"},
       {"message": "Look", "field_id": 3, "enum": "Justify"},
@@ -198,7 +194,8 @@
       {"message": "Own", "field_id": 18, "enum": "InputMode"},
       {"message": "Rule", "field_id": 1, "enum": "Axis"},
       {"message": "Rule", "field_id": 2, "enum": "Bound"},
-      {"message": "Run", "field_id": 6, "enum": "TextDecoration"}
+      {"message": "Run", "field_id": 6, "enum": "TextDecoration"},
+      {"message": "Update", "field_id": 3, "enum": "NodeType"}
     ]
   }
 }

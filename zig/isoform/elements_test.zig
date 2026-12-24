@@ -76,7 +76,8 @@ fn checkKind(schema: std.json.ObjectMap, message: []const u8, field: std.json.Ob
     if (@typeInfo(T) == .pointer) {
         const Item = std.meta.Child(T);
         const item = kind.get("element").?.object;
-        try t.expectEqual(@as(i64, @sizeOf(tables.prefixOf(Item))), item.get("size_prefix").?.integer);
+        try t.expectEqual(@as(i64, if (tables.prefixOf(Item) == .byte) 1 else 4), item.get("size_prefix").?.integer);
+        try t.expectEqual(tables.prefixOf(Item) == .varint, field.get("element_packing") != null);
         if (Item != []const u8) try checkMessage(schema, item.get("message").?.string, &.{Item}, comptime tables.fieldsOf(Item));
         return;
     }
