@@ -155,6 +155,17 @@ static int check_panel(Panel *app) {
     };
     for (size_t i = 0; i < COUNT(events); ++i) CHECK(update(app, &view, &events[i], &frame) == 1);
     CHECK(!strcmp(app->title, "Summer totals") && app->bars == 4);
+    /* Switching windows keeps the field. Leaving it keeps its history. */
+    VpEvent away[] = {
+        {.kind = BYTES("focus"), .target = 4},
+        {.kind = BYTES("inactive")},
+        {.kind = BYTES("text"), .text = BYTES("!")},
+        {.kind = BYTES("blur")},
+        {.kind = BYTES("focus"), .target = 4},
+        {.kind = BYTES("key"), .text = BYTES("z"), .modifiers = VP_CTRL},
+    };
+    for (size_t i = 0; i < COUNT(away); ++i) CHECK(update(app, &view, &away[i], &frame) == 1);
+    CHECK(!strcmp(app->title, "Summer totals"));
     CHECK(!vp_device_render(device, &frame.scene));
     CHECK(!vp_device_read(device, after, n));
     CHECK(memcmp(before, after, n));

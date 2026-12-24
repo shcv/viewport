@@ -418,7 +418,7 @@ export fn vp_ui_frame(app: *App, out: *Presentation) i32 {
     return 0;
 }
 
-const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture };
+const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture, inactive };
 
 fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
     const f = try app.getFrame();
@@ -453,6 +453,7 @@ fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
         } },
         .focus, .blur => .{ .input = .{ .kind = if (kind == .focus) .focus else .blur, .target = target } },
         .cancel => .cancel_pointer,
+        .inactive => .deactivate,
         .key, .repeat, .release => .{ .input = .{
             .kind = .key,
             .key_name = text,

@@ -96,6 +96,10 @@ pub const Editor = struct {
         self.redo.deinit(self.allocator);
     }
 
+    pub fn hasHistory(self: *const Editor) bool {
+        return self.undo.items.items.len + self.redo.items.items.len != 0;
+    }
+
     pub fn display(self: *const Editor) Snapshot {
         return self.preedit orelse self.current;
     }

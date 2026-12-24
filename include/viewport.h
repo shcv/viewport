@@ -123,6 +123,8 @@ enum VpTextOverflow {
 /* A parent precedes its children. The first node is the root (parent 0).
  * IDs 1..0x7fffffff are app-owned and must be unique across all layers.
  * Use the same IDs on the next frame to preserve focus and local history.
+ * A field keeps its undo history after focus leaves it, while its value is
+ * unchanged. So give fields new IDs when they show a different object.
  * Ordinary strings are NUL-terminated and copied by the layout call. */
 typedef struct VpNode {
     uint32_t id, parent, kind, flags;
@@ -150,7 +152,8 @@ enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
 enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
 /* kind is one of layout, down, move, up, click, cancel, focus, blur,
  * key, repeat, release, text, paste, preedit, ime, select, replace, cut,
- * adjust, blink, scroll or gesture. The host reports UTF-8 separately from key names.
+ * adjust, blink, scroll, gesture or inactive. Blur ends editing. Inactive
+ * means the window lost the keyboard: focus, selection and undo stay. The host reports UTF-8 separately from key names.
  * a/b are anchor/caret in UTF-8 bytes for select/replace, click count
  * and pointer type for pointer events, or preedit caret (UINT32_MAX
  * means end) and unused. For blink, a indicates caret visibility.

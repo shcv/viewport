@@ -212,7 +212,10 @@ impl<A: Application> Surface<A> {
                 if !focused {
                     self.modifiers = 0;
                     self.touch = contacts::Contacts::default();
-                    self.send(Event::new("blur"))?;
+                    self.send(Event::new("inactive"))?;
+                } else if self.state.ui.caret.is_some() {
+                    self.send(Event { a: 1, ..Event::new("blink") })?;
+                    self.caret_on = true;
                 } else {
                     self.publish()?;
                 }

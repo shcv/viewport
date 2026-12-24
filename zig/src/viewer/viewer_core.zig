@@ -201,6 +201,9 @@ pub const ViewerCore = struct {
     modality: Modality = .keyboard,
     modifiers: u32 = 0,
     editor: ?Editor = null,
+    /// Recently left fields with something to undo, oldest first. See
+    /// Router.reconcile for when these are dropped.
+    parked: std.ArrayList(Editor) = .empty,
     keyboard_pressed: ?u32 = null,
 
     emit_fn: EmitFn,
@@ -228,7 +231,9 @@ pub const ViewerCore = struct {
     }
 
     pub fn deinit(self: *ViewerCore) void {
-        self.endEditing();
+        if (self.editor) |*ed| ed.deinit();
+        self.forgetEdits();
+        self.parked.deinit(self.allocator);
         var it = self.subscriptions.valueIterator();
         while (it.next()) |active| active.deinit(self.allocator);
         self.subscriptions.deinit();
@@ -425,9 +430,50 @@ pub const ViewerCore = struct {
         }
     }
 
+    const PARKED_MAX = 8;
+
+    /// Leave the field. Its undo history waits for the user to come back.
     pub fn endEditing(self: *ViewerCore) void {
-        if (self.editor) |*ed| ed.deinit();
+        var ed = self.editor orelse return;
         self.editor = null;
+        if (!ed.hasHistory()) return ed.deinit();
+        ed.cancelPreedit();
+        ed.typing = false;
+        if (self.parked.items.len == PARKED_MAX) {
+            var old = self.parked.orderedRemove(0);
+            old.deinit();
+        }
+        self.parked.append(self.allocator, ed) catch ed.deinit();
+    }
+
+    /// The history of a field left earlier, if its value is still the same.
+    pub fn resumeEditing(self: *ViewerCore, id: u32, value: []const u8, multiline: bool) ?Editor {
+        for (self.parked.items, 0..) |ed, i| {
+            if (ed.id != id) continue;
+            var found = self.parked.orderedRemove(i);
+            if (found.multiline == multiline and std.mem.eql(u8, found.current.text, value)) return found;
+            found.deinit();
+            return null;
+        }
+        return null;
+    }
+
+    /// Drop the history of every field except the focused one. Call this
+    /// when fields with the same IDs start to show a different object.
+    pub fn forgetEdits(self: *ViewerCore) void {
+        for (self.parked.items) |*ed| ed.deinit();
+        self.parked.clearRetainingCapacity();
+    }
+
+    /// The window is no longer active. Stop anything in progress, but keep
+    /// the focused field, its selection and its history for the return.
+    pub fn deactivate(self: *ViewerCore) void {
+        self.cancelPress();
+        if (self.editor) |*ed| {
+            ed.cancelPreedit();
+            ed.typing = false;
+            ed.caret_visible = false;
+        }
     }
 
     pub fn editorFor(self: *ViewerCore, id: u32) ?*Editor {

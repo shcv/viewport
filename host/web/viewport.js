@@ -180,10 +180,10 @@ export class ViewportHost {
 
   restartBlink() {
     clearTimeout(this.blink);
-    if (!this.ui?.caret || this.composing || document.hidden) return;
+    if (!this.ui?.caret || this.composing || this.inactive || document.hidden) return;
     let visible = true;
     const tick = () => {
-      if (!this.ui?.caret || document.hidden || this.composing) return;
+      if (!this.ui?.caret || document.hidden || this.composing || this.inactive) return;
       visible = !visible;
       this.send("blink", { a: +visible });
       this.blink = setTimeout(tick, 530);
@@ -208,6 +208,7 @@ export class ViewportHost {
 
     on(this.layer, "focusin", e => {
       activeHost = this;
+      resume();
       if (this.syncing || idOf(e.target) === this.ui.focus) return;
       // HTMLElement.select() focuses the field before finishing its
       // selection. Let that operation finish, then copy the range back.
@@ -244,8 +245,18 @@ export class ViewportHost {
       this.pointers.clear();
       this.pinching = false;
       this.drag = this.composing = null;
-      send("blur");
+      // Focus may have moved into a frame. Otherwise the browser keeps the
+      // element, and so do we, for when the window is active again.
+      if (this.ui.focus && !this.layer.contains(document.activeElement)) send("blur");
+      this.inactive = true;
+      send("inactive");
     });
+    const resume = () => {
+      if (!this.inactive) return;
+      this.inactive = false;
+      if (this.ui.caret) send("blink", { a: 1 });
+    };
+    on(window, "focus", resume);
     on(document, "visibilitychange", () => this.restartBlink());
     for (const type of ["keydown", "keyup"]) on(window, type, e => {
       if (e.defaultPrevented || e.isComposing || this.composing || e.keyCode === 229) return;

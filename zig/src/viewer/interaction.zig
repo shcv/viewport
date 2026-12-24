@@ -23,6 +23,8 @@ pub const Event = union(enum) {
     adjust: struct { id: u32, value: f32 },
     cut,
     cancel_pointer,
+    /// The window lost the keyboard. Focus stays for when it returns.
+    deactivate,
 };
 
 pub const Result = struct {
@@ -147,6 +149,18 @@ pub const Router = struct {
     /// Call after an app patch. Preserve selection and history for an echo
     /// of our value. A different value is an authoritative replacement.
     pub fn reconcile(self: Router) !void {
+        // A field that is gone or has a new value must not undo to old text.
+        const parked = &self.core.parked;
+        var i = parked.items.len;
+        while (i > 0) {
+            i -= 1;
+            const old = &parked.items[i];
+            if (self.tree.node_index.get(old.id)) |n| {
+                if (n.node_type == .input and std.mem.eql(u8, n.props.value orelse "", old.current.text)) continue;
+            }
+            var gone = parked.orderedRemove(i);
+            gone.deinit();
+        }
         if (self.core.pressed_node != null and self.lookup(self.core.pressed_node) == null) self.core.cancelPress();
         if (self.core.hover_node != null and self.lookup(self.core.hover_node) == null) try self.send(.{ .kind = .hover });
         if (self.core.focus_node == null) return;
@@ -163,9 +177,17 @@ pub const Router = struct {
         if (self.core.editorFor(n.id)) |ed| {
             if (ed.multiline == multi and std.mem.eql(u8, ed.current.text, value)) return;
         }
-        const fresh = try editing.Editor.init(self.core.allocator, n.id, value, multi);
+        const next = self.core.resumeEditing(n.id, value, multi) orelse
+            try editing.Editor.init(self.core.allocator, n.id, value, multi);
+        if (self.core.editor) |*old| {
+            // Same field, new value from the app: the old history is void.
+            if (old.id == n.id) {
+                old.deinit();
+                self.core.editor = null;
+            }
+        }
         self.core.endEditing();
-        self.core.editor = fresh;
+        self.core.editor = next;
     }
 
     pub fn focus(self: Router, target: ?u32, keyboard: bool) !void {
@@ -209,6 +231,12 @@ pub const Router = struct {
             try self.send(.{ .kind = .hover });
             return handled;
         }
+        if (event == .deactivate) {
+            self.core.deactivate();
+            // Keys released in another window are never reported here.
+            try self.send(.{ .kind = .hover, .modifiers = 0 });
+            return handled;
+        }
         if (event == .adjust) return self.adjust(event.adjust.id, event.adjust.value);
         if (event == .input) return self.input(event.input);
         const ed = if (self.core.editor) |*editor| editor else return .{};
@@ -224,7 +252,7 @@ pub const Router = struct {
                 return self.commit(n, ed, changed, r.source);
             },
             .cut => return self.commit(n, ed, try ed.insert("", .keyboard), .keyboard),
-            .cancel_pointer, .input, .adjust => unreachable,
+            .cancel_pointer, .deactivate, .input, .adjust => unreachable,
         }
         return handled;
     }

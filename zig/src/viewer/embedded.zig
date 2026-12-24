@@ -216,6 +216,67 @@ test "embedded controls share IDs, hit testing and semantics through modal overl
     try t.expectEqual(out.atlas_revision, again.atlas_revision);
 }
 
+test "an inactive window keeps its place, and a field keeps its undo history" {
+    const t = std.testing;
+    var v = try Viewer.init(t.allocator);
+    defer v.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const c = controls.Controls{ .arena = arena.allocator() };
+    const Page = struct {
+        fn show(viewer: *Viewer, ctl: controls.Controls, first: ?[]const u8) !Frame {
+            var f = viewer.begin(ctl.arena, null, 300, 200);
+            const kids = try ctl.arena.alloc(types.VNode, 2);
+            kids[0] = ctl.field(10, .{ .value = first orelse "" });
+            if (first == null) kids[0].id = 12;
+            kids[1] = ctl.field(20, .{ .value = "x" });
+            try f.layoutRoot(.{ .id = 1, .node_type = .box, .props = .{}, .children = kids });
+            try f.router(0).reconcile();
+            return f;
+        }
+        fn undo(f: Frame) !interaction.Result {
+            return f.router(0).dispatch(.{ .input = .{ .kind = .key, .key_name = "z", .modifiers = types.Modifiers.control } });
+        }
+    };
+    var f = try Page.show(&v, c, "96");
+    try f.router(0).focus(10, false);
+    _ = try f.router(0).dispatch(.{ .text = .{ .value = "5" } });
+    v.core.editor.?.select(1, 3);
+    _ = try f.router(0).dispatch(.{ .preedit = .{ .value = "に" } });
+    _ = try f.router(0).dispatch(.deactivate);
+    f = try Page.show(&v, c, "965");
+    try t.expectEqual(@as(?u32, 10), v.core.focus_node);
+    try t.expectEqualStrings("65", v.core.editor.?.selected());
+    try t.expect(v.core.editor.?.preedit == null and !v.core.editor.?.caret_visible);
+
+    // Leave for another field, then come back.
+    try f.router(0).focus(20, false);
+    f = try Page.show(&v, c, "965");
+    try f.router(0).focus(10, false);
+    try t.expectEqual(@as(?u32, 10), (try Page.undo(f)).edited);
+    try t.expectEqualStrings("96", v.core.editor.?.current.text);
+    try f.router(0).focus(20, false);
+    f = try Page.show(&v, c, "96");
+    try f.router(0).focus(10, false);
+    try t.expect(try v.core.editor.?.restore(true));
+
+    // A new value, a missing field and an explicit reset each drop it.
+    for ([_]?[]const u8{ "97", null, "965" }) |other| {
+        f = try Page.show(&v, c, "965");
+        try f.router(0).focus(10, false);
+        _ = try f.router(0).dispatch(.{ .text = .{ .value = "1", .source = .paste } });
+        const now = try c.arena.dupe(u8, v.core.editor.?.current.text);
+        try f.router(0).focus(20, false);
+        try t.expectEqual(@as(usize, 1), v.core.parked.items.len);
+        if (other != null and std.mem.eql(u8, other.?, "965")) v.core.forgetEdits() else _ = try Page.show(&v, c, other);
+        try t.expectEqual(@as(usize, 0), v.core.parked.items.len);
+        f = try Page.show(&v, c, now);
+        try f.router(0).focus(10, false);
+        try t.expectEqual(@as(?u32, null), (try Page.undo(f)).edited);
+        try f.router(0).focus(null, false);
+    }
+}
+
 test "nonmodal layers participate in tab order, hit testing and slider capture" {
     const t = std.testing;
     const a = t.allocator;
