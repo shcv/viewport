@@ -25,7 +25,7 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
   const host = new ViewportHost(stage, {
     send, fail,
     gesture: p => snapshot?.ui.nodes.some(({ surface, bounds: r }) => surface &&
-      p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height) ? "surface" : null,
+      p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height) ? "surface" : "panel",
     wheel: () => {},
     scroll: y => send("scroll", { y }),
   });

@@ -8,7 +8,9 @@ use accesskit::{
 use serde::Deserialize;
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Deserialize)]
+/// The snapshot leaves out anything null or false.
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct Item {
     pub id: u32,
     parent: Option<u32>,
@@ -17,7 +19,6 @@ pub(super) struct Item {
     description: Option<String>,
     pub value: Option<String>,
     pub(super) bounds: Bounds,
-    #[serde(default)]
     pub(super) surface: bool,
     tab_index: i32,
     disabled: bool,
@@ -27,11 +28,9 @@ pub(super) struct Item {
     expanded: bool,
     pub read_only: bool,
     multiline: bool,
-    #[serde(default)]
     toggle: bool,
     range: Option<Range>,
     collection: Option<Collection>,
-    #[serde(default)]
     activatable: bool,
 }
 

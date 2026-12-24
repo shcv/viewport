@@ -295,16 +295,34 @@ does much less: no accessibility, one-pass layout. When everything is redrawn we
 when little changed, because it reuses unchanged views and we reuse nothing between frames.
 
 The model does not prevent that reuse. Our frame is plain data, so the library can compare two frames itself. GPUI's
-elements hold callbacks, so the app must say what changed. Order of work, by measured cost:
-1. Send the host only the accessibility nodes that changed. This is the largest cost in a browser.
-2. A virtual list as a component, so long lists build only the rows on screen.
-3. Keep layout for unchanged subtrees between frames. Wait for a real screen that needs it.
-4. Smaller elements: 960 bytes each, mostly unset properties.
+elements hold callbacks, so the app must say what changed. Both do layout on the CPU and use the GPU to fill pixels.
 
-**State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field),
+**Done about it (2026-12-23).** 100 rows, one desktop, through the C interface with real text: 0.48 ms, now 0.30 ms.
+- *Accessibility data.* Items leave out null and false, and carry a hash of their content. The browser skips an item
+  whose hash is unchanged. Together, writing, reading and checking 300 controls took about 0.42 ms, now 0.10 ms.
+  Rejected: sending only changes. An app may make several frames before its host reads one, so either side would have
+  to track what the other has. With hashes a missed frame does no harm.
+- *C interface.* Simple elements, buttons and checkboxes are written in place instead of copied. Building took 112 µs,
+  now 49 µs. Zig takes 27 µs for the same rows.
+- *Lists.* `widgets.list` and `vp_list` build only the rows on screen, so a million rows cost the same as a hundred,
+  about 0.12 ms. All rows have one height. The list needs two general primitives:
+  - `ui.size(node)`: the size from the last layout. If the next layout gives another, the interface is built once
+    more, so no frame is shown with a wrong size. Popups can use this too.
+  - `ui.scrolled(node, ...)`: the innermost area under the pointer scrolls, and passes it on when at its end.
+  When a focused row scrolls away, the list itself takes the focus, so that Tab and Page Down still work.
+
+**Element size: left at 960 bytes.** Most of it is optional properties that are unset, in the same struct for every
+kind of element. It costs build time only: doubling it takes building from 27 to 110 µs for 851 elements, and layout from
+99 to 103 µs. Halving it would save perhaps 15 µs, but moving rare properties elsewhere would complicate every use
+of them. Lists already keep the number of elements low.
+
+**Not done:** keeping layout for unchanged subtrees between frames. Wait for a real screen that needs it.
+
+**State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field, list),
 `include/viewport.h` (C). `examples/c` uses it, with a control of its own.
 
 **Not done, in order:**
 1. Primitives: general popups, right-click, images, app-supplied icons, and shadows, opacity, margins and wrapping
-   rows, which are accepted but not drawn. Shortcuts and scrolling inside components.
+   rows, which are accepted but not drawn. Shortcuts inside components, scroll bars, and scrolling by touch on the
+   desktop.
 4. A markup layer in the style of QML, producing the same calls.

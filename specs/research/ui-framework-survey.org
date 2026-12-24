@@ -91,7 +91,11 @@ desktop, release builds, 2026-12-23. The work is not identical, so read these as
 - GPUI is its own benchmark harness, median "window draw", with accessibility off. This may include handing work to
   the GPU, which the ImGui and Viewport figures leave out.
 - Viewport's figure includes the accessibility tree written as JSON. It leaves out the host reading it.
-- Viewport's components have no virtual list yet, so nothing of ours compares with GPUI's 0.41 ms.
+- These are from before the improvements in app-framework.md §13. After them, 100 rows take 0.30 ms and a list of any
+  length 0.12 ms.
+- GPUI does layout on the CPU too, with Taffy. The GPU only fills pixels, as in Viewport. Its benchmark used the real
+  GPU, which took 0.05 ms a frame. Ours takes at most 0.04 ms, plus 0.02 ms of CPU to hand the frame over.
+- At the time, Viewport's components had no virtual list, so nothing of ours compares with GPUI's 0.41 ms.
 - In Chromium, reading that JSON for 300 unchanged controls takes 59 µs and checking the DOM against it 229 µs.
   With 130 µs to write it, the accessibility data costs more than building, laying out and drawing.
 

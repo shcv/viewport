@@ -67,7 +67,7 @@ function updateControl(el, n, parent, active, composing, prefix) {
   attr(el, "aria-description", n.description);
   attr(el, "aria-disabled", n.disabled || null);
   attr(el, "data-action", n.action);
-  if ("disabled" in el) el.disabled = n.disabled;
+  if ("disabled" in el) el.disabled = !!n.disabled;
   if (n.role === "dialog") attr(el, "aria-modal", el.id === active);
   if (n.collection || el.hasAttribute("data-collection")) {
     const c = n.collection ?? {};
@@ -77,7 +77,7 @@ function updateControl(el, n, parent, active, composing, prefix) {
       level: c.level, posinset: c.position, setsize: c.position && (c.size || parent?.collection?.size),
       sort: c.sort, activedescendant: c.active && prefix + c.active, controls: c.controls && prefix + c.controls,
     })) attr(el, "aria-" + name, value || null);
-    if (n.role === "treeitem") attr(el, "aria-expanded", c.branch ? n.expanded : null);
+    if (n.role === "treeitem") attr(el, "aria-expanded", c.branch ? !!n.expanded : null);
   }
   if (n.range) {
     if (n.range.split) attr(el, "aria-orientation", n.range.split.stacked ? "horizontal" : "vertical");
@@ -91,7 +91,7 @@ function updateControl(el, n, parent, active, composing, prefix) {
     attr(el, "aria-valuenow", value);
     attr(el, "aria-valuetext", n.value);
   } else if (input(el)) {
-    el.readOnly = n.read_only;
+    el.readOnly = !!n.read_only;
     attr(el, "inputmode", n.input_mode);
     if (!composing && el.value !== (n.value ?? "")) el.value = n.value ?? "";
     attr(el, "aria-invalid", n.invalid || null);
@@ -99,12 +99,12 @@ function updateControl(el, n, parent, active, composing, prefix) {
     const value = n.value ?? n.name;
     if (!["listbox", "menu", "dialog", "group", "tablist", "grid", "rowgroup", "row", "tree", "list", "treeitem", "listitem", "columnheader", "rowheader", "gridcell"].includes(n.role) && el.textContent !== value) el.textContent = value;
   }
-  if (n.role === "checkbox" || n.role === "radio") attr(el, "aria-checked", n.checked);
-  if (["option", "tab", "row", "treeitem"].includes(n.role)) attr(el, "aria-selected", n.selected);
-  if (n.role === "button") attr(el, "aria-pressed", n.selected || n.toggle ? n.selected : null);
+  if (n.role === "checkbox" || n.role === "radio") attr(el, "aria-checked", !!n.checked);
+  if (["option", "tab", "row", "treeitem"].includes(n.role)) attr(el, "aria-selected", !!n.selected);
+  if (n.role === "button") attr(el, "aria-pressed", n.selected || n.toggle ? !!n.selected : null);
   if (n.role === "heading") attr(el, "aria-level", n.level ?? 2);
   if (n.role === "combobox") {
-    attr(el, "aria-expanded", n.expanded);
+    attr(el, "aria-expanded", !!n.expanded);
     attr(el, "aria-haspopup", "listbox");
     attr(el, "aria-controls", n.expanded ? active : null);
     attr(el, "aria-description", [n.value, n.description].filter(Boolean).join(". "));
@@ -157,7 +157,13 @@ export class ViewportHost {
       }
       // Preorder, so parents already exist. Keep unchanged elements in
       // place. Reparenting a live textbox would terminate its composition.
-      const last = new Map();
+      // An element is up to date if its data and its parent's are the same.
+      // The browser itself may have changed the ones the user typed in.
+      const last = new Map(), changed = new Set();
+      const check = new Set([ui.focus, this.touched, this.composing]);
+      const scoped = ui.scope !== this.scope;
+      this.scope = ui.scope;
+      this.touched = null;
       for (const n of ui.nodes) {
         const parent = this.controls.get(n.parent) ?? this.layer;
         const el = this.controls.get(n.id) ?? makeControl(n, this.prefix);
@@ -165,6 +171,9 @@ export class ViewportHost {
         if (next !== el) parent.insertBefore(el, next);
         last.set(parent, el);
         this.controls.set(n.id, el);
+        if (el.vpHash === n.hash && !changed.has(n.parent) && !scoped && !check.has(n.id)) continue;
+        if (el.vpHash !== n.hash) changed.add(n.id);
+        el.vpHash = n.hash;
         el.inert = !!ui.scope && !n.parent && n.id !== ui.scope && !(n.role === "combobox" && n.expanded);
         updateControl(el, n, nodes.get(n.parent), this.prefix + ui.scope, this.composing === n.id, this.prefix);
       }
@@ -298,6 +307,7 @@ export class ViewportHost {
       }
     });
     on(this.layer, "input", e => {
+      this.touched = idOf(e.target);
       if (e.target.type === "range") {
         send("adjust", { target: idOf(e.target), x: e.target.valueAsNumber });
         return;
@@ -406,8 +416,7 @@ export class ViewportHost {
       if (gesture === "orbit") this.wheel({ ...p, ratio: zoom });
       else if (gesture === "surface") {
         if (!send("gesture", { ...p, zoom })) return;
-      } else if (gesture === "panel") this.scroll(delta);
-      else return;
+      } else if (gesture !== "panel" || this.scroll(delta) === false) return; // The page may scroll instead.
       e.preventDefault();
     }, { passive: false });
   }

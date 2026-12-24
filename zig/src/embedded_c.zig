@@ -91,57 +91,22 @@ const App = struct {
 
     fn makeNode(self: *App, a: Allocator, n: *const c.VpNode) !VNode {
         const ctrl = Controls{ .arena = a };
-        for ([_]f32{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.scroll_top, n.line_height, n.min_text_size, n.scroll_left }) |v| {
-            if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
+        if (simple(n.kind)) |node_type| {
+            var v: VNode = .{ .id = n.id, .node_type = node_type, .children = &.{}, .props = .{} };
+            try fill(a, n, node_type, &v.props);
+            return v;
         }
         const label = try copy(a, n.label) orelse "";
         const value = try copy(a, n.value) orelse "";
         const action = try copy(a, n.action);
         const disabled = n.flags & c.VP_DISABLED != 0;
-        var states: std.ArrayList([]const u8) = .empty;
-        inline for (.{ c.VP_SELECTED, c.VP_DISABLED, c.VP_INVALID, c.VP_READ_ONLY, c.VP_CHECKED, c.VP_EXPANDED }, .{ "selected", "disabled", "invalid", "read-only", "checked", "expanded" }) |flag, name| {
-            if (n.flags & flag != 0) try states.append(a, name);
-        }
+        const states = statesOf(n.flags);
         const id = n.id;
         var v: VNode = switch (n.kind) {
-            c.VP_COLUMN, c.VP_ROW, c.VP_SCROLL, c.VP_DIALOG, c.VP_LISTBOX => .{
-                .id = id,
-                .node_type = if (n.kind == c.VP_SCROLL) .scroll else .box,
-                .children = &.{},
-                .props = .{
-                    .direction = if (n.kind == c.VP_ROW) .row else .column,
-                    .@"align" = if (n.flags & c.VP_CENTER != 0) .center else .stretch,
-                    .scroll_top = n.scroll_top,
-                    .role = switch (n.kind) {
-                        c.VP_DIALOG => .dialog,
-                        c.VP_LISTBOX => .listbox,
-                        else => if (label.len > 0) .group else null,
-                    },
-                    .name = label,
-                    .background = if (n.parent == 0) .token(Token.surface) else null,
-                },
-            },
-            c.VP_TEXT, c.VP_HEADING, c.VP_STATUS => .{
-                .id = id,
-                .node_type = .text,
-                .children = &.{},
-                .props = .{
-                    .content = label,
-                    .role = switch (n.kind) {
-                        c.VP_HEADING => .heading,
-                        c.VP_STATUS => .status,
-                        else => null,
-                    },
-                    .color = .token(Token.text_primary),
-                    .weight = if (n.kind == c.VP_HEADING) .bold else null,
-                    .text_align = if (n.flags & c.VP_CENTER != 0) .center else .left,
-                },
-            },
-            c.VP_BUTTON => try ctrl.button(id, .{ .label = label, .action = action, .primary = n.flags & c.VP_PRIMARY != 0, .states = states.items }),
+            c.VP_BUTTON => try ctrl.button(id, .{ .label = label, .action = action, .primary = n.flags & c.VP_PRIMARY != 0, .states = states }),
             c.VP_CHECKBOX => try ctrl.checkbox(id, .{ .label = label, .action = action, .checked = n.flags & c.VP_CHECKED != 0, .disabled = disabled }),
             c.VP_COMBOBOX => try ctrl.combo(id, .{ .name = label, .value = value, .action = action, .expanded = n.flags & c.VP_EXPANDED != 0, .disabled = disabled }),
-            c.VP_OPTION => try ctrl.listItem(id, .{ .label = label, .states = states.items }),
-            c.VP_FIELD => ctrl.field(id, .{ .name = label, .value = value, .placeholder = try copy(a, n.placeholder) orelse "", .states = states.items }),
+            c.VP_OPTION => try ctrl.listItem(id, .{ .label = label, .states = states }),
             c.VP_SPLITTER => try ctrl.splitter(id, n.parent, .{
                 .name = label,
                 .percent = n.range_value,
@@ -156,17 +121,83 @@ const App = struct {
                 .action = action,
                 .range = .{ .min = n.range_min, .max = n.range_max, .step = if (n.range_step == 0) 1 else n.range_step, .value = n.range_value },
             }),
-            c.VP_SURFACE => .{ .id = id, .node_type = .canvas, .children = &.{}, .props = .{ .surface = true, .name = label, .role = .img, .interactive = .focusable } },
-            c.VP_SEPARATOR => .{ .id = id, .node_type = .separator, .children = &.{}, .props = .{} },
             else => return error.UnknownNodeKind,
         };
-        if (v.node_type == .box or v.node_type == .scroll or v.node_type == .text) v.props.states = states.items;
+        if (v.node_type == .box) v.props.states = states;
         // Reserve private child IDs independently of the app's numbering.
         try self.numberChildren(v.children);
-        const p = &v.props;
-        p.action = action;
+        try adjust(a, n, &v.props);
+        return v;
+    }
+
+    /// Kinds that are one element without parts of their own.
+    fn simple(kind: u32) ?vp.types.NodeType {
+        return switch (kind) {
+            c.VP_COLUMN, c.VP_ROW, c.VP_DIALOG, c.VP_LISTBOX => .box,
+            c.VP_SCROLL => .scroll,
+            c.VP_TEXT, c.VP_HEADING, c.VP_STATUS => .text,
+            c.VP_FIELD => .input,
+            c.VP_SURFACE => .canvas,
+            c.VP_SEPARATOR => .separator,
+            else => null,
+        };
+    }
+
+    /// Write the properties of a simple kind in place. They start empty.
+    fn fill(a: Allocator, n: *const c.VpNode, node_type: vp.types.NodeType, p: *vp.types.NodeProps) !void {
+        const label = try copy(a, n.label) orelse "";
+        switch (node_type) {
+            .box, .scroll => {
+                p.direction = if (n.kind == c.VP_ROW) .row else .column;
+                p.@"align" = if (n.flags & c.VP_CENTER != 0) .center else .stretch;
+                p.scroll_top = n.scroll_top;
+                p.role = switch (n.kind) {
+                    c.VP_DIALOG => .dialog,
+                    c.VP_LISTBOX => .listbox,
+                    else => if (label.len > 0) .group else null,
+                };
+                p.name = label;
+                if (n.parent == 0) p.background = .token(Token.surface);
+                p.states = statesOf(n.flags);
+            },
+            .text => {
+                p.content = label;
+                p.role = switch (n.kind) {
+                    c.VP_HEADING => .heading,
+                    c.VP_STATUS => .status,
+                    else => null,
+                };
+                p.color = .token(Token.text_primary);
+                if (n.kind == c.VP_HEADING) p.weight = .bold;
+                p.text_align = if (n.flags & c.VP_CENTER != 0) .center else .left;
+                p.states = statesOf(n.flags);
+            },
+            .input => {
+                p.* = vp.widgets.field_look;
+                p.name = label;
+                p.value = try copy(a, n.value) orelse "";
+                p.placeholder = try copy(a, n.placeholder) orelse "";
+                p.states = statesOf(n.flags);
+            },
+            .canvas => {
+                p.surface = true;
+                p.name = label;
+                p.role = .img;
+                p.interactive = .focusable;
+            },
+            else => {},
+        }
+        try adjust(a, n, p);
+    }
+
+    /// Apply what any kind can have.
+    fn adjust(a: Allocator, n: *const c.VpNode, p: *vp.types.NodeProps) !void {
+        for ([_]f32{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.scroll_top, n.line_height, n.min_text_size, n.scroll_left }) |v| {
+            if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
+        }
+        p.action = try copy(a, n.action);
         p.description = try copy(a, n.description);
-        p.disabled = disabled;
+        p.disabled = n.flags & c.VP_DISABLED != 0;
         p.toggle = n.flags & c.VP_TOGGLE != 0;
         p.multiline = n.flags & c.VP_MULTILINE != 0;
         if (n.flags & c.VP_KEEP_FOCUS != 0) {
@@ -256,7 +287,6 @@ const App = struct {
             p.size_rules = lists[0].items;
             p.height_rules = lists[1].items;
         }
-        return v;
     }
 
     fn numberChildren(self: *App, children: []VNode) !void {
@@ -286,6 +316,17 @@ const App = struct {
         out.* = .{ .scene = try f.drawList(self.scale), .state = bytes(state) };
     }
 };
+
+fn statesOf(flags: u32) []const []const u8 {
+    return vp.ui.states(.{
+        .selected = flags & c.VP_SELECTED != 0,
+        .disabled = flags & c.VP_DISABLED != 0,
+        .invalid = flags & c.VP_INVALID != 0,
+        .@"read-only" = flags & c.VP_READ_ONLY != 0,
+        .checked = flags & c.VP_CHECKED != 0,
+        .expanded = flags & c.VP_EXPANDED != 0,
+    });
+}
 
 /// A literal color, or "@name" for one that follows the theme and state.
 fn paintColor(a: Allocator, ptr: [*c]const u8) !?vp.types.ColorRef {
@@ -449,7 +490,8 @@ fn translate(app: *App, e: *const c.VpEvent) !vp.ui.Event {
     if (!std.math.isFinite(e.x) or !std.math.isFinite(e.y)) return error.InvalidPoint;
     const selection: vp.editor.Selection = .{ .anchor = e.a, .caret = e.b };
     const ev: vp.interaction.Event = switch (kind) {
-        .layout, .scroll, .gesture => return .none,
+        .layout, .gesture => return .none,
+        .scroll => return .{ .scroll = .{ e.x, e.y } },
         .action => return .{ .action = text },
         .adjust => return .{ .input = .{ .adjust = .{ .id = e.target, .value = e.x } } },
         .down, .move, .up, .click => .{ .input = .{
@@ -507,6 +549,7 @@ fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
     return switch (try translate(app, e)) {
         .none => .{ .handled = std.mem.eql(u8, try slice(e.kind), "blink") },
         .input => |ev| try f.router(0).dispatch(ev),
+        .scroll => .{},
         .action => error.UnknownEvent,
     };
 }
@@ -590,6 +633,27 @@ fn place(app: *App, key: [*c]const u8, n: ?*const c.VpNode, open: bool) u32 {
     }).*;
     // A splitter measures itself against the element it is in.
     spec.parent = if (ui.parent()) |p| p.id else 0;
+    if (App.simple(spec.kind)) |node_type| {
+        const node = if (open) ui.begin(keyOf(key), node_type, .{}) else ui.add(keyOf(key), node_type, .{});
+        App.fill(ui.arena, &spec, node_type, &node.props) catch |err| ui.fail(err);
+        return node.id;
+    }
+    if (!open and (spec.kind == c.VP_BUTTON or spec.kind == c.VP_CHECKBOX)) {
+        const disabled = spec.flags & c.VP_DISABLED != 0;
+        const node = if (spec.kind == c.VP_BUTTON) widgets.buttonNode(ui, keyOf(key), .{
+            .label = str(ui, spec.label),
+            .primary = spec.flags & c.VP_PRIMARY != 0,
+            .selected = spec.flags & c.VP_SELECTED != 0,
+            .disabled = disabled,
+        }) else widgets.checkboxNode(ui, keyOf(key), .{
+            .label = str(ui, spec.label),
+            .checked = spec.flags & c.VP_CHECKED != 0,
+            .disabled = disabled,
+        });
+        node.props.states = statesOf(spec.flags);
+        App.adjust(ui.arena, &spec, &node.props) catch |err| ui.fail(err);
+        return node.id;
+    }
     const v = app.makeNode(ui.arena, &spec) catch |err| blk: {
         ui.fail(err);
         break :blk VNode{ .id = 0, .node_type = .box, .props = .{}, .children = &.{} };
@@ -676,4 +740,30 @@ export fn vp_tabs(app: *App, key: [*c]const u8, name: [*c]const u8, labels: ?[*]
 export fn vp_number(app: *App, key: [*c]const u8, name: [*c]const u8, value: f64, min: f64, max: f64, step: f64, decimals: u32) f64 {
     const ui = build(app) orelse return value;
     return widgets.number(ui, keyOf(key), .{ .name = str(ui, name), .value = value, .min = min, .max = max, .step = step, .decimals = @intCast(@min(decimals, 12)) }) orelse value;
+}
+
+export fn vp_list(app: *App, key: [*c]const u8, out: *c.VpList) void {
+    out.first = 0;
+    out.end = 0;
+    out.id = 0;
+    out.rows = null;
+    const ui = build(app) orelse return;
+    const rows = ui.arena.create(widgets.Rows) catch |err| return ui.fail(err);
+    rows.* = widgets.list(ui, keyOf(key), .{ .name = str(ui, out.name), .count = out.count, .row_height = out.row_height });
+    out.first = rows.first;
+    out.end = rows.end;
+    out.id = rows.node.id;
+    out.rows = rows;
+}
+
+export fn vp_list_row(app: *App, list: *const c.VpList, key: u64, index: usize) u32 {
+    _ = build(app) orelse return 0;
+    const rows: *const widgets.Rows = @ptrCast(@alignCast(list.rows orelse return 0));
+    return rows.row(key, index).id;
+}
+
+export fn vp_list_close(app: *App, list: *const c.VpList) void {
+    _ = build(app) orelse return;
+    const rows: *const widgets.Rows = @ptrCast(@alignCast(list.rows orelse return));
+    rows.close();
 }

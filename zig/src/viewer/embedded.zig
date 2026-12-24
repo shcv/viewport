@@ -44,6 +44,20 @@ pub const Snapshot = struct {
     selection: ?@import("editor.zig").Selection = null,
     caret: ?Rect = null,
     composing: bool = false,
+    arena: Allocator,
+
+    pub fn jsonStringify(self: Snapshot, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("nodes");
+        try jw.beginWriteRaw();
+        try jw.writer.writeAll(semantics.encode(self.arena, self.nodes) catch return error.WriteFailed);
+        jw.endWriteRaw();
+        inline for (.{ "focus", "hover", "pressed", "scope", "selection", "caret", "composing" }) |name| {
+            try jw.objectField(name);
+            try jw.write(@field(self, name));
+        }
+        try jw.endObject();
+    }
 };
 
 fn ignore(_: ?*anyopaque, _: core_mod.OutMessage) void {}
@@ -137,6 +151,7 @@ pub const Frame = struct {
             .hover = core.hover_node,
             .pressed = core.pressed_node orelse core.keyboard_pressed,
             .scope = self.scope,
+            .arena = self.arena,
         };
         if (core.editor) |*ed| {
             if (self.tree.node_index.get(ed.id)) |n| {

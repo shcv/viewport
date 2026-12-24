@@ -14,7 +14,8 @@
 //!     const frame = try host.finish();
 //!
 //! The loop runs once, or twice if a component used the event, so that every
-//! element shows the data after the change. Only the last tree is laid out.
+//! element shows the data after the change. Layout follows the last run. If a
+//! component asked for a size that layout then changed, there is one more run.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
@@ -38,6 +39,8 @@ pub const Event = union(enum) {
     /// Build again, for example after a resize or new app data.
     none,
     input: interaction.Event,
+    /// Move the scroll area under the pointer by this much, x then y.
+    scroll: [2]f32,
     /// Run a control by its action name, for a menu, shortcut or agent.
     action: []const u8,
 };
@@ -60,6 +63,9 @@ const Input = struct {
     modifiers: u32 = 0,
     /// The focused element and everything around it, for `pressed`.
     path: []const u32 = &.{},
+    scroll: [2]f32 = .{ 0, 0 },
+    /// Everything under the pointer, for `scrolled`.
+    under: []const u32 = &.{},
 };
 
 pub const Ui = struct {
@@ -178,6 +184,32 @@ pub const Ui = struct {
         return ui.take(true);
     }
 
+    /// Move `offset`, between 0 and `limit`, if the user scrolled down or up
+    /// over this element. Ask after building the children. An area that can
+    /// go no further leaves the rest to the one around it.
+    pub fn scrolled(ui: *Ui, node: *const Node, offset: *f64, limit: f64) bool {
+        if (std.mem.indexOfScalar(u32, ui.input.under, node.id) == null) return false;
+        const to = std.math.clamp(offset.* + ui.input.scroll[1], 0, @max(0, limit));
+        if (to == offset.*) return false;
+        offset.* = to;
+        ui.input.under = &.{};
+        return ui.take(true);
+    }
+
+    /// The width and height of a keyed element, or zeros while unknown. This
+    /// is from the last layout. If the next one differs, the interface is
+    /// built once more, so what is shown always used the right size. Ask only
+    /// about elements whose size does not depend on the answer.
+    pub fn size(ui: *Ui, node: *const Node) [2]f32 {
+        const slot = ui.host.sizes.getOrPut(ui.host.allocator, node.id) catch |err| {
+            ui.fail(err);
+            return .{ 0, 0 };
+        };
+        if (!slot.found_existing) slot.value_ptr.* = .{ .value = .{ 0, 0 } };
+        slot.value_ptr.pass = ui.host.pass;
+        return slot.value_ptr.value;
+    }
+
     pub fn focused(ui: *const Ui, node: *const Node) bool {
         return ui.host.viewer.core.focus_node == node.id;
     }
@@ -218,15 +250,15 @@ pub const Ui = struct {
     pub const Memory = struct { data: []align(16) u8, new: bool };
 
     /// Untyped `state`, for other languages. New memory is zero.
-    pub fn memory(ui: *Ui, name: anytype, size: usize, kind: ?*const anyopaque) !Memory {
+    pub fn memory(ui: *Ui, name: anytype, len: usize, kind: ?*const anyopaque) !Memory {
         const path = std.hash.int((ui.hash(name) orelse return error.MissingKey) ^ 0x5747_4154_4553);
         const entry = try ui.host.entry(path);
         entry.pass = ui.host.pass;
         if (entry.state) |old| {
-            if (entry.kind != kind or old.len != size) return error.StateTypeChanged;
+            if (entry.kind != kind or old.len != len) return error.StateTypeChanged;
             return .{ .data = old, .new = false };
         }
-        const data = try ui.host.allocator.alignedAlloc(u8, .@"16", size);
+        const data = try ui.host.allocator.alignedAlloc(u8, .@"16", len);
         @memset(data, 0);
         entry.state = data;
         entry.kind = kind;
@@ -323,9 +355,12 @@ pub const Host = struct {
     /// The build now on screen.
     shown: u64 = 0,
     focus_after: ?u32 = null,
+    /// Sizes that components asked for.
+    sizes: std.AutoHashMapUnmanaged(u32, struct { value: [2]f32, pass: u64 = 0 }) = .empty,
+    pointer: [2]f32 = .{ -1, -1 },
     ui: Ui = undefined,
     view: View = undefined,
-    phase: enum { idle, ready, first, again } = .idle,
+    phase: enum { idle, ready, first, again, settle } = .idle,
 
     pub fn init(allocator: Allocator) !Host {
         return .{
@@ -339,6 +374,7 @@ pub const Host = struct {
         var it = self.known.valueIterator();
         while (it.next()) |e| if (e.state) |s| self.allocator.free(s);
         self.known.deinit(self.allocator);
+        self.sizes.deinit(self.allocator);
         for (&self.arenas) |*a| a.deinit();
         self.viewer.deinit();
     }
@@ -360,11 +396,22 @@ pub const Host = struct {
         var in: Input = .{};
         switch (event) {
             .none => return in,
+            .scroll => |by| {
+                in.scroll = by;
+                const x, const y = self.pointer;
+                var under: std.ArrayList(u32) = .empty;
+                try beneath(f.arena, f.tree.root, x, y, &under);
+                in.under = under.items;
+            },
             .action => |name| {
                 const node = if (f.scope) |id| f.tree.node_index.get(id) else f.tree.root;
                 if (named(node, name)) |n| in.result = .{ .handled = true, .activated = n.id };
             },
             .input => |e| {
+                if (e == .input) switch (e.input.kind) {
+                    .pointer_down, .pointer_move, .pointer_up => self.pointer = .{ e.input.x orelse -1, e.input.y orelse -1 },
+                    else => {},
+                };
                 in.result = try f.router(0).dispatch(e);
                 if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
                     in.key = e.input.key_name;
@@ -385,21 +432,19 @@ pub const Host = struct {
         switch (self.phase) {
             .idle => return null,
             .ready => return try self.start(.first),
-            .first, .again => {},
+            .first, .again, .settle => {},
         }
         const ui = &self.ui;
-        const again = self.phase == .first and ui.used;
+        const phase = self.phase;
         self.phase = .idle;
         ui.pop();
         if (ui.problem) |err| return err;
         if (ui.depth != 0) return error.MissingEnd;
-        if (again) {
-            self.handled = true;
-            ui.input = .{};
-            return try self.start(.again);
-        }
-        try self.show();
-        return null;
+        const rebuild = phase == .first and ui.used;
+        if (rebuild) self.handled = true;
+        if (!rebuild and try self.show(phase == .settle)) return null;
+        ui.input = .{};
+        return try self.start(if (rebuild) .again else .settle);
     }
 
     fn start(self: *Host, phase: @TypeOf(@as(Host, undefined).phase)) !*Ui {
@@ -419,15 +464,30 @@ pub const Host = struct {
         return ui;
     }
 
-    fn show(self: *Host) !void {
-        self.current +%= 1;
-        self.frame = self.viewer.begin(self.ui.arena, self.view.stack, self.view.width, self.view.height);
-        const f = &self.frame.?;
+    /// Lay out what was built and make it the current frame, unless a
+    /// component used a size that turned out different.
+    fn show(self: *Host, final: bool) !bool {
+        var f = self.viewer.begin(self.ui.arena, self.view.stack, self.view.width, self.view.height);
         f.tree.root = self.ui.root;
         f.tree.node_index = self.ui.index;
-        errdefer self.frame = null;
         try f.arrange(self.ui.root, f.size);
+        var same = true;
+        var it = self.sizes.iterator();
+        while (it.next()) |e| {
+            const box = if (e.value_ptr.pass == self.pass) f.bounds(e.key_ptr.*) else null;
+            const now: [2]f32 = if (box) |b| .{ b.width, b.height } else {
+                self.sizes.removeByPtr(e.key_ptr);
+                continue;
+            };
+            if (std.mem.eql(f32, &now, &e.value_ptr.value)) continue;
+            e.value_ptr.value = now;
+            same = false;
+        }
+        if (!same and !final) return false;
+        self.current +%= 1;
+        self.frame = f;
         self.shown = self.pass;
+        return true;
     }
 
     /// Bring focus, presses and text editing in line with the new frame. This
@@ -482,6 +542,14 @@ fn named(maybe: ?*Node, name: []const u8) ?*Node {
     if (node.props.action) |a| if (node.props.interactive == .clickable and std.mem.eql(u8, a, name)) return node;
     for (node.children.items) |child| if (named(child, name)) |n| return n;
     return null;
+}
+
+fn beneath(a: Allocator, maybe: ?*Node, x: f32, y: f32, out: *std.ArrayList(u32)) !void {
+    const node = maybe orelse return;
+    const r = node.computed_layout orelse return;
+    const over = x >= r.x and y >= r.y and x < r.x + r.width and y < r.y + r.height;
+    if (over) try out.append(a, node.id) else if (node.node_type == .scroll) return;
+    for (node.children.items) |child| try beneath(a, child, x, y, out);
 }
 
 fn trace(a: Allocator, maybe: ?*Node, id: u32, out: *std.ArrayList(u32)) !bool {

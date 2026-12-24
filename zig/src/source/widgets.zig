@@ -4,6 +4,7 @@ const std = @import("std");
 const types = @import("../core/types.zig");
 const looks = @import("controls.zig");
 const ui_mod = @import("ui.zig");
+const Window = @import("collection.zig").Window;
 const Token = @import("../core/slots.zig").TokenSlot;
 const Ui = ui_mod.Ui;
 const Node = ui_mod.Node;
@@ -60,7 +61,7 @@ const tab_look = look: {
     p.background = tint(.item);
     break :look p;
 };
-const field_look: Props = .{
+pub const field_look: Props = .{
     .role = .textbox,
     .min_height = looks.HEIGHT,
     .padding = .{ .axis = .{ 4, 8 } },
@@ -126,6 +127,11 @@ pub const Button = struct {
 
 /// Returns whether it was clicked.
 pub fn button(ui: *Ui, key: anytype, o: Button) bool {
+    return ui.clicked(buttonNode(ui, key, o));
+}
+
+/// The button itself, for components which change more of it.
+pub fn buttonNode(ui: *Ui, key: anytype, o: Button) *Node {
     const node = if (o.primary) ui.begin(key, .box, primary_look) else ui.begin(key, .box, button_look);
     defer ui.end();
     const on = states(.{ .selected = o.selected, .disabled = o.disabled });
@@ -139,11 +145,11 @@ pub fn button(ui: *Ui, key: anytype, o: Button) bool {
         if (o.icon_only) {
             node.props.width = .{ .number = looks.HEIGHT };
             node.props.padding = null;
-            return ui.clicked(node);
+            return node;
         }
     }
     caption(ui, o.label, color, on);
-    return ui.clicked(node);
+    return node;
 }
 
 pub const Check = struct {
@@ -155,6 +161,10 @@ pub const Check = struct {
 
 /// Returns whether it was toggled.
 pub fn checkbox(ui: *Ui, key: anytype, o: Check) bool {
+    return ui.clicked(checkboxNode(ui, key, o));
+}
+
+pub fn checkboxNode(ui: *Ui, key: anytype, o: Check) *Node {
     const node = ui.begin(key, .box, check_look);
     defer ui.end();
     const on = states(.{ .checked = o.checked, .disabled = o.disabled });
@@ -166,7 +176,7 @@ pub fn checkbox(ui: *Ui, key: anytype, o: Check) bool {
     if (o.checked) icon(ui, .check, 16, tint(.primary_text), on);
     ui.end();
     caption(ui, o.label, tint(.button_text), on);
-    return ui.clicked(node);
+    return node;
 }
 
 pub const Field = struct {
@@ -200,12 +210,12 @@ pub fn field(ui: *Ui, key: anytype, o: Field) ?[]const u8 {
 /// One choice out of a few. Returns the new choice. Arrow keys, Home and End
 /// move it, and Tab goes past the other tabs.
 pub fn tabs(ui: *Ui, key: anytype, name: []const u8, labels: []const []const u8, selected: usize) ?usize {
-    const list = ui.begin(key, .box, .{ .direction = .row, .gap = 4, .role = .tablist });
+    const strip = ui.begin(key, .box, .{ .direction = .row, .gap = 4, .role = .tablist });
     defer ui.end();
-    list.props.name = name;
+    strip.props.name = name;
     if (labels.len == 0) return null;
     const last = labels.len - 1;
-    const moved: ?usize = if (ui.pressed(list, "ArrowRight")) (if (selected >= last) 0 else selected + 1) else if (ui.pressed(list, "ArrowLeft")) (if (selected == 0) last else selected - 1) else if (ui.pressed(list, "Home")) 0 else if (ui.pressed(list, "End")) last else null;
+    const moved: ?usize = if (ui.pressed(strip, "ArrowRight")) (if (selected >= last) 0 else selected + 1) else if (ui.pressed(strip, "ArrowLeft")) (if (selected == 0) last else selected - 1) else if (ui.pressed(strip, "Home")) 0 else if (ui.pressed(strip, "End")) last else null;
     var chosen = moved;
     for (labels, 0..) |label, i| {
         const tab = ui.begin(i, .box, tab_look);
@@ -275,4 +285,88 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
     draft.on = false;
     const v = std.math.clamp(o.value + step, o.min, o.max);
     return if (v != o.value) v else null;
+}
+
+pub const List = struct {
+    name: []const u8,
+    count: usize,
+    row_height: f32,
+};
+
+/// The rows of a list to build now. See `list`.
+pub const Rows = struct {
+    ui: *Ui,
+    /// Fills the space left over by default. Set `flex` to null and give it a
+    /// height otherwise. It cannot take its height from the rows.
+    node: *Node,
+    first: usize,
+    end: usize,
+    state: *State,
+
+    const State = struct { window: Window = .{}, focus: ?u32 = null, inside: bool = false };
+
+    /// Open a row. Close it with `ui.end()`. The key is the item's own ID, so
+    /// that the row keeps its focus and state when the order changes.
+    pub fn row(self: Rows, key: anytype, index: usize) *Node {
+        const node = self.ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .gap = 8, .role = .listitem });
+        node.props.height = .{ .number = self.state.window.pitch };
+        node.props.collection = .{ .position = @intCast(index + 1), .size = self.state.window.count };
+        return node;
+    }
+
+    /// Close the list and handle scrolling. The wheel, touch, Page Up and
+    /// Page Down move it, and it follows the keyboard focus.
+    pub fn close(self: Rows) void {
+        const ui = self.ui;
+        const s = self.state;
+        const w = &s.window;
+        ui.end();
+        const at = w.offset;
+        const page = @max(w.pitch, w.height - w.pitch);
+        if (ui.pressed(self.node, "PageDown")) w.scroll(page);
+        if (ui.pressed(self.node, "PageUp")) w.scroll(-page);
+        _ = ui.scrolled(self.node, &w.offset, w.limit());
+
+        const focus = ui.host.viewer.core.focus_node;
+        if (focus != s.focus or s.inside) {
+            const found: ?usize = if (focus) |id| for (self.node.children.items, self.first..) |child, i| {
+                if (holds(child, id)) break i;
+            } else null else null;
+            if (found) |i| {
+                if (focus != s.focus) w.reveal(@intCast(i));
+            } else if (s.inside and focus != null and focus == s.focus) {
+                // Its row scrolled away. Stay in the list, for the keyboard.
+                ui.focus(self.node);
+            }
+            s.inside = found != null;
+            s.focus = focus;
+        }
+        if (w.offset != at) ui.refresh();
+    }
+};
+
+fn holds(node: *const Node, id: u32) bool {
+    if (node.id == id) return true;
+    for (node.children.items) |child| if (holds(child, id)) return true;
+    return false;
+}
+
+/// A list of any length with rows of one height. Only the rows on screen, and
+/// two on each side for the Tab key, are built:
+///
+///     const rows = widgets.list(ui, "walls", .{ .name = "Walls", .count = walls.len, .row_height = 32 });
+///     defer rows.close();
+///     for (rows.first..rows.end) |i| {
+///         _ = rows.row(walls[i].id, i);
+///         defer ui.end();
+///         _ = widgets.text(ui, walls[i].name);
+///     }
+pub fn list(ui: *Ui, key: anytype, o: List) Rows {
+    const node = ui.begin(key, .scroll, .{ .flex = 1, .role = .list, .interactive = .focusable, .tab_index = -1 });
+    node.props.name = o.name;
+    const s = ui.state("list", Rows.State, .{});
+    s.window.configure(std.math.cast(u32, o.count) orelse std.math.maxInt(u32), o.row_height, ui.size(node)[1]);
+    const part = s.window.visible(2);
+    node.props.scroll_top = part.scroll_top;
+    return .{ .ui = ui, .node = node, .first = part.first, .end = part.end, .state = s };
 }

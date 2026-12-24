@@ -22,6 +22,8 @@ typedef struct {
 } Panel;
 
 static const char *const counts[] = { "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12" };
+static const char *const names[] = { "Bar 1", "Bar 2", "Bar 3", "Bar 4", "Bar 5", "Bar 6",
+                                     "Bar 7", "Bar 8", "Bar 9", "Bar 10", "Bar 11", "Bar 12" };
 
 static void set_title(Panel *app, VpBytes text) {
     char *next = (char *)vp_alloc(text.len + 1);
@@ -92,7 +94,22 @@ static const char *build(Panel *app) {
         if (app->chart && vp_clicked(ui, vp_object_id(ui, app->chart, (uint64_t)i)))
             app->selected = app->selected == i + 1 ? 0 : i + 1;
     if (app->selected > app->bars) app->selected = 0;
+
+    vp_open(ui, NULL, &(VpNode){ .kind = VP_ROW, .flex = 1, .gap = 12 });
+    vp_open(ui, NULL, &(VpNode){ .kind = VP_COLUMN, .width = 90 });
+    VpList list = { .name = "Bars", .count = (size_t)app->bars, .row_height = 36 };
+    vp_list(ui, "list", &list);
+    for (size_t i = list.first; i < list.end; ++i) {
+        vp_list_row(ui, &list, i, i);
+        if (vp_clicked(ui, vp_add(ui, "pick", &(VpNode){ .kind = VP_BUTTON, .label = names[i], .flex = 1,
+                .flags = VP_TOGGLE | (app->selected == (int)i + 1 ? VP_SELECTED : 0) })))
+            app->selected = app->selected == (int)i + 1 ? 0 : (int)i + 1;
+        vp_close(ui);
+    }
+    vp_list_close(ui, &list);
+    vp_close(ui);
     app->chart = vp_add(ui, "chart", &(VpNode){ .kind = VP_SURFACE, .label = "Chart", .description = app->title, .flex = 1 });
+    vp_close(ui);
     vp_close(ui);
     return color;
 }
@@ -109,8 +126,6 @@ static int32_t update(void *user, const VpView *view, const VpEvent *event, VpFr
     CHECK(!vp_ui_bounds(ui, app->chart, &box));
     if (app->show && box.width > 64 && box.height > 70) {
         /* One semantic object per bar. A bar may use many draw calls. */
-        const char *names[] = {"Bar 1", "Bar 2", "Bar 3", "Bar 4", "Bar 5", "Bar 6",
-                               "Bar 7", "Bar 8", "Bar 9", "Bar 10", "Bar 11", "Bar 12"};
         VpRect paper = { 0, 0, box.width, box.height };
         VpRect text = { 16, 12, box.width - 32, 24 };
         CHECK(!vp_ui_draw(ui, app->chart, paper, "#e8eef6", NULL, 8));

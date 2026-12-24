@@ -69,6 +69,22 @@ try {
   assert.equal(await next.getByRole("button", { name: "Red" }).getAttribute("aria-pressed"), "false");
   await stable();
   assert(!(await chart.screenshot()).equals(blue));
+  // A list builds only the rows on screen. The wheel and Tab bring in others.
+  const list = next.getByRole("list", { name: "Bars" });
+  const last = list.getByRole("button", { name: "Bar 12" });
+  assert.equal(await last.count(), 1);
+  await next.evaluate(el => { el.style.height = "360px"; });
+  await last.waitFor({ state: "detached" });
+  assert.equal(await list.getByRole("listitem").first().getAttribute("aria-setsize"), "12");
+  const area = await list.boundingBox();
+  await page.mouse.move(area.x + 20, area.y + 40);
+  await page.mouse.wheel(0, 2000);
+  await last.click();
+  assert.equal(await last.getAttribute("aria-pressed"), "true");
+  await last.focus();
+  for (let i = 0; i < 11; i++) await page.keyboard.press("Shift+Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Bar 1");
+  assert.equal(await last.count(), 0);
   const check = first.getByRole("checkbox", { name: "Show chart" });
   await check.click();
   assert.equal(await check.getAttribute("aria-checked"), "false");

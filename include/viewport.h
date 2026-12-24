@@ -66,7 +66,9 @@ typedef struct VpDrawList {
 } VpDrawList;
 typedef struct VpFrame {
     VpDrawList scene;
-    /* JSON object containing the semantic UI snapshot, cursor and issues. */
+    /* JSON object containing the semantic UI snapshot, cursor and issues.
+     * An item in ui.nodes leaves out whatever is null or false. Its "hash"
+     * changes when anything else in it does. */
     VpBytes state;
 } VpFrame;
 
@@ -262,6 +264,29 @@ uint32_t vp_object_id(VpUi *ui, uint32_t surface, uint64_t number);
 /* Ready-made components. These return the new value, or the one passed in. */
 size_t vp_tabs(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected);
 double vp_number(VpUi *ui, const char *key, const char *name, double value, double min, double max, double step, uint32_t decimals);
+/* A list of any length. Only the rows on screen are built:
+ *
+ *     VpList list = {.name = "Walls", .count = count, .row_height = 32};
+ *     vp_list(ui, "walls", &list);
+ *     for (size_t i = list.first; i < list.end; i++) {
+ *         vp_list_row(ui, &list, walls[i].id, i);
+ *         vp_add(ui, NULL, &(VpNode){.kind = VP_TEXT, .label = walls[i].name});
+ *         vp_close(ui);
+ *     }
+ *     vp_list_close(ui, &list);
+ *
+ * It fills the space left in the column around it. Send it "scroll" events. */
+typedef struct VpList {
+    const char *name;
+    size_t count;
+    float row_height;
+    uint32_t id;       /* Set by vp_list, with the ones below. */
+    size_t first, end;
+    void *rows;
+} VpList;
+void vp_list(VpUi *ui, const char *key, VpList *list);
+uint32_t vp_list_row(VpUi *ui, const VpList *list, uint64_t key, size_t index);
+void vp_list_close(VpUi *ui, const VpList *list);
 static inline int32_t vp_button(VpUi *ui, const char *key, const char *label) {
     VpNode node = {0};
     node.kind = VP_BUTTON;

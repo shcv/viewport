@@ -32,6 +32,64 @@ pub const Item = struct {
     range: ?types.ValueRange = null,
 };
 
+/// The items as JSON. Properties that are null or false are left out. "hash"
+/// changes when anything else in the item does, so a host can skip the ones
+/// it already shows without either side keeping count of frames.
+pub fn encode(a: std.mem.Allocator, items: []const Item) ![]const u8 {
+    var out: std.Io.Writer.Allocating = try .initCapacity(a, 32 + items.len * 192);
+    const w = &out.writer;
+    try w.writeByte('[');
+    for (items, 0..) |*item, i| {
+        if (i != 0) try w.writeByte(',');
+        const start = out.written().len;
+        try w.print("{{\"id\":{d}", .{item.id});
+        inline for (std.meta.fields(Item)[1..]) |f| {
+            const v = @field(item, f.name);
+            const label = ",\"" ++ f.name ++ "\":";
+            switch (f.type) {
+                bool => if (v) try w.writeAll(label ++ "true"),
+                []const u8 => {
+                    try w.writeAll(label);
+                    try string(w, v);
+                },
+                ?[]const u8 => if (v) |text| {
+                    try w.writeAll(label);
+                    try string(w, text);
+                },
+                types.ComputedLayout => {
+                    try w.writeAll(label);
+                    inline for (.{ "{\"x\":", ",\"y\":", ",\"width\":", ",\"height\":" }, .{ v.x, v.y, v.width, v.height }) |name, n| {
+                        try w.writeAll(name);
+                        if (n == @trunc(n) and @abs(n) < 1e9) try w.printInt(@as(i64, @intFromFloat(n)), 10, .lower, .{}) else try std.json.Stringify.value(n, .{}, w);
+                    }
+                    try w.writeByte('}');
+                },
+                types.Role => {
+                    try w.writeAll(label);
+                    try w.print("\"{t}\"", .{v});
+                },
+                i32 => try w.print(label ++ "{d}", .{v}),
+                ?u32 => if (v) |n| try w.print(label ++ "{d}", .{n}),
+                else => if (v) |other| {
+                    try w.writeAll(label);
+                    try std.json.Stringify.value(other, .{}, w);
+                },
+            }
+        }
+        // JavaScript numbers hold 53 bits exactly.
+        try w.print(",\"hash\":{d}}}", .{std.hash.Wyhash.hash(0, out.written()[start..]) >> 11});
+    }
+    try w.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+fn string(w: *std.Io.Writer, text: []const u8) !void {
+    for (text) |c| if (c < 0x20 or c == '"' or c == '\\') return std.json.Stringify.encodeJsonString(text, .{}, w);
+    try w.writeByte('"');
+    try w.writeAll(text);
+    try w.writeByte('"');
+}
+
 pub fn collect(a: std.mem.Allocator, root: ?*Node) ![]const Item {
     var items: std.ArrayList(Item) = .empty;
     errdefer items.deinit(a);
@@ -100,4 +158,35 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
         if (n.props.surface == true and child.id == 0) continue;
         try visit(a, child, parent, suppressed, out);
     }
+}
+
+test "encoded items hold what the plain JSON does, and the hash follows any change" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var item: Item = .{
+        .id = 7, .parent = 3, .role = .slider, .collection = .{ .rows = 4, .sort = .ascending }, .activatable = true,
+        .name = "Say \"hi\"\n\\ に", .description = null, .value = "8' 0\"", .action = "go",
+        .bounds = .{ .x = -3, .y = 0.1, .width = 80, .height = 32.5 }, .tab_index = -1, .disabled = false,
+        .invalid = true, .checked = false, .selected = false, .toggle = false, .expanded = true, .read_only = false,
+        .multiline = false, .range = .{ .min = 0, .max = 1, .step = 0.1, .value = 0.5 },
+    };
+    const Json = std.json.Value;
+    const before = try std.json.parseFromSliceLeaky(Json, a, try encode(a, &.{ item, item }), .{});
+    try t.expectEqual(@as(usize, 2), before.array.items.len);
+    const got = before.array.items[0].object;
+    const plain = (try std.json.parseFromSliceLeaky(Json, a, try std.json.Stringify.valueAlloc(a, item, .{}), .{})).object;
+    for (plain.keys(), plain.values()) |key, want| {
+        if (want == .null or (want == .bool and !want.bool)) {
+            try t.expect(!got.contains(key));
+        } else {
+            try t.expectEqualStrings(try std.json.Stringify.valueAlloc(a, want, .{}), try std.json.Stringify.valueAlloc(a, got.get(key).?, .{}));
+        }
+    }
+    const hash = got.get("hash").?.integer;
+    try t.expectEqual(hash, before.array.items[1].object.get("hash").?.integer);
+    item.checked = true;
+    const after = try std.json.parseFromSliceLeaky(Json, a, try encode(a, &.{item}), .{});
+    try t.expect(hash != after.array.items[0].object.get("hash").?.integer);
 }

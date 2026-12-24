@@ -242,3 +242,147 @@ test "remembered sizes give the same layout as measuring every time" {
         try Make.same(trees[0].root.?, trees[1].root.?);
     }
 }
+
+const Listing = struct {
+    ids: []const u32,
+    height: f32 = 320,
+    builds: u32 = 0,
+    built: usize = 0,
+    clicked: ?u32 = null,
+    /// How far the area around the list has moved.
+    outer: f64 = 0,
+
+    fn step(self: *Listing, host: *Host, event: ui_mod.Event) !void {
+        self.builds = 0;
+        try host.begin(.{ .width = 300, .height = self.height }, event);
+        while (try host.next()) |ui| {
+            self.builds += 1;
+            self.built = 0;
+            const around = ui.begin("outer", .box, .{ .flex = 1 });
+            defer _ = ui.scrolled(around, &self.outer, 50);
+            defer ui.end();
+            const rows = w.list(ui, "walls", .{ .name = "Walls", .count = self.ids.len, .row_height = 32 });
+            defer rows.close();
+            for (rows.first..rows.end) |i| {
+                self.built += 1;
+                _ = rows.row(self.ids[i], i);
+                defer ui.end();
+                if (w.button(ui, "pick", .{ .label = "Pick" })) self.clicked = self.ids[i];
+            }
+        }
+        const f = try host.finish();
+        try t.expectEqual(@as(usize, 0), f.issues.items.len);
+        try t.expect(!host.ui.used or host.handled);
+    }
+
+    /// The rows cover the whole window, or all of them are there.
+    fn check(self: *Listing, host: *Host) !struct { first: usize, top: f32 } {
+        const nodes = (try host.frame.?.snapshot()).nodes;
+        const box = semantics.find(nodes, .list, "Walls").?.bounds;
+        try t.expectEqual(self.height, box.height);
+        var top: f32 = std.math.floatMax(f32);
+        var bottom: f32 = 0;
+        var first: usize = 0;
+        var count: usize = 0;
+        for (nodes) |n| if (n.role == .listitem) {
+            if (count == 0) first = n.collection.?.position - 1;
+            try t.expectEqual(first + count + 1, n.collection.?.position);
+            try t.expectEqual(self.ids.len, n.collection.?.size);
+            top = @min(top, n.bounds.y);
+            bottom = @max(bottom, n.bounds.y + n.bounds.height);
+            count += 1;
+        };
+        try t.expectEqual(self.built, count);
+        try t.expect(top <= 0 and (bottom >= self.height or first + count == self.ids.len));
+        try t.expect(count <= @as(usize, @intFromFloat(self.height / 32)) + 6);
+        return .{ .first = first, .top = top };
+    }
+};
+
+test "a list builds the rows on screen, from the first frame and after a resize" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var ids: [10_000]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i + 100);
+    var app: Listing = .{ .ids = &ids };
+    try app.step(&host, .none);
+    try t.expectEqual(@as(u32, 2), app.builds);
+    try t.expectEqual(@as(usize, 0), (try app.check(&host)).first);
+    try app.step(&host, .none);
+    try t.expectEqual(@as(u32, 1), app.builds);
+    app.height = 640;
+    try app.step(&host, .none);
+    _ = try app.check(&host);
+
+    // Scroll anywhere, including past both ends. Every frame is complete.
+    _ = try app.step(&host, .{ .input = .{ .input = .{ .kind = .pointer_move, .x = 50, .y = 50 } } });
+    var random = std.Random.DefaultPrng.init(1);
+    for (0..300) |i| {
+        if (i % 20 == 0) app.height = 200 + random.random().float(f32) * 500;
+        app.height = @round(app.height);
+        const far: f32 = if (i % 7 == 0) 1e6 else 300;
+        try app.step(&host, .{ .scroll = .{ 0, (random.random().float(f32) - 0.5) * far } });
+        try t.expect(app.builds <= 3);
+        _ = try app.check(&host);
+    }
+    // A shorter list ends at its last row.
+    try app.step(&host, .{ .scroll = .{ 0, 1e9 } });
+    app.ids = ids[0..5];
+    try app.step(&host, .none);
+    try t.expectEqual(@as(usize, 5), app.built);
+    _ = try app.check(&host);
+    app.ids = &.{};
+    try app.step(&host, .none);
+}
+
+test "a list follows the focus and keeps it with its item" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var ids: [100]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i + 100);
+    var app: Listing = .{ .ids = &ids };
+    try app.step(&host, .none);
+    // Tab goes through rows that were not built at first.
+    for (0..40) |_| try app.step(&host, press("Tab"));
+    const seen = try app.check(&host);
+    try t.expect(seen.first > 20);
+    try app.step(&host, press("Enter"));
+    const at = app.clicked.?;
+    try t.expect(at >= 100 + 35 and at <= 100 + 40);
+    // Its row moves up by one place, and Enter still picks the same item.
+    app.ids = ids[1..];
+    try app.step(&host, .none);
+    app.clicked = null;
+    try app.step(&host, press("Enter"));
+    try t.expectEqual(at, app.clicked.?);
+    // When the row scrolls away the list keeps the focus, so keys still work.
+    try app.step(&host, press("PageDown"));
+    try app.step(&host, press("PageDown"));
+    try app.step(&host, press("PageDown"));
+    try app.step(&host, .none);
+    const list = semantics.find((try host.frame.?.snapshot()).nodes, .list, "Walls").?;
+    try t.expectEqual(@as(?u32, list.id), host.viewer.core.focus_node);
+    try t.expect((try app.check(&host)).first > seen.first + 20);
+}
+
+test "an area scrolls only when the one inside it cannot" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var ids: [100]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    var app: Listing = .{ .ids = &ids };
+    try app.step(&host, .none);
+    // Nothing moves until the pointer is over it.
+    try app.step(&host, .{ .scroll = .{ 0, 64 } });
+    try t.expectEqual(@as(usize, 0), (try app.check(&host)).first);
+    try t.expect(!host.handled);
+    try app.step(&host, .{ .input = .{ .input = .{ .kind = .pointer_move, .x = 50, .y = 50 } } });
+    try app.step(&host, .{ .scroll = .{ 0, 320 } });
+    try t.expect(host.handled);
+    try t.expectEqual(@as(usize, 8), (try app.check(&host)).first);
+    try t.expectEqual(@as(f64, 0), app.outer);
+    try app.step(&host, .{ .scroll = .{ 0, 1e6 } });
+    try t.expectEqual(@as(f64, 0), app.outer);
+    try app.step(&host, .{ .scroll = .{ 0, 30 } });
+    try t.expectEqual(@as(f64, 30), app.outer);
+}
