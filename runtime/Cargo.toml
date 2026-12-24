@@ -2,6 +2,7 @@
 name = "viewport-runtime"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Optional C bindings for Viewport text, graphics and native windows."
 

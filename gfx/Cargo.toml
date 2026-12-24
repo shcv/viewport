@@ -2,6 +2,7 @@
 name = "viewport-gfx"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "Viewport's graphics layer: a surface to draw on, and interface rectangles and text. Built on wgpu."
 

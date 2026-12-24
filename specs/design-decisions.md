@@ -748,6 +748,15 @@ interface for desktop and browser, and can embed the viewer without the unfinish
 **Rejected:** putting plan drawing or 3D features in the protocol, which would make Viewport a
 graphics engine and cost it its thinness; and keeping canvas deferred, which rules out drawing apps.
 
+### License: MIT or Apache-2.0 (adopted 2026-12-23)
+
+**Decision:** Dual-licensed, at the user's choice.
+
+**Rationale:** Viewport is mostly a protocol and needs many implementations and apps, closed ones included.
+Apache-2.0 adds a patent grant and matches Isoform; MIT keeps it usable in GPLv2 projects.
+
+**Rejected:** copyleft (it would discourage adoption, and there is little to protect).
+
 ### Controls: app-side by default, viewer-run by offer (adopted 2026-12-23)
 
 **Decision:** Every standard control has an app-side version built from basic elements by the
