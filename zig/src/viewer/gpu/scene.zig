@@ -126,6 +126,8 @@ pub const GlyphPrimitive = struct {
     atlas_key: ?atlas_mod.Key = null,
     color: Color,
     clip: ClipRect,
+    /// It is being scaled, so it need not lie on whole pixels.
+    scaled: bool = false,
 };
 
 pub const Layer = struct {
@@ -186,13 +188,12 @@ const Mover = struct {
     y: f32,
     clip: ClipRect,
 
-    fn init(pose: types.Pose, box: ComputedLayout, clip: ClipRect) Mover {
+    /// Scales around `origin`.
+    fn init(pose: types.Pose, origin: [2]f32, clip: ClipRect) Mover {
         // On whole pixels, or text would blur and lines flicker.
         const dx = @round(pose.x);
         const dy = @round(pose.y);
-        const cx = box.x + box.width / 2;
-        const cy = box.y + box.height / 2;
-        return .{ .opacity = pose.opacity, .scale = pose.scale, .x = dx + cx * (1 - pose.scale), .y = dy + cy * (1 - pose.scale), .clip = clip };
+        return .{ .opacity = pose.opacity, .scale = pose.scale, .x = dx + origin[0] * (1 - pose.scale), .y = dy + origin[1] * (1 - pose.scale), .clip = clip };
     }
 
     fn apply(m: Mover, item: anytype) void {
@@ -207,7 +208,7 @@ const Mover = struct {
             item.corner_radius *= m.scale;
             item.border_width *= m.scale;
             item.blur *= m.scale;
-        }
+        } else if (m.scale != 1) item.scaled = true;
     }
 };
 
@@ -235,6 +236,11 @@ const Builder = struct {
     /// The window. Elements entirely outside it are not drawn.
     window: ClipRect = .FULL,
     animator: ?*Animator = null,
+    motion: ?Motion = null,
+    /// What the place of the elements being drawn counts from.
+    home: ?animator_mod.Home = null,
+    /// The same for the layers, once their owners are drawn.
+    homes: []?animator_mod.Home = &.{},
     /// The nearest open element that is drawn again after it is gone.
     inside: ?u32 = null,
 
@@ -266,12 +272,18 @@ const Builder = struct {
             .background = self.colorOf(look.background, states),
             .border = if (look.border) |b| self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER) else null,
         };
-        const shown = if (self.animator) |a| try a.show(node.id, look, target, self.inside) else target;
+        const rect = node.computed_layout orelse return;
+        const shown = if (self.animator) |a| try a.show(node.id, look, target, rect, self.home, self.inside) else target;
         const kept = if (self.animator) |a| a.keep(node.id) else null;
         const pose = animator_mod.finite(shown.pose);
         if (kept == null and std.meta.eql(pose, types.Pose{})) return self.draw(node, clip, &shown);
 
-        const box = node.computed_layout orelse return;
+        const box = source: {
+            const m = self.motion orelse break :source rect;
+            const from = m.index.get(node.extra.source orelse break :source rect) orelse break :source rect;
+            break :source from.computed_layout orelse rect;
+        };
+        const origin = .{ box.x + box.width / 2, box.y + box.height / 2 };
         const layer = try self.scene.lastLayer();
         const r = layer.rects.items.len;
         const g = layer.glyphs.items.len;
@@ -289,9 +301,9 @@ const Builder = struct {
             try picture.rects.appendSlice(a, layer.rects.items[r..]);
             try picture.glyphs.appendSlice(a, layer.glyphs.items[g..]);
             picture.clip = clip;
-            picture.box = box;
+            picture.origin = origin;
         };
-        move(layer, r, g, .init(pose, box, clip));
+        move(layer, r, g, .init(pose, origin, clip));
     }
 
     fn move(layer: *Layer, r: usize, g: usize, m: Mover) void {
@@ -318,7 +330,7 @@ const Builder = struct {
                 const key = glyph.atlas_key orelse continue;
                 if (self.atlas.lookupUvFor(key) != null) try layer.glyphs.append(self.scene.allocator, glyph);
             }
-            move(layer, r, 0, .init(it.pose, it.picture.box, it.picture.clip));
+            move(layer, r, 0, .init(it.pose, it.picture.origin, it.picture.clip));
         }
     }
 
@@ -409,6 +421,18 @@ const Builder = struct {
             .box, .scroll => {},
         }
 
+        const outer_home = self.home;
+        defer self.home = outer_home;
+        if (self.motion) |m| {
+            if (node.id != 0 and node.id < animator_mod.UNSTABLE) self.home = .{ .id = node.id, .x = rect.x, .y = rect.y };
+            if (node.node_type == .scroll) if (self.home) |*h| {
+                h.x -= node.props.scroll_left orelse 0;
+                h.y -= node.props.scroll_top orelse 0;
+            };
+            for (m.owners, self.homes) |owner, *home| if (owner == node) {
+                home.* = self.home;
+            };
+        }
         if (node.node_type == .scroll or node.node_type == .canvas) {
             const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
             for (node.children.items) |child| try self.build(child, inner_clip);
@@ -661,7 +685,8 @@ pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*Ren
 }
 
 /// What changes over time, for elements that are in `index`.
-pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode) };
+/// `owners` has what each root is declared in, if it is declared in another one.
+pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode };
 
 fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -676,11 +701,16 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
     if (window) |w| builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
     if (motion) |m| {
         builder.animator = m.animator;
-        m.animator.begin();
+        builder.motion = m;
+        builder.homes = try ctx.arena.alloc(?animator_mod.Home, m.owners.len);
+        @memset(builder.homes, null);
+        const w = window orelse ComputedLayout{};
+        m.animator.begin(.{ w.width, w.height });
     }
-    for (roots) |root| {
+    for (roots, 0..) |root, i| {
         if (root) |r| {
             try scene.layers.append(allocator, .{});
+            if (motion != null) builder.home = builder.homes[i];
             try builder.build(r, ClipRect.FULL);
         }
     }

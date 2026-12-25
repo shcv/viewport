@@ -172,7 +172,8 @@ typedef struct VpPose {
     float x, y;
     float scale; /* Around its center. Zero means 1. */
 } VpPose;
-enum VpEasing { VP_EASE_OUT, VP_EASE_IN_OUT, VP_LINEAR };
+/* A spring keeps its speed when it is interrupted half way. */
+enum VpEasing { VP_EASE_OUT, VP_EASE_IN_OUT, VP_LINEAR, VP_SPRING };
 /* Changes of the pose, background and border color take time, in milliseconds.
  * It starts from the pose enter when it first appears, and leaves in the pose
  * exit when it is gone. Only for elements with a key. */
@@ -180,6 +181,8 @@ typedef struct VpMotion {
     VpPose pose, enter, exit;
     float duration, delay; /* Zero duration means 150. */
     uint32_t easing;
+    uint32_t glide;  /* Also when the layout puts it somewhere else in its parent. */
+    uint32_t source; /* The element it comes from: poses scale around that one. */
 } VpMotion;
 
 /* A parent precedes its children. The first node is the root (parent 0).
@@ -345,6 +348,9 @@ int32_t vp_hovered(VpUi *ui, uint32_t id);
 int32_t vp_dismissed(VpUi *ui, uint32_t id);
 /* Run again after this many milliseconds, if nothing else happens first. */
 void vp_wake(VpUi *ui, double after);
+/* What the user just pressed, or what its menu opened from. Zero if nothing.
+ * Remember it when you open something, for the source of its VpMotion. */
+uint32_t vp_opener(VpUi *ui);
 /* A number that moves to target in this many milliseconds, for sizes. For
  * colors, fading and moving, VpMotion does less work. */
 float vp_animate(VpUi *ui, const char *key, float target, float duration);

@@ -264,8 +264,12 @@ pub const Frame = struct {
         const a = self.arena;
         const atlas = &self.viewer.atlas;
         const roots = try a.alloc(?*types.RenderNode, self.layers.items.len);
-        for (roots, self.layers.items) |*root, layer| root.* = layer.root;
-        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index });
+        const owners = try a.alloc(?*types.RenderNode, roots.len);
+        for (roots, owners, self.layers.items) |*root, *owner, layer| {
+            root.* = layer.root;
+            owner.* = layer.owner;
+        }
+        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index, .owners = owners });
         const counts = result.counts();
         const rects = try a.alloc(instances.RectInstance, counts.rects);
         const glyphs = try a.alloc(instances.GlyphInstance, counts.glyphs);

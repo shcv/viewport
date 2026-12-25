@@ -307,7 +307,8 @@ glyphs in layers, one per stacking context. `embedded.zig` turns a scene into th
 
 - **Clipping** travels with each instance and the shader discards outside it, so clip regions never
   split a draw call.
-- **Atlas glyphs** use nearest sampling and are rasterized at the target resolution.
+- **Atlas glyphs** are rasterized at the target resolution and lie on whole pixels. Linear sampling smooths them while
+  a transition scales them.
 - **Alpha** in the target stays opaque, as in `raster.Framebuffer.blend()`.
 
 The first GPU backend (wgpu-native bindings, a GLFW window, the `.texture` render target, `zig build

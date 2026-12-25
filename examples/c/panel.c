@@ -357,6 +357,35 @@ static int check_layers(const VpTextTable *table) {
         }
     }
     CHECK(material == 1);
+    /* A red tile glides to its new place, and a blue one grows from it. */
+    for (int i = 0; i < 4; ++i) {
+        VpEvent at = {.kind = BYTES("layout"), .time = 2000 + (i == 2 ? 50 : i == 3 ? 200 : 0)};
+        CHECK(!vp_begin(ui, &at, 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            if (!i) vp_add(ui, "first", &(VpNode){.kind = VP_COLUMN, .height = 100});
+            button = vp_add(ui, "tile", &(VpNode){.kind = VP_COLUMN, .width = 40, .height = 100, .background = "#ff0000",
+                .motion = &(VpMotion){.duration = 100, .easing = VP_LINEAR, .glide = 1}});
+            if (i) card = vp_add(ui, "grows", &(VpNode){.kind = VP_COLUMN, .width = 100, .height = 100, .background = "#0000ff", .layer = 1,
+                .place = &(VpPlace){.side = VP_RIGHT, .anchor = button, .gap = 100},
+                .motion = &(VpMotion){.duration = 100, .easing = VP_LINEAR, .enter = {.scale = -1}, .source = button}});
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(!vp_device_render(device, &frame.scene) && !vp_device_read(device, pixels, 400 * 300 * 4));
+        CHECK(!vp_ui_bounds(ui, button, &box));
+        const float top[] = {box.y, box.y + 100, box.y + 50, box.y};
+        const uint8_t *above = pixels + ((size_t)(top[i] - 5 < 0 ? 0 : top[i] - 5) * 400 + (size_t)box.x + 20) * 4;
+        const uint8_t *below = pixels + ((size_t)(top[i] + 5) * 400 + (size_t)box.x + 20) * 4;
+        CHECK(below[0] == 255 && below[1] == 0 && (top[i] < 6 || above[1] > 0));
+        if (!i) continue;
+        /* Half way, the distance from the middle of the red one is half too. */
+        CHECK(!vp_ui_bounds(ui, card, &box));
+        size_t left = 0;
+        const uint8_t *line = pixels + (size_t)(box.y + 50) * 400 * 4;
+        while (left < 400 && !(line[left * 4] == 0 && line[left * 4 + 2] == 255)) ++left;
+        float middle = box.x - 120, want = i == 1 ? 400 : middle + 120 * (i == 2 ? 0.5f : 1);
+        CHECK((float)left - want <= 1 && want - (float)left <= 1);
+    }
     /* A note in the corner of the window, over a modal box. */
     CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 400, 300, 1, 0));
     uint32_t note = 0, box_id = 0;

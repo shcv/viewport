@@ -14,10 +14,17 @@ const Pose = types.Pose;
 /// about which element it is.
 pub const UNSTABLE: u32 = 0x4000_0000;
 
-/// Opacity, x, y and scale, then background and border color. Colors are
-/// multiplied by their alpha, so that one can fade in from nothing.
-const Values = @Vector(12, f32);
-const movement: @Vector(12, bool) = .{ false, true, true, true } ++ @as([8]bool, @splat(false));
+/// Opacity, x, y and scale, then background and border color, then the place
+/// in its parent. Colors are multiplied by their alpha, so that one can fade in
+/// from nothing.
+const Values = @Vector(14, f32);
+const place: @Vector(14, bool) = @as([12]bool, @splat(false)) ++ .{ true, true };
+const movement: @Vector(14, bool) = .{ false, true, true, true } ++ @as([8]bool, @splat(false)) ++ .{ true, true };
+const none: Values = @splat(0);
+
+/// The nearest element around another one that later frames can recognize, and
+/// where its content begins.
+pub const Home = struct { id: u32, x: f32, y: f32 };
 
 pub const Shown = struct {
     pose: Pose,
@@ -26,7 +33,7 @@ pub const Shown = struct {
 
     fn values(s: Shown) Values {
         const p = finite(s.pose);
-        return .{ p.opacity, p.x, p.y, p.scale } ++ premultiplied(s.background) ++ premultiplied(s.border);
+        return .{ p.opacity, p.x, p.y, p.scale } ++ premultiplied(s.background) ++ premultiplied(s.border) ++ .{ 0, 0 };
     }
 
     fn from(v: Values) Shown {
@@ -41,7 +48,9 @@ pub const Shown = struct {
 /// The same with another pose.
 fn posed(v: Values, pose: Pose) Values {
     const p = finite(pose);
-    return .{ p.opacity, p.x, p.y, p.scale, v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11] };
+    var out = v;
+    inline for (.{ p.opacity, p.x, p.y, p.scale }, 0..) |to, i| out[i] = to;
+    return out;
 }
 
 fn premultiplied(maybe: ?scene.Color) [4]f32 {
@@ -51,7 +60,7 @@ fn premultiplied(maybe: ?scene.Color) [4]f32 {
 
 fn color(v: [4]f32) ?scene.Color {
     if (v[3] <= 0) return null;
-    return .{ .r = channel(v[0] / v[3]), .g = channel(v[1] / v[3]), .b = channel(v[2] / v[3]), .a = v[3] };
+    return .{ .r = channel(v[0] / v[3]), .g = channel(v[1] / v[3]), .b = channel(v[2] / v[3]), .a = @min(1, v[3]) };
 }
 
 fn channel(v: f32) u8 {
@@ -69,7 +78,8 @@ pub const Picture = struct {
     rects: std.ArrayList(scene.RectPrimitive) = .empty,
     glyphs: std.ArrayList(scene.GlyphPrimitive) = .empty,
     clip: scene.ClipRect = .FULL,
-    box: types.ComputedLayout = .{},
+    /// The point it scales around.
+    origin: [2]f32 = .{ 0, 0 },
 
     fn deinit(self: *Picture, a: Allocator) void {
         self.rects.deinit(a);
@@ -82,6 +92,10 @@ const Track = struct {
     to: Values,
     start: f64,
     /// For the change going on now, and for the next.
+    /// At the start, in units per millisecond.
+    speed: Values = none,
+    /// The element that its place counts from, if it glides.
+    home: ?u32 = null,
     how: types.Transition,
     next: types.Transition = .{},
     seen: u64,
@@ -95,14 +109,47 @@ const Track = struct {
     gone: bool = false,
 
     fn at(self: *const Track, now: f64) Values {
-        const p = self.progress(now);
-        if (p >= 1) return self.to;
-        const k: Values = @splat(self.how.easing.at(p));
-        return self.from + (self.to - self.from) * k;
+        if (self.done(now)) return self.to;
+        const s = self.how.step(now - self.start);
+        return self.to + (self.from - self.to) * all(s.away) + self.speed * all(s.drift);
     }
 
-    fn progress(self: *const Track, now: f64) f32 {
-        return if (@reduce(.And, self.from == self.to)) 1 else self.how.progress(now - self.start);
+    fn done(self: *const Track, now: f64) bool {
+        const moving = @reduce(.Or, self.from != self.to) or @reduce(.Or, self.speed != none);
+        return !moving or self.how.progress(now - self.start) >= 1;
+    }
+
+    /// Go to other values from what is on screen now.
+    fn turn(self: *Track, now: f64, to: Values, how: types.Transition) void {
+        const from = self.at(now);
+        if (self.done(now)) self.speed = none else {
+            const s = self.how.step(now - self.start);
+            self.speed = (self.from - self.to) * all(s.pull) + self.speed * all(s.keep);
+        }
+        // Only a spring can use it.
+        if (how.easing != .spring) self.speed = none;
+        self.from = from;
+        self.to = to;
+        self.start = now;
+        self.how = how;
+    }
+
+    fn jump(self: *Track, which: @Vector(14, bool)) void {
+        self.from = @select(f32, which, self.to, self.from);
+        self.speed = @select(f32, which, none, self.speed);
+    }
+
+    /// What to draw. The way left to its place is part of the pose.
+    fn shown(self: *const Track, now: f64) Shown {
+        const v = self.at(now);
+        var out: Shown = .from(v);
+        out.pose.x += v[12] - self.to[12];
+        out.pose.y += v[13] - self.to[13];
+        return out;
+    }
+
+    fn all(v: f32) Values {
+        return @splat(v);
     }
 };
 
@@ -115,6 +162,10 @@ pub const Animator = struct {
     still: bool = false,
     /// Something will look different a moment from now.
     busy: bool = false,
+    /// The size of the window. When it changes, everything is in its new place
+    /// at once.
+    window: [2]f32 = .{ 0, 0 },
+    resized: bool = false,
     frame: u64 = 0,
     drawn: u64 = 0,
 
@@ -123,41 +174,49 @@ pub const Animator = struct {
         self.tracks.deinit(self.allocator);
     }
 
-    pub fn begin(self: *Animator) void {
+    pub fn begin(self: *Animator, window: [2]f32) void {
+        self.resized = !std.mem.eql(f32, &window, &self.window);
+        self.window = window;
         self.frame += 1;
         self.busy = false;
     }
 
-    /// How to draw an element now, given how it should look in the end.
-    pub fn show(self: *Animator, id: u32, look: *const types.Look, target: Shown, inside: ?u32) !Shown {
+    /// How to draw an element now, given how it should look in the end, and its
+    /// box there.
+    pub fn show(self: *Animator, id: u32, look: *const types.Look, target: Shown, box: types.ComputedLayout, home: ?Home, inside: ?u32) !Shown {
         const now = self.now orelse return target;
         if (id == 0 or id >= UNSTABLE) return target;
-        const to = target.values();
+        var to = target.values();
         const slot = try self.tracks.getOrPut(self.allocator, id);
         const t = slot.value_ptr;
         const how = look.transition orelse types.Transition{};
+        const glides: ?Home = if (how.glide) home else null;
+        if (glides) |h| {
+            to[12] = box.x - h.x;
+            to[13] = box.y - h.y;
+        }
         if (!slot.found_existing) {
             t.* = .{ .from = to, .to = to, .start = now, .how = how, .seen = self.frame };
             if (look.enter) |enter| {
                 t.from = posed(to, enter);
             }
         } else if (t.gone or @reduce(.Or, t.to != to)) {
-            t.from = t.at(now);
-            t.to = to;
-            t.start = now;
             // Without a transition, only coming back takes time.
-            t.how = if (look.transition == null and !t.gone) .{ .duration = 0 } else how;
+            t.turn(now, to, if (look.transition == null and !t.gone) .{ .duration = 0 } else how);
             t.gone = false;
         }
+        const from = if (glides) |h| h.id else null;
+        if (from == null or from != t.home or self.resized) t.jump(place);
+        t.home = from;
         t.next = how;
-        if (self.still) t.from = @select(f32, movement, t.to, t.from);
+        if (self.still) t.jump(movement);
         t.seen = self.frame;
         self.drawn += 1;
         t.order = self.drawn;
         t.exit = look.exit;
         t.inside = inside;
-        if (t.progress(now) < 1) self.busy = true;
-        return .from(t.at(now));
+        if (!t.done(now)) self.busy = true;
+        return t.shown(now);
     }
 
     /// Where to keep what an element with an exit pose drew.
@@ -179,22 +238,25 @@ pub const Animator = struct {
             if (t.seen == self.frame) continue;
             // Only out of sight.
             if (index.contains(id)) {
-                t.from = t.to;
+                t.jump(@splat(true));
                 continue;
             }
             if (!t.gone) {
                 const part = if (t.inside) |outer| !index.contains(outer) and self.tracks.contains(outer) else false;
                 const exit = if (part) null else t.exit;
                 if (exit) |pose| {
-                    t.from = t.at(now);
-                    t.to = posed(t.from, pose);
+                    // It stays in its place from here on.
+                    const at = t.shown(now).pose;
+                    t.turn(now, posed(t.to, pose), t.next);
+                    t.from = posed(t.from, at);
+                    t.speed[1] += t.speed[12];
+                    t.speed[2] += t.speed[13];
                     if (self.still) t.to = @select(f32, movement, t.from, t.to);
-                    t.start = now;
-                    t.how = t.next;
+                    t.jump(place);
                     t.gone = true;
                 }
             }
-            if (t.gone and t.progress(now) < 1) {
+            if (t.gone and !t.done(now)) {
                 self.busy = true;
                 continue;
             }

@@ -178,6 +178,7 @@ const own_fields = [_]Entry{
     .{ .id = 25, .prop = "text_alt" },
     .{ .id = 26, .prop = "extent" },
     .{ .id = 27, .prop = "schema" },
+    .{ .id = 28, .prop = "source" },
 };
 
 const SplitRange = @typeInfo(@FieldType(types.ValueRange, "split")).optional.child;
@@ -255,6 +256,7 @@ fn fieldsOf(comptime T: type) []const Entry {
             .{ .id = 1, .prop = "duration", .req = true },
             .{ .id = 2, .prop = "delay", .omit = true },
             .{ .id = 3, .prop = "easing", .omit = true },
+            .{ .id = 4, .prop = "glide", .omit = true },
         },
         types.Place => &[_]Entry{
             .{ .id = 1, .prop = "side", .omit = true },

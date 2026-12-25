@@ -260,7 +260,7 @@ pub const Pose = struct {
     opacity: f32 = 1,
     x: f32 = 0,
     y: f32 = 0,
-    /// Around its center.
+    /// Around its center, or that of its `source`.
     scale: f32 = 1,
 };
 
@@ -271,6 +271,19 @@ pub const Transition = struct {
     duration: f32 = 150,
     delay: f32 = 0,
     easing: Easing = .out,
+    /// Also when the layout puts it somewhere else in its parent. Not for
+    /// scrolling, a new size of the window, or a move of the parent.
+    glide: bool = false,
+
+    pub const Easing = enum {
+        /// Fast at first.
+        out,
+        in_out,
+        linear,
+        /// Gets going, then slows down. Interrupted, it keeps its speed and
+        /// turns, so it suits what the user can change half way.
+        spring,
+    };
 
     /// How much of it is done, from 0 to 1, this long after it began.
     pub fn progress(how: Transition, passed: f64) f32 {
@@ -279,21 +292,29 @@ pub const Transition = struct {
         return @floatCast(std.math.clamp((passed - delay) / how.duration, 0, 1));
     }
 
-    pub const Easing = enum {
-        /// Fast at first.
-        out,
-        in_out,
-        linear,
+    /// Where something is that began `d` away from its goal with a speed `v`:
+    /// `d * away + v * drift` away from it. Its speed is `d * pull + v * keep`.
+    pub const Step = struct { away: f32 = 0, drift: f32 = 0, pull: f32 = 0, keep: f32 = 0 };
 
-        pub fn at(e: Easing, t: f32) f32 {
-            const u = 1 - t;
-            return switch (e) {
-                .linear => t,
-                .out => 1 - u * u * u,
-                .in_out => if (t < 0.5) 4 * t * t * t else 1 - 4 * u * u * u,
-            };
-        }
-    };
+    pub fn step(how: Transition, passed: f64) Step {
+        const p = how.progress(passed);
+        if (p >= 1) return .{};
+        const u = 1 - p;
+        const first = p < 0.5;
+        return switch (how.easing) {
+            .linear => .{ .away = u, .pull = -1 / how.duration },
+            .out => .{ .away = u * u * u, .pull = -3 * u * u / how.duration },
+            .in_out => .{ .away = if (first) 1 - 4 * p * p * p else 4 * u * u * u, .pull = -12 * (if (first) p * p else u * u) / how.duration },
+            // Critically damped: the fastest that does not swing. At the end a
+            // thousandth is left.
+            .spring => spring: {
+                const w = 9.2 / how.duration;
+                const time = p * how.duration;
+                const e = @exp(-w * time);
+                break :spring .{ .away = (1 + w * time) * e, .drift = time * e, .pull = -w * w * time * e, .keep = (1 - w * time) * e };
+            },
+        };
+    }
 };
 
 /// Names as in CSS.
@@ -511,6 +532,9 @@ pub const NodeProps = struct {
     /// dialog is over it. Zero is no layer of its own. The names are the app's.
     layer: ?u8 = null,
     flags: ?Flags = null,
+    /// The element it comes from. Its poses scale around that one, so it can
+    /// grow from there and shrink back.
+    source: ?u32 = null,
 
     // Input
     input_mode: ?InputMode = null,
@@ -579,7 +603,7 @@ pub const Own = Part(&.{
 
 /// What few elements have. Takes space only in those that do.
 pub const Extra = Part(&.{
-    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "place", "layer", "unknown_props",
+    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "place", "layer", "source", "unknown_props",
 });
 
 pub const no_look: Look = .{};

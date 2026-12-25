@@ -71,16 +71,16 @@ pub const field_look: Props = .{
     .color = tint(.field_text),
 };
 
-/// A raised panel over the page. It fades and moves a little as it opens.
+/// A raised panel over the page. It grows from its source and shrinks back.
 const sheet_look: Props = .{
     .direction = .column,
     .background = .token(Token.surface_raised),
     .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.border) },
     .border_radius = 8,
     .shadow = .{ .y = 6, .blur = 18, .color = .{ .literal = "#00000040" } },
-    .transition = .{ .duration = 120 },
-    .enter = .{ .opacity = 0, .y = -6 },
-    .exit = .{ .opacity = 0 },
+    .transition = .{ .duration = 240, .easing = .spring },
+    .enter = .{ .opacity = 0, .scale = 0.8 },
+    .exit = .{ .opacity = 0, .scale = 0.8 },
 };
 
 pub fn text(ui: *Ui, content: []const u8) *Node {
@@ -359,6 +359,7 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
     const node = ui.begin("choices", .scroll, sheet);
     defer ui.end();
     ui.extra(node).layer = ui.host.layers.floating;
+    ui.extra(node).source = opener;
     // At least as wide as what it opens from.
     ui.extra(node).rules = ui.arena.dupe(types.SizeRule, &.{.{ .source = .{ .width_of = opener } }}) catch |err| none: {
         ui.fail(err);
@@ -482,6 +483,7 @@ pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
 pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
     // It covers the window, but the dialog takes the input.
     ui.group(key);
+    const source = ui.state("source", struct { id: ?u32 }, .{ .id = ui.opener() }).id;
     const cover = ui.add("dialog cover", .box, .{
         .place = .{ .side = .over, .@"align" = .fill, .align_y = .fill, .anchor = types.Place.WINDOW },
         .flags = .{ .pass_through = true },
@@ -498,12 +500,12 @@ pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
         p.padding = .{ .uniform = 20 };
         p.gap = 14;
         p.border_radius = 12;
-        p.enter = .{ .opacity = 0, .scale = 0.97 };
         p.place = .{ .side = .over, .@"align" = .center, .align_y = .center, .gap = 8, .anchor = types.Place.WINDOW };
         p.flags = .{ .modal = true };
         break :look p;
     });
     ui.extra(node).layer = ui.host.layers.dialog;
+    ui.extra(node).source = source;
     node.props.name = title;
     ui.look(node).width = .{ .number = width };
     _ = heading(ui, title);
@@ -542,6 +544,7 @@ pub fn tooltip(ui: *Ui, node: *Node, content: []const u8) void {
     box.props.name = content;
     ui.extra(box).place.?.anchor = node.id;
     ui.extra(box).layer = ui.host.layers.hint;
+    ui.extra(box).source = node.id;
     _ = text(ui, content);
 }
 

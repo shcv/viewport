@@ -451,7 +451,10 @@ impl UiRenderer {
             view_formats: &[],
         });
         queue.write_texture(texture.as_image_copy(), pixels, layout, size);
-        let sampler = device.create_sampler(&Default::default());
+        // Glyphs at rest lie on whole pixels, so this only smooths those that are being scaled.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
+        });
         self.atlas_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("glyph atlas"),
             layout: &self.atlas_layout,

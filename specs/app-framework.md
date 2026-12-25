@@ -357,6 +357,9 @@ if (open) {
   does nothing, and tests choose the time.
 - *Most animation frames do not run the app.* Colors, fading and poses change in the draw list of the same tree. Only
   `ui.animate` and `ui.wake` build again, for sizes and delays.
+- *Motion shows the cause.* Menus, selects and tooltips grow from their element. A dialog grows from what the user pressed
+  to open it (`ui.opener`); if that was in a menu, from the menu's button. All of them use a spring. Apps can do the
+  same with `source`, `glide` and `.spring`, or set exact poses, or drive values frame by frame.
 - *An element that leaves is a picture.* The viewer keeps what it drew last. The app has no closing state to manage.
 
 Rejected: one `popup` property for order, position, input and backdrop together (built first, then split the same day),
@@ -368,8 +371,11 @@ Escape were then the app's work; animation objects that the app starts and stops
 data; and drawing a fading group to a texture first. Each shape fades by itself, so overlapping shapes in a fading
 element show through each other for a moment.
 
-Limits: desktop windows do not know the user's reduced-motion setting, only browsers do. There are no springs, and an
-element that changes its place in the layout jumps.
+Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
+to say that two elements are the same thing, and waits for a screen that needs it.
+
+Limits: desktop windows do not know the user's reduced-motion setting, only browsers do. Sizes change at once unless the
+app uses `ui.animate`.
 
 **Not done, in order:**
 1. Primitives: right-click, images and app-supplied icons. Shortcuts inside components, dragging a scroll bar (they

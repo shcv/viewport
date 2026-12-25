@@ -53,7 +53,7 @@ pub fn rectInstance(r: scene_mod.RectPrimitive, scale: f32) RectInstance {
 
 pub fn glyphInstance(g: scene_mod.GlyphPrimitive, scale: f32) GlyphInstance {
     return .{
-        .rect = scaleBox(g.x, g.y, g.w, g.h, scale),
+        .rect = if (g.scaled) .{ g.x * scale, g.y * scale, g.w * scale, g.h * scale } else scaleBox(g.x, g.y, g.w, g.h, scale),
         .uv = .{ g.uv.u0, g.uv.v0, g.uv.u1, g.uv.v1 },
         .color = colorToArray(g.color),
         .clip = scaleClip(g.clip, scale),

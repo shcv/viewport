@@ -232,7 +232,7 @@ test "a dialog fades in and out, and can turn back half way" {
     }
     // The app was not asked again.
     try t.expectEqual(builds, app.builds);
-    app.time.? += 40;
+    app.time.? += 160;
     try t.expectApproxEqAbs(@as(f32, 0.4), alpha(try (try app.step(&host, .frame)).drawList(1)), 0.001);
     try t.expectEqual(@as(?f64, null), host.wait());
 
@@ -469,4 +469,154 @@ test "a size rule can name an element in another layer" {
     try t.expectEqual(0, f.issues.items.len);
     const wide = f.bounds(ids[0]).?;
     try t.expectEqual(types.ComputedLayout{ .x = wide.x + 85, .y = wide.y + 23, .width = 85, .height = 40 }, f.bounds(ids[1]).?);
+}
+
+const Tiles = struct {
+    /// The keys in the list, in order.
+    order: []const u8 = &.{ 1, 2, 3 },
+    first: u32 = 0,
+    time: f64 = 0,
+    width: f32 = 400,
+    still: bool = false,
+    lifted: bool = false,
+    scroll: f32 = 0,
+    easing: types.Transition.Easing = .linear,
+
+    /// Where tile 3 is drawn, from the top of the list, or null if it is not.
+    fn step(tiles: *Tiles, host: *Host, event: ui_mod.Event) !?f32 {
+        try host.begin(.{ .width = tiles.width, .height = 300, .time = tiles.time, .still = tiles.still }, event);
+        while (try host.next()) |ui| {
+            const list = ui.begin("list", .scroll, .{ .height = .{ .number = 200 } });
+            defer ui.end();
+            list.props.scroll_top = tiles.scroll;
+            // Its box has no key, so another ID in each frame.
+            _ = ui.begin(null, .box, .{});
+            defer ui.end();
+            for (tiles.order) |key| {
+                const tile = ui.add(key, .box, .{ .height = .{ .number = 40 }, .exit = .{ .opacity = 0 } });
+                ui.look(tile).transition = .{ .duration = 100, .easing = tiles.easing, .glide = true };
+                if (key != 3) continue;
+                ui.look(tile).background = .{ .literal = "#ff0000" };
+                if (tiles.lifted) {
+                    ui.extra(tile).layer = 10;
+                    ui.look(tile).pose = .{ .y = 25 };
+                }
+            }
+        }
+        const list = try (try host.finish()).drawList(1);
+        for (list.rects[0..list.rect_count]) |r| if (r.color[0] == 1 and r.color[1] == 0) return r.rect[1];
+        return null;
+    }
+};
+
+test "elements glide to a new place, but not because of a scroll or a new window" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var tiles: Tiles = .{};
+    try t.expectEqual(80, try tiles.step(&host, .none));
+    tiles.order = &.{ 1, 3 };
+    try t.expectEqual(80, try tiles.step(&host, .none));
+    try t.expectEqual(@as(?f64, 0), host.wait());
+    tiles.time = 50;
+    try t.expectEqual(60, try tiles.step(&host, .frame));
+    // Turned back half way.
+    tiles.order = &.{ 1, 2, 3 };
+    try t.expectEqual(60, try tiles.step(&host, .none));
+    tiles.time = 100;
+    try t.expectEqual(70, try tiles.step(&host, .frame));
+    tiles.time = 150;
+    try t.expectEqual(80, try tiles.step(&host, .frame));
+    try t.expectEqual(@as(?f64, null), host.wait());
+    tiles.scroll = 15;
+    try t.expectEqual(65, try tiles.step(&host, .none));
+    tiles.width = 300;
+    tiles.order = &.{ 3, 1, 2 };
+    try t.expectEqual(-15, try tiles.step(&host, .none));
+    tiles.still = true;
+    tiles.order = &.{ 1, 2, 3 };
+    try t.expectEqual(65, try tiles.step(&host, .none));
+    // Dragged a little further, then let go in another place.
+    tiles.still = false;
+    tiles.scroll = 0;
+    _ = try tiles.step(&host, .none);
+    tiles.lifted = true;
+    _ = try tiles.step(&host, .none);
+    tiles.time += 100;
+    try t.expectEqual(105, try tiles.step(&host, .frame));
+    tiles.lifted = false;
+    tiles.order = &.{ 3, 1, 2 };
+    try t.expectEqual(105, try tiles.step(&host, .none));
+    tiles.time += 100;
+    try t.expectEqual(0, try tiles.step(&host, .frame));
+    try t.expectEqual(@as(?f64, null), host.wait());
+}
+
+test "a spring keeps its speed when it turns" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var tiles: Tiles = .{ .easing = .spring, .order = &.{ 1, 2, 4, 5, 3 } };
+    var last = (try tiles.step(&host, .none)).?;
+    try t.expectEqual(160, last);
+    tiles.order = &.{ 3, 1, 2, 4, 5 };
+    _ = try tiles.step(&host, .none);
+    while (tiles.time < 20) {
+        tiles.time += 5;
+        last = (try tiles.step(&host, .frame)).?;
+    }
+    tiles.order = &.{ 1, 2, 4, 5, 3 };
+    try t.expectEqual(last, try tiles.step(&host, .none));
+    // It goes on up for a moment, then comes back.
+    tiles.time += 3;
+    try t.expect((try tiles.step(&host, .frame)).? < last);
+    tiles.time += 97;
+    try t.expectEqual(160, try tiles.step(&host, .frame));
+    try t.expectEqual(@as(?f64, null), host.wait());
+
+    // The numbers agree with small steps of the real equation.
+    const how: types.Transition = .{ .duration = 200, .easing = .spring };
+    const k = 9.2 / 200.0;
+    var x: f64 = 30;
+    var v: f64 = -0.4;
+    for (0..8000) |_| {
+        v += (-k * k * x - 2 * k * v) * 0.01;
+        x += v * 0.01;
+    }
+    const s = how.step(80);
+    try t.expectApproxEqAbs(x, 30 * s.away - 0.4 * s.drift, 0.01);
+    try t.expectApproxEqAbs(v, 30 * s.pull - 0.4 * s.keep, 0.001);
+}
+
+test "what opens grows from what was pressed" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: App = .{ .time = 0 };
+    _ = try (try app.step(&host, .none)).drawList(1);
+    try app.clickOn(&host, .button, "Rename");
+    const button = (try find(&host, .button, "Rename")).?;
+    const sheet = (try find(&host, .dialog, "Rename wall")).?.bounds;
+    _ = try host.frame.?.drawList(1);
+    app.time = 40;
+    const list = try (try app.step(&host, .frame)).drawList(1);
+    // The widest box that is smaller than the dialog, after its shadow.
+    var r: [4]f32 = @splat(0);
+    for (list.rects[0..list.rect_count]) |item| if (item.rect[2] >= r[2] and item.rect[2] < sheet.width) {
+        r = item.rect;
+    };
+    const scale = r[2] / sheet.width;
+    try t.expect(scale > 0.8 and scale < 1);
+    const x = button.bounds.x + button.bounds.width / 2;
+    const y = button.bounds.y + button.bounds.height / 2;
+    try t.expectApproxEqAbs(x + (sheet.x - x) * scale, r[0], 0.01);
+    try t.expectApproxEqAbs(y + (sheet.y - y) * scale, r[1], 0.01);
+
+    // An item of a menu is gone by the time its dialog opens.
+    var menus = try Host.init(t.allocator);
+    defer menus.deinit();
+    var b: Board = .{};
+    _ = try b.step(&menus, .none);
+    const more = (try find(&menus, .button, "More")).?.id;
+    try b.click(&menus, more);
+    try b.click(&menus, (try find(&menus, .menuitem, "Item")).?.id);
+    try t.expect(b.menu);
+    try t.expectEqual(more, menus.opener.?);
 }

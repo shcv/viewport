@@ -50,7 +50,7 @@ const Style = struct {
                 n.weight,
                 n.cursor,
                 @intFromBool(n.motion != null),
-                m.easing,
+                m.easing << 1 | @intFromBool(m.glide != 0),
             },
             .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur } ++ parts(m.pose) ++ parts(m.enter) ++ parts(m.exit) ++ .{ m.duration, m.delay },
             .colors = .{ text(n.foreground), text(n.background), text(n.border), text(n.shadow) },
@@ -330,6 +330,7 @@ const App = struct {
         }
         if (n.layer > 255) return error.InvalidLayer;
         if (n.layer != 0) p.layer = @intCast(n.layer);
+        if (n.motion != null and n.motion[0].source != 0) p.source = n.motion[0].source;
         if (n.place != null) {
             const o = n.place[0];
             if (o.side > c.VP_OVER or o.@"align" > c.VP_FILL or o.align_y > c.VP_FILL) return error.InvalidPlace;
@@ -396,11 +397,11 @@ const App = struct {
         for (numbers, 0..) |v, i| if (!std.math.isFinite(v) or v > 1e7 or v < @as(f32, if (i == 18 or i == 19 or i > 20) -1e7 else 0)) return error.InvalidSize;
         if (n.motion != null) {
             const m = n.motion[0];
-            if (m.easing > c.VP_LINEAR) return error.InvalidEasing;
+            if (m.easing > c.VP_SPRING) return error.InvalidEasing;
             p.pose = pose(m.pose);
             p.enter = pose(m.enter);
             p.exit = pose(m.exit);
-            p.transition = .{ .duration = if (m.duration > 0) m.duration else 150, .delay = m.delay, .easing = @enumFromInt(m.easing) };
+            p.transition = .{ .duration = if (m.duration > 0) m.duration else 150, .delay = m.delay, .easing = @enumFromInt(m.easing), .glide = m.glide != 0 };
         }
         if (n.flags & c.VP_BOLD != 0) p.weight = .bold;
         if (n.weight != 0) {
@@ -462,7 +463,7 @@ const App = struct {
     fn dress(self: *App, a: Allocator, n: *const c.VpNode, node_type: ?vp.types.NodeType, node: *vp.types.RenderNode) !void {
         if (node_type) |t| try own(a, n, t, &node.props) else try adjust(a, n, &node.props);
         node.look = try self.look(a, n, node_type, node.look);
-        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0 or n.place != null or n.layer != 0) try rare(a, n, try node.editExtra());
+        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0 or n.place != null or n.layer != 0 or n.motion != null) try rare(a, n, try node.editExtra());
     }
 
     fn numberChildren(self: *App, children: []VNode) !void {
@@ -916,9 +917,14 @@ export fn vp_wake(app: *App, after: f64) void {
     if (build(app)) |ui| ui.wake(after);
 }
 
+export fn vp_opener(app: *App) u32 {
+    const ui = build(app) orelse return 0;
+    return ui.opener() orelse 0;
+}
+
 export fn vp_animate(app: *App, key: [*c]const u8, target: f32, duration: f32) f32 {
     const ui = build(app) orelse return target;
-    return ui.animate(keyOf(key), target, .{ .duration = duration });
+    return ui.animate(keyOf(key), target, .{ .duration = duration, .easing = .spring });
 }
 
 export fn vp_state(app: *App, key: [*c]const u8, size: usize) ?*anyopaque {

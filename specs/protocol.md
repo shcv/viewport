@@ -532,15 +532,23 @@ instead of 60 a second, and the viewer can leave out motion for users who prefer
 | Property | Meaning |
 |---|---|
 | `pose` `{opacity, x, y, scale}` | How the element is drawn with everything in it, compared to its place in the layout |
-| `transition` `{duration, delay, easing}` | How long changes of the pose, background and border color take, in milliseconds |
+| `transition` `{duration, delay, easing, glide}` | How long changes of the pose, background and border color take, in milliseconds. With `glide`, also changes of its place |
 | `enter` | The pose it starts from when it first appears |
 | `exit` | The pose it leaves in after it is gone |
+| `source` | The element it comes from. Its poses scale around the center of that one, not its own |
 
 - **Layout and input ignore the pose.** An element that slides in is at its final place from the start, and one that
   is leaving is only a picture: it takes no input and is not in the accessibility tree.
 - **A change half way starts from what is on screen.** There is never a jump. This includes an element that comes back
   while it is leaving.
-- **Easings** are `out` (cubic, the default), `in-out` and `linear`.
+- **Easings** are `out` (cubic, the default), `in-out`, `linear` and `spring`. A spring that is interrupted keeps its
+  speed and turns, so it suits what the user can change half way. It is critically damped (it does not swing by
+  itself), and `duration` is the time until a thousandth of the way is left.
+- **`glide`** shows where things went, for example when a list is sorted or a row is removed. The place counts from the
+  nearest element around it that has a lasting ID, so what moves with its parent, or with a scroll, does not glide. When
+  the window changes its size, everything is in its new place at once.
+- **`source`** shows what caused something. A menu grows from its button and shrinks back to it. If the source is gone,
+  an element that is leaving uses the last known point.
 - **With reduced motion** (preference cell `reduced-motion`) things still fade, but do not move or change size.
 - **Sizes do not animate** in the viewer, because each step needs layout. A component can do that itself (`ui.animate`).
 

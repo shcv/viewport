@@ -168,7 +168,8 @@
       {"id": 24, "name": "rules", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Rule", "size_prefix": 1}}, "optional": true},
       {"id": 25, "name": "textAlt", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 26, "name": "extent", "kind": {"type": "message", "message": "Extent", "length_encoding": "varint"}, "optional": true},
-      {"id": 27, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true}
+      {"id": 27, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
+      {"id": 28, "name": "source", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "The element it comes from. Its poses scale around that one."}
     ]},
     {"name": "Border", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "width", "bind_type": 10, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "optional": true},
@@ -239,7 +240,8 @@
     {"name": "Transition", "unknown_policy": "skip", "doc": "In milliseconds.", "fields": [
       {"id": 1, "name": "duration", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": false},
       {"id": 2, "name": "delay", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
-      {"id": 3, "name": "easing", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Out if absent."}
+      {"id": 3, "name": "easing", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Out if absent."},
+      {"id": 4, "name": "glide", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true, "doc": "Also when the layout moves it."}
     ]},
     {"name": "Place", "unknown_policy": "skip", "doc": "Beside or over another element, instead of in the flow of its parent.", "fields": [
       {"id": 1, "name": "side", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Below if absent."},
@@ -272,7 +274,7 @@
       "ColumnType": {"width": 1, "signed": false, "open": true, "variants": {"string": 0, "uint64": 1, "int64": 2, "float64": 3, "bool": 4, "timestamp": 5}},
       "Cursor": {"width": 1, "signed": false, "open": true, "variants": {"default": 0, "pointer": 1, "text": 2, "crosshair": 3, "grab": 4, "grabbing": 5, "move": 6, "ew-resize": 7, "ns-resize": 8, "nwse-resize": 9, "nesw-resize": 10, "not-allowed": 11, "wait": 12, "none": 13}},
       "Direction": {"width": 1, "signed": false, "open": true, "variants": {"row": 0, "column": 1}},
-      "Easing": {"width": 1, "signed": false, "open": true, "variants": {"out": 0, "in-out": 1, "linear": 2}},
+      "Easing": {"width": 1, "signed": false, "open": true, "variants": {"out": 0, "in-out": 1, "linear": 2, "spring": 3}},
       "Fit": {"width": 1, "signed": false, "open": true, "variants": {"contain": 0, "cover": 1, "fill": 2}},
       "Icon": {"width": 1, "signed": false, "open": true, "variants": {"check": 0, "chevron-down": 1, "chevron-right": 2, "plus": 3, "minus": 4, "undo": 5, "redo": 6, "save": 7, "fit": 8, "plan": 9, "cube": 10, "split": 11, "close": 12, "grid": 13, "home": 14, "arrow-left": 15, "arrow-right": 16, "settings": 17, "menu": 18, "edit": 19, "folder": 20, "typography": 21}},
       "InputMode": {"width": 1, "signed": false, "open": true, "variants": {"text": 0, "decimal": 1, "numeric": 2, "tel": 3, "search": 4, "email": 5, "url": 6}},

@@ -209,7 +209,7 @@ export interface Pose {
   opacity?: number;
   x?: number;
   y?: number;
-  /** Around its center, 1 by default. */
+  /** Around its center, or that of its `source`. 1 by default. */
   scale?: number;
 }
 
@@ -217,8 +217,10 @@ export interface Pose {
 export interface Transition {
   duration: number;
   delay?: number;
-  /** 'out' by default: fast at first. */
-  easing?: 'out' | 'in-out' | 'linear';
+  /** 'out' by default: fast at first. 'spring' keeps its speed when interrupted. */
+  easing?: 'out' | 'in-out' | 'linear' | 'spring';
+  /** Also when the layout puts it somewhere else in its parent. */
+  glide?: boolean;
 }
 
 /** See specs/protocol.md §4.6. Leave out what has its default. */
@@ -333,6 +335,8 @@ export interface NodeProps {
    * - preserve-focus: pressing it leaves the active input and its selection in place
    */
   flags?: readonly Flag[];
+  /** The element it comes from: its poses scale around that one. */
+  source?: number;
 
   // Input
   value?: string;

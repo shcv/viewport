@@ -298,22 +298,31 @@ pub const Ui = struct {
     /// section that opens. Everything is built again for each step, so prefer
     /// the `transition` of an element for its colors and pose.
     pub fn animate(ui: *Ui, name: anytype, target: f32, how: types.Transition) f32 {
-        const Move = struct { from: f32, to: f32, start: f64 };
-        const move = ui.state(name, Move, .{ .from = target, .to = target, .start = 0 });
+        const Move = struct { from: f32, to: f32, speed: f32 = 0, start: f64 = 0, how: types.Transition = .{ .duration = 0 } };
+        const move = ui.state(name, Move, .{ .from = target, .to = target });
         const now = ui.time() orelse {
-            move.* = .{ .from = target, .to = target, .start = 0 };
+            move.* = .{ .from = target, .to = target };
             return target;
         };
-        if (ui.host.view.still) move.from = target;
-        const old = how.easing.at(how.progress(now - move.start));
-        const value = if (move.from == move.to) move.to else move.from + (move.to - move.from) * old;
-        if (move.to != target) move.* = .{ .from = if (ui.host.view.still) target else value, .to = target, .start = now };
-        if (move.from == move.to or how.progress(now - move.start) >= 1) {
-            move.from = move.to;
+        if (ui.host.view.still) move.* = .{ .from = target, .to = target };
+        const s = move.how.step(now - move.start);
+        const value = move.to + (move.from - move.to) * s.away + move.speed * s.drift;
+        if (move.to != target) {
+            const speed = (move.from - move.to) * s.pull + move.speed * s.keep;
+            move.* = .{ .from = value, .to = target, .speed = if (how.easing == .spring) speed else 0, .start = now, .how = how };
+        }
+        if (move.how.progress(now - move.start) >= 1) {
+            move.* = .{ .from = target, .to = target };
             return target;
         }
         ui.wake(0);
         return value;
+    }
+
+    /// What the user just pressed. If that was in a menu, which is gone by now,
+    /// it is what the menu opened from. Give it as the `source` of what opens.
+    pub fn opener(ui: *const Ui) ?u32 {
+        return ui.host.opener;
     }
 
     /// The width and height of a keyed element, or zeros while unknown. This
@@ -506,6 +515,8 @@ pub const Host = struct {
     focus_after: ?u32 = null,
     /// The layers that a dialog, a menu and so on belong in.
     layers: Layers = .{},
+    /// See `Ui.opener`.
+    opener: ?u32 = null,
     /// What asked for `Ui.dismissed` in the frame on screen.
     closers: []const u32 = &.{},
     /// The layers on screen that take input, and what had the focus when each opened.
@@ -605,9 +616,28 @@ pub const Host = struct {
                 }
             },
         }
+        const began = event == .action or (event == .input and event.input == .input and switch (event.input.input.kind) {
+            .pointer_down, .click => true,
+            .key => event.input.input.phase != .release,
+            else => false,
+        });
+        if (began) self.opener = null;
+        if (in.result.activated) |id| self.opener = cause(f, id);
         if (in.result.edited) |id| in.value = f.tree.node_index.get(id).?.props.value orelse "";
         self.handled = in.result.handled;
         return in;
+    }
+
+    /// `id`, or what the menus around it opened from.
+    fn cause(f: *const embedded.Frame, id: u32) u32 {
+        const layers = f.layers.items;
+        var i = f.router(0).layerOf(id) orelse return id;
+        var from = id;
+        while (layers[i].owner) |owner| : (i = layers[i].base) {
+            if (layers[i].root.extra.place == null or layers[i].root.flags().modal) break;
+            from = owner.id;
+        }
+        return from;
     }
 
     /// How many milliseconds from now to send `Event.frame`, or null if nothing
