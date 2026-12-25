@@ -134,8 +134,9 @@ Messages count both ways. By stage, medians:
 | scroll a page | 1 | 23 | 40 | 8 | 29 | 30 | 13 | 17 |
 | sort 100,000 rows | 3 | 1196 | 60 | 9 | 31 | 32 | 13 | 19 |
 
-- Patches take 10 to 50 times fewer bytes than the whole tree, except for scrolling a page (under 2
-  times) and the first frame.
+- Against the whole tree, patches take 15 to over 100 times fewer bytes for typing, pressing,
+  opening a dialog and scrolling a row, 3 times fewer for sorting, and under 2 times fewer for
+  scrolling a page.
 - Sorting is the app's `std.mem.sort` of 100,000 rows, and costs the same in process.
 - Diff costs about as much as building, around 160 ns an element: it copies every property each frame
   and compares them. Keeping copies between frames would remove most of it, at the cost of ownership
@@ -143,7 +144,7 @@ Messages count both ways. By stage, medians:
 - Apply includes copying the whole tree out of the message after each patch, which keeps memory
   bounded.
 
-In the two-process demo (ReleaseSafe, real socket) each scripted step, of one to nine events, took
+In the two-process demo (ReleaseSafe, real socket) each scripted step, of one to six events, took
 0.14 to 0.9 ms, and 7.5 ms for two sorts.
 
 ## A slow connection
