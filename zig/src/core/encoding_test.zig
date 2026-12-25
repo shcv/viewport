@@ -91,6 +91,7 @@ fn checkKind(schema: std.json.ObjectMap, message: []const u8, field: std.json.Ob
             try t.expectEqual(4, item.get("width").?.integer);
             return t.expectEqualStrings("varint", packing);
         }
+        if (comptime tables.Fixed(Item)) return t.expectEqual(@sizeOf(Item), item.get("width").?.integer);
         try t.expectEqual(@as(i64, if (prefix == .fixed1) 1 else 4), item.get("size_prefix").?.integer);
         try t.expectEqualStrings(if (prefix == .fixed1) "" else "varint", packing);
         if (Item == []const u8) return;

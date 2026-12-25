@@ -254,6 +254,30 @@ pub const Flags = packed struct(u16) {
     rest: u10 = 0,
 };
 
+/// An outline of any form, in place of an element's box: the background fills
+/// it and the border runs along it. It does not clip what is inside.
+pub const Shape = struct {
+    /// Pairs of x and y. The first is where the first outline begins.
+    points: []const f32 = &.{},
+    steps: []const Step = &.{},
+    /// The size it was drawn for. It is made to fit the element, in the middle,
+    /// and a line keeps its width. Zero: points are in units from the top left.
+    width: f32 = 0,
+    height: f32 = 0,
+
+    /// How to go on from the last point, and how many points that takes. For
+    /// lines and curves this is also the degree.
+    pub const Step = enum(u8) {
+        /// Begin another outline there.
+        move = 0,
+        line = 1,
+        quadratic = 2,
+        cubic = 3,
+        /// Back to where the outline began. Takes no points.
+        close = 4,
+    };
+};
+
 /// How an element is drawn, with everything inside it, compared to where layout
 /// put it. Layout and input ignore this.
 pub const Pose = struct {
@@ -390,6 +414,11 @@ pub const BorderStyle = struct {
     pub fn even(b: BorderStyle) ?f32 {
         const s = b.sides();
         return if (s[0] == s[1] and s[0] == s[2] and s[0] == s[3]) s[0] else null;
+    }
+
+    /// The width along a shape, which has no sides: the first one.
+    pub fn along(b: BorderStyle) f32 {
+        return b.sides()[0];
     }
 
     /// The lines of a border whose sides differ, as x, y, width, height.
@@ -535,6 +564,7 @@ pub const NodeProps = struct {
     /// The element it comes from. Its poses scale around that one, so it can
     /// grow from there and shrink back.
     source: ?u32 = null,
+    shape: ?Shape = null,
 
     // Input
     input_mode: ?InputMode = null,
@@ -603,7 +633,7 @@ pub const Own = Part(&.{
 
 /// What few elements have. Takes space only in those that do.
 pub const Extra = Part(&.{
-    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "place", "layer", "source", "unknown_props",
+    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "place", "layer", "source", "shape", "unknown_props",
 });
 
 pub const no_look: Look = .{};

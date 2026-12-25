@@ -386,6 +386,39 @@ static int check_layers(const VpTextTable *table) {
         float middle = box.x - 120, want = i == 1 ? 400 : middle + 120 * (i == 2 ? 0.5f : 1);
         CHECK((float)left - want <= 1 && want - (float)left <= 1);
     }
+    /* A ring, a box on top of it, a curve, and a large triangle, by the GPU. */
+    static const float triangle[] = {0, 0, 200, 0, 0, 200};
+    static const uint8_t lines[] = {VP_LINE, VP_LINE, VP_CLOSE};
+    static const float wave[] = {0, 10, 20, 0, 40, 20, 60, 10};
+    uint32_t ring = 0, solid = 0, curve = 0;
+    CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 400, 300, 1, 0));
+    while (vp_next(ui) > 0) {
+        ring = vp_open(ui, "ring", &(VpNode){.kind = VP_COLUMN, .width = 60, .height = 60, .padding_x = 25, .padding_y = 0, .background = "#ff0000",
+            .shape = vp_shape_svg(ui, "M12 1a11 11 0 010 22 11 11 0 010-22zm0 5a6 6 0 000 12 6 6 0 000-12z", 24, 24)});
+        vp_add(ui, "bar", &(VpNode){.kind = VP_COLUMN, .height = 8, .background = "#0000ff"});
+        vp_close(ui);
+        solid = vp_add(ui, "triangle", &(VpNode){.kind = VP_COLUMN, .width = 200, .height = 150, .background = "#00ff00",
+            .shape = &(VpShape){.points = triangle, .steps = lines, .point_count = 3, .step_count = 3}});
+        curve = vp_add(ui, "wave", &(VpNode){.kind = VP_COLUMN, .width = 60, .height = 20, .border = "#ff00ff", .border_width = {3, 3, 3, 3},
+            .shape = vp_shape_smooth(ui, wave, 4, 0)});
+        CHECK(!vp_shape_svg(ui, "M0 0 L", 24, 24));
+    }
+    {
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(!vp_device_render(device, &frame.scene) && !vp_device_read(device, pixels, 400 * 300 * 4));
+#define AT(dx, dy) (pixels + ((size_t)(box.y + (dy)) * 400 + (size_t)(box.x + (dx))) * 4)
+#define IS(p, r, g, b) ((p)[0] == (r) && (p)[1] == (g) && (p)[2] == (b))
+        CHECK(!vp_ui_bounds(ui, ring, &box));
+        /* The ring, its hole, outside, and the box inside it that is over it. */
+        CHECK(IS(AT(8, 30), 255, 0, 0) && !IS(AT(30, 30), 255, 0, 0) && !IS(AT(1, 1), 255, 0, 0) && IS(AT(30, 5), 0, 0, 255));
+        CHECK(!vp_ui_bounds(ui, solid, &box));
+        CHECK(IS(AT(1, 1), 0, 255, 0) && IS(AT(90, 100), 0, 255, 0) && !IS(AT(110, 100), 0, 255, 0) && IS(AT(40, 40), 0, 255, 0));
+        /* Drawn in tiles, but no gaps show. */
+        for (int i = 0; i < 100; ++i) CHECK(IS(AT(i, 80), 0, 255, 0) && IS(AT(50, i), 0, 255, 0));
+        CHECK(!vp_ui_bounds(ui, curve, &box));
+        CHECK(IS(AT(20, 0), 255, 0, 255) && !IS(AT(20, 10), 255, 0, 255));
+    }
     /* A note in the corner of the window, over a modal box. */
     CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 400, 300, 1, 0));
     uint32_t note = 0, box_id = 0;

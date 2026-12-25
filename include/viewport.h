@@ -51,7 +51,8 @@ typedef struct VpTextTable {
 } VpTextTable;
 
 /* The two GPU instance streams and their paint order. Units here are
- * physical pixels. The clip is min x, min y, max x, max y. */
+ * physical pixels. The clip is min x, min y, max x, max y. A box with a
+ * negative alpha is part of a shape: `style` is its place in the atlas. */
 typedef struct VpBoxInstance { float rect[4], color[4], clip[4], style[4]; } VpBoxInstance;
 typedef struct VpGlyphInstance { float rect[4], uv[4], color[4], clip[4]; } VpGlyphInstance;
 typedef struct VpLayer { uint32_t rects, glyphs; } VpLayer;
@@ -165,6 +166,24 @@ enum VpLayers {
     VP_LAYER_HINT = 50      /* Tooltips */
 };
 
+/* An outline in place of an element's box: `background` fills it, and `border`
+ * runs along it with border_width[0]. What is inside is not clipped. */
+enum VpStep {
+    VP_MOVE,      /* One point: begin another outline there. */
+    VP_LINE,      /* One point. */
+    VP_QUADRATIC, /* Two: a curve towards the first that ends in the second. */
+    VP_CUBIC,     /* Three: towards the first, and from the second to the third. */
+    VP_CLOSE      /* None: back to where the outline began. */
+};
+typedef struct VpShape {
+    const float *points;  /* x and y of each. The first begins an outline. */
+    const uint8_t *steps;
+    size_t point_count, step_count;
+    /* What it was drawn for: it is made to fit the element. Or zero, when the
+     * points are in units from the top left of the element. */
+    float width, height;
+} VpShape;
+
 /* How an element is drawn with everything in it, compared to its place in the
  * layout. All zero changes nothing. */
 typedef struct VpPose {
@@ -235,6 +254,7 @@ typedef struct VpNode {
     uint32_t layer;
     const VpPlace *place;
     const VpMotion *motion;
+    const VpShape *shape;
 } VpNode;
 
 enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
@@ -348,6 +368,10 @@ int32_t vp_hovered(VpUi *ui, uint32_t id);
 int32_t vp_dismissed(VpUi *ui, uint32_t id);
 /* Run again after this many milliseconds, if nothing else happens first. */
 void vp_wake(VpUi *ui, double after);
+/* A shape from the d of a path in SVG, or a smooth curve through points. They
+ * last until the next frame is built. Null if d has a mistake. */
+const VpShape *vp_shape_svg(VpUi *ui, const char *d, float width, float height);
+const VpShape *vp_shape_smooth(VpUi *ui, const float *xy, size_t point_count, uint32_t closed);
 /* What the user just pressed, or what its menu opened from. Zero if nothing.
  * Remember it when you open something, for the source of its VpMotion. */
 uint32_t vp_opener(VpUi *ui);

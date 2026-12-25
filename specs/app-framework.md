@@ -371,6 +371,27 @@ Escape were then the app's work; animation objects that the app starts and stops
 data; and drawing a fading group to a texture first. Each shape fades by itself, so overlapping shapes in a fading
 element show through each other for a moment.
 
+**Shapes (2026-12-24).** An element can have an outline of points and steps (protocol.md §4.8).
+
+- *It replaces the box, and nothing else changes.* Colors, states, transitions, layout and hits work as for any element.
+  Rounded boxes stay as they are: the shader draws those from a few numbers.
+- *Drawing.* The library makes a coverage mask at the resolution of the screen and cuts it into tiles of 32 pixels. Only
+  tiles on an edge are stored, in the glyph atlas; full ones are plain rectangles. So shapes and boxes stay in order in
+  one draw call, on every GPU and in browsers. Tiles that were not drawn for a few frames make room for others.
+- *Cost, measured on the desktop:* nine icons, a hatch and a chart of 200 points take 28 µs a frame when nothing
+  changes. A chart that changes every frame takes 1.1 ms at normal density and 2.2 ms at double.
+- *Helpers:* `Path` in Zig has lines, curves, arcs, circles, `smooth` and `svg`. C has `vp_shape_svg` and
+  `vp_shape_smooth`. A button takes an app's own icon as `drawing`.
+
+Rejected: one degree for a whole shape, because most outlines mix straight and curved parts; triangles on the GPU,
+because smooth edges then need multisampling or a second pass; one mask per shape, because a large outline would fill
+the atlas; and curves evaluated in the shader, which is worth another look if shapes that change get slow.
+
+Limits: about 2,400 edge tiles at a time. A shape past that is left out, and the rest of the frame is drawn. Large
+drawings belong in a surface that the app draws. Clipping children to an outline needs drawing to a texture first, which
+could also bring group fades and other effects; it waits until one of them is needed. Text around a shape needs a width for each line in
+the text engine.
+
 Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
 to say that two elements are the same thing, and waits for a screen that needs it.
 
@@ -378,6 +399,6 @@ Limits: desktop windows do not know the user's reduced-motion setting, only brow
 app uses `ui.animate`.
 
 **Not done, in order:**
-1. Primitives: right-click, images and app-supplied icons. Shortcuts inside components, dragging a scroll bar (they
+1. Primitives: right-click and images. Shortcuts inside components, dragging a scroll bar (they
    only show the position so far), and scrolling by touch on the desktop.
 4. A markup layer in the style of QML, producing the same calls.

@@ -22,7 +22,7 @@ function autoId(): number {
 /** What any element can say about itself. */
 type Meaning = Pick<
   NodeProps,
-  'role' | 'name' | 'description' | 'action' | 'collection' | 'range' | 'cursor' | 'flags' | 'layer' | 'place'
+  'role' | 'name' | 'description' | 'action' | 'collection' | 'range' | 'cursor' | 'flags' | 'layer' | 'place' | 'shape'
 >;
 
 type BoxProps = Meaning & Pick<

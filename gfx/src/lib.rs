@@ -16,7 +16,8 @@ pub struct Rect {
     pub rect: [f32; 4],
     pub color: [f32; 4],
     pub clip: [f32; 4],
-    /// Corner radius, border width, unused, unused.
+    /// Corner radius, border width, and the direction of a line. With a
+    /// negative alpha, the place of a shape's coverage in the atlas.
     pub style: [f32; 4],
 }
 
@@ -132,7 +133,7 @@ impl Gfx {
             return Err("offscreen dimensions are out of range".into());
         }
         let texture = Self::texture(&device, format, width, height);
-        let ui = UiRenderer::new(&device, format);
+        let ui = UiRenderer::new(&device, &queue, format);
         let info = adapter.get_info();
         Ok(Self { device, queue, info, format, size: (width, height), target: Target::Offscreen(texture), ui })
     }
@@ -191,7 +192,7 @@ impl Gfx {
         config.format = format;
         surface.configure(&device, &config);
         let (format, info) = (config.format, adapter.get_info());
-        let ui = UiRenderer::new(&device, format);
+        let ui = UiRenderer::new(&device, &queue, format);
         Ok(Self { device, queue, info, format, size: (width, height), target: Target::Surface(surface, config), ui })
     }
 
@@ -326,7 +327,7 @@ struct UiRenderer {
 }
 
 impl UiRenderer {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui size"),
             size: 16,
@@ -414,13 +415,13 @@ impl UiRenderer {
             })
         };
         let rect_pipeline =
-            pipeline("ui rects", include_str!("../../zig/src/viewer/gpu/rect.wgsl"), &[Some(&uniform_layout)]);
+            pipeline("ui rects", include_str!("../../zig/src/viewer/gpu/rect.wgsl"), &[Some(&uniform_layout), Some(&atlas_layout)]);
         let glyph_pipeline = pipeline(
             "ui glyphs",
             include_str!("../../zig/src/viewer/gpu/glyph.wgsl"),
             &[Some(&uniform_layout), Some(&atlas_layout)],
         );
-        Self {
+        let mut ui = Self {
             uniform,
             uniform_group,
             atlas_layout,
@@ -430,7 +431,10 @@ impl UiRenderer {
             glyph_pipeline,
             rects: Stream { buffer: None, label: "ui rects" },
             glyphs: Stream { buffer: None, label: "ui glyphs" },
-        }
+        };
+        // Both pipelines need one, also before there is any text.
+        ui.set_atlas(device, queue, 1, 1, &[0]);
+        ui
     }
 
     fn set_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, pixels: &[u8]) {
@@ -485,6 +489,7 @@ impl UiRenderer {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.uniform_group, &[]);
+        pass.set_bind_group(1, &self.atlas_group, &[]);
         let (mut r, mut g) = (0, 0);
         for layer in layers {
             // Offset the buffer instead of using a nonzero first instance
@@ -495,9 +500,8 @@ impl UiRenderer {
                 pass.draw(0..6, 0..layer.rects);
                 r += u64::from(layer.rects) * size_of::<Rect>() as u64;
             }
-            if let (Some(buffer), Some(atlas)) = (glyphs.filter(|_| layer.glyphs != 0), &self.atlas_group) {
+            if let Some(buffer) = glyphs.filter(|_| layer.glyphs != 0) {
                 pass.set_pipeline(&self.glyph_pipeline);
-                pass.set_bind_group(1, atlas, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(g..));
                 pass.draw(0..6, 0..layer.glyphs);
                 g += u64::from(layer.glyphs) * size_of::<Glyph>() as u64;

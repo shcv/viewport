@@ -19,6 +19,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
+const Path = @import("path.zig").Path;
 const embedded = @import("../viewer/embedded.zig");
 const interaction = @import("../viewer/interaction.zig");
 const TextStack = @import("../viewer/text_stack.zig").TextStack;
@@ -142,6 +143,21 @@ pub const Ui = struct {
             ui.spare_look = .{};
             return &ui.spare_look;
         };
+    }
+
+    /// Begin an outline for `shape`.
+    pub fn outline(ui: *Ui) Path {
+        return .{ .arena = ui.arena };
+    }
+
+    /// Draw an element with this outline in place of its box: its background
+    /// fills it and its border runs along it. With a `size`, which it was drawn
+    /// for, it is made to fit the element. Without one, its points are in units
+    /// from the top left of the element, and the element needs a size.
+    pub fn shape(ui: *Ui, node: *Node, drawing: *const Path, drawn_for: ?[2]f32) void {
+        const done = drawing.done(drawn_for) catch |err| return ui.fail(err);
+        const rare = node.editExtra() catch |err| return ui.fail(err);
+        rare.shape = done;
     }
 
     /// The same for its rare properties.

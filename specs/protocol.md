@@ -456,6 +456,7 @@ evidence for every property is in `research/property-review.org`.
 | Look | `border` `borderRadius` `background` `shadow` |
 | Change over time | `pose` `transition` `enter` `exit` (§4.5) |
 | Layer and place | `layer` `place` (§4.6) |
+| Outline | `shape` (§4.8) |
 | Size | `width` `height` `flex` `minWidth` `minHeight` `maxWidth` `maxHeight` `rules` |
 | Text | `content` `runs` `face` `size` `weight` `color` `decoration` `textAlign` `textOverflow` `minTextSize` `lineHeight` `italic` |
 | Scroll | `scrollTop` `scrollLeft` `extent` `schema` |
@@ -610,6 +611,31 @@ A viewer ignores bits it does not know and passes them on. `italic` and `wrap` a
 shared look. States such as `disabled` are not either: the theme chooses colors by their names (§3.4).
 
 ---
+
+### 4.8 Shapes (adopted 2026-12-24)
+
+**`shape`** gives an element an outline of any form in place of its box. `background` fills it and `border` runs along
+it, so states and transitions work as for a box. It serves icons, charts, samples and marks.
+
+| Field | Meaning |
+|-------|---------|
+| `points` | Pairs of x and y. The first is where the first outline begins |
+| `steps` | How each part goes on: `line` takes 1 point, `quadratic` 2, `cubic` 3. `move` takes 1 and begins another outline. `close` takes none and goes back to the beginning |
+| `width`, `height` | The size it was drawn for. It is made to fit the element, in the middle, in its own proportions. Without them, points are in units from the top left of the element |
+
+- **For a line or curve, the step is the degree.** Curves are Béziers. Four cubic ones make a circle that is wrong by at
+  most 0.03% of its radius. Arcs, smooth curves through points, and SVG paths are helpers in the app that give the same
+  list.
+- **Fill** covers what the outlines go around (the nonzero rule). A hole is an outline that goes the other way. Open
+  outlines are filled as if closed.
+- **The line** is centered on the outline, with round corners and ends. Its width is the border's first width, in units,
+  and does not scale with the shape.
+- **Size.** Without children or a size of its own, the element takes the shape's `width` and `height`.
+- **The pointer** hits what is drawn: inside, if there is a background, or within 4 units of the line.
+- **Not affected:** what is in the element is not clipped, and the focus ring stays a rectangle. Radius and shadow do
+  nothing.
+- **A viewer that does not know a step** ignores the shape and draws the box. The TypeScript viewers do not draw shapes
+  yet and also draw the box.
 
 ## 5. Structured Data
 

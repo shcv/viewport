@@ -4,7 +4,10 @@ const scene_mod = @import("scene.zig");
 
 pub const RectInstance = extern struct {
     rect: [4]f32, // x, y, w, h
-    color: [4]f32, // r, g, b, a (0..1)
+    // r, g, b, a (0..1). Negative alpha: part of a shape, whose `style` is
+    // where its coverage is in the atlas (u0, v0, u1, v1). A negative u0 means
+    // that all of it is covered.
+    color: [4]f32,
     clip: [4]f32, // x0, y0, x1, y1
     // corner radius, border width (negative: a shadow's blur), optional stroke axis (x, y) — packed into one
     // vec4f slot rather than two separate f32 attributes, since WGSL
@@ -36,6 +39,17 @@ fn clipToArray(clip: scene_mod.ClipRect) [4]f32 {
 /// `scale` is target pixels per layout unit. At any scale but 1, edges snap to
 /// whole pixels so thin lines stay sharp.
 pub fn rectInstance(r: scene_mod.RectPrimitive, scale: f32) RectInstance {
+    if (r.mask) |mask| {
+        var color = colorToArray(r.color);
+        color[3] = -color[3];
+        // Already on whole pixels, or being scaled, when the parts must meet.
+        return .{
+            .rect = .{ r.x * scale, r.y * scale, r.w * scale, r.h * scale },
+            .color = color,
+            .clip = scaleClip(r.clip, scale),
+            .style = if (mask.uv) |uv| .{ uv.u0, uv.v0, uv.u1, uv.v1 } else .{ -1, 0, 0, 0 },
+        };
+    }
     if (r.stroke_axis) |axis| return .{
         // Keep the fractional endpoints of adjacent strokes together.
         .rect = .{ r.x * scale, r.y * scale, r.w * scale, r.h * scale },

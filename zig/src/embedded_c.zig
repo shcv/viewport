@@ -328,6 +328,18 @@ const App = struct {
             for ([_]f32{ n.content_width, n.content_height, n.content_x, n.content_y }) |v| if (!std.math.isFinite(v) or v < 0) return error.InvalidSize;
             p.extent = .{ .width = n.content_width, .height = n.content_height, .x = n.content_x, .y = n.content_y };
         }
+        if (n.shape != null) {
+            const s = n.shape[0];
+            for ([_]f32{ s.width, s.height }) |v| if (!std.math.isFinite(v) or v < 0 or v > 1e7) return error.InvalidSize;
+            const steps = try a.alloc(vp.types.Shape.Step, s.step_count);
+            for (steps, 0..) |*step, i| step.* = std.enums.fromInt(vp.types.Shape.Step, s.steps[i]) orelse return error.InvalidStep;
+            p.shape = .{
+                .points = if (s.point_count == 0) &.{} else try a.dupe(f32, s.points[0 .. s.point_count * 2]),
+                .steps = steps,
+                .width = s.width,
+                .height = s.height,
+            };
+        }
         if (n.layer > 255) return error.InvalidLayer;
         if (n.layer != 0) p.layer = @intCast(n.layer);
         if (n.motion != null and n.motion[0].source != 0) p.source = n.motion[0].source;
@@ -463,7 +475,7 @@ const App = struct {
     fn dress(self: *App, a: Allocator, n: *const c.VpNode, node_type: ?vp.types.NodeType, node: *vp.types.RenderNode) !void {
         if (node_type) |t| try own(a, n, t, &node.props) else try adjust(a, n, &node.props);
         node.look = try self.look(a, n, node_type, node.look);
-        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0 or n.place != null or n.layer != 0 or n.motion != null) try rare(a, n, try node.editExtra());
+        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0 or n.place != null or n.layer != 0 or n.motion != null or n.shape != null) try rare(a, n, try node.editExtra());
     }
 
     fn numberChildren(self: *App, children: []VNode) !void {
@@ -915,6 +927,33 @@ export fn vp_dismissed(app: *App, id: u32) i32 {
 
 export fn vp_wake(app: *App, after: f64) void {
     if (build(app)) |ui| ui.wake(after);
+}
+
+export fn vp_shape_svg(app: *App, d: [*c]const u8, width: f32, height: f32) ?*const c.VpShape {
+    const ui = build(app) orelse return null;
+    var path = ui.outline();
+    path.svg(std.mem.span(d orelse return null));
+    return shapeOf(ui, &path, width, height);
+}
+
+export fn vp_shape_smooth(app: *App, xy: [*c]const f32, count: usize, closed: u32) ?*const c.VpShape {
+    const ui = build(app) orelse return null;
+    var path = ui.outline();
+    if (count > 0) path.smooth(@as([*]const [2]f32, @ptrCast(xy))[0..count], closed != 0);
+    return shapeOf(ui, &path, 0, 0);
+}
+
+fn shapeOf(ui: *vp.ui.Ui, path: *const vp.Path, width: f32, height: f32) ?*const c.VpShape {
+    const s = path.done(.{ width, height }) catch |err| {
+        if (err != error.InvalidPath) ui.fail(err);
+        return null;
+    };
+    const out = ui.arena.create(c.VpShape) catch |err| {
+        ui.fail(err);
+        return null;
+    };
+    out.* = .{ .points = s.points.ptr, .steps = @ptrCast(s.steps.ptr), .point_count = s.points.len / 2, .step_count = s.steps.len, .width = width, .height = height };
+    return out;
 }
 
 export fn vp_opener(app: *App) u32 {

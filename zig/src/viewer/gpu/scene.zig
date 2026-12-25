@@ -37,6 +37,7 @@ const font = @import("../font.zig");
 const icons = @import("../icons.zig");
 const paint = @import("../paint.zig");
 const viewer_core_mod = @import("../viewer_core.zig");
+const shape_mod = @import("../shape.zig");
 const atlas_mod = @import("atlas.zig");
 const text_stack_mod = @import("../text_stack.zig");
 const TextStack = text_stack_mod.TextStack;
@@ -112,7 +113,13 @@ pub const RectPrimitive = struct {
     stroke_axis: ?[2]f32 = null,
     /// A shadow: full inside, gone this far outside.
     blur: f32 = 0,
+    /// Part of a shape.
+    mask: ?Mask = null,
     clip: ClipRect,
+
+    /// The coverage in the atlas, or null where all of it is covered. `uv` is
+    /// filled in at the end.
+    pub const Mask = struct { key: ?atlas_mod.Key, uv: ?atlas_mod.UvRect = null };
 };
 
 pub const GlyphPrimitive = struct {
@@ -233,8 +240,12 @@ const Builder = struct {
     /// Target pixels per layout unit. Glyphs are drawn at this resolution.
     scale: f32 = 1,
     embedded: bool = false,
+    /// The atlas was full already. Leave out shapes that do not fit in it.
+    crowded: bool = false,
     /// The window. Elements entirely outside it are not drawn.
     window: ClipRect = .FULL,
+    /// The same, also while something moves and `window` is not used.
+    page: ClipRect = .FULL,
     animator: ?*Animator = null,
     motion: ?Motion = null,
     /// What the place of the elements being drawn counts from.
@@ -324,7 +335,13 @@ const Builder = struct {
             try self.scene.layers.append(self.scene.allocator, .{});
             const layer = try self.scene.lastLayer();
             const r = layer.rects.items.len;
-            try layer.rects.appendSlice(self.scene.allocator, it.picture.rects.items);
+            for (it.picture.rects.items) |item| {
+                if (item.mask) |m| if (m.key) |key| {
+                    if (self.atlas.lookupUvFor(key) == null) continue;
+                    _ = self.atlas.shapePieces(key.style);
+                };
+                try layer.rects.append(self.scene.allocator, item);
+            }
             for (it.picture.glyphs.items) |glyph| {
                 // Text sizes may have changed since, and with them the atlas.
                 const key = glyph.atlas_key orelse continue;
@@ -338,7 +355,8 @@ const Builder = struct {
     fn draw(self: *Builder, node: *RenderNode, clip: ClipRect, shown: ?*const animator_mod.Shown) Error!void {
         const rect = node.computed_layout orelse return;
         if (rect.width <= 0 or rect.height <= 0) return;
-        if (!self.visible(node, rect, clip)) {
+        const shape = node.extra.shape;
+        if (!self.visible(node, if (shape) |s| reach(s, rect) else rect, clip)) {
             if (node.node_type == .scroll or node.node_type == .canvas) return;
             for (node.children.items) |child| try self.build(child, clip);
             return;
@@ -346,7 +364,15 @@ const Builder = struct {
 
         const radius = node.look.border_radius orelse 0;
         const states = self.ctx.statesFor(node);
-        if (node.look.shadow) |shadow| if (self.ctx.resolveColorRef(shadow.color, states)) |c| {
+        if (shape) |s| {
+            if (if (shown) |now| now.background else self.colorOf(node.look.background, states)) |c| try self.buildShape(s, rect, null, c, clip);
+            if (node.look.border) |b| {
+                const c = if (shown) |now| now.border orelse Color{ .a = 0 } else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
+                const width = b.along();
+                if (width > 0) try self.buildShape(s, rect, width, c, clip);
+            }
+        }
+        if (shape == null) if (node.look.shadow) |shadow| if (self.ctx.resolveColorRef(shadow.color, states)) |c| {
             try self.scene.pushRect(.{
                 .x = rect.x + shadow.x,
                 .y = rect.y + shadow.y,
@@ -358,7 +384,7 @@ const Builder = struct {
                 .clip = clip,
             });
         };
-        if (if (shown) |s| s.background else self.colorOf(node.look.background, states)) |bg| try self.scene.pushRect(.{
+        if (shape != null) {} else if (if (shown) |s| s.background else self.colorOf(node.look.background, states)) |bg| try self.scene.pushRect(.{
             .x = rect.x,
             .y = rect.y,
             .w = rect.width,
@@ -368,14 +394,14 @@ const Builder = struct {
             .stroke_axis = node.stroke_axis,
             .clip = clip,
         });
-        if (node.look.border) |b| {
+        if (shape == null) if (node.look.border) |b| {
             const bc = if (shown) |s| s.border orelse Color{ .a = 0 } else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
             if (b.even()) |width| {
                 if (width > 0) try self.pushStrokeRect(rect, width, bc, clip, radius);
             } else for (b.lines(rect.x, rect.y, rect.width, rect.height)) |l| {
                 if (l[2] > 0 and l[3] > 0) try self.scene.pushRect(.{ .x = l[0], .y = l[1], .w = l[2], .h = l[3], .color = bc, .clip = clip });
             }
-        }
+        };
 
         switch (node.node_type) {
             .text => try self.buildText(node, rect, clip),
@@ -454,6 +480,108 @@ const Builder = struct {
             const outer: ComputedLayout = .{ .x = rect.x - d, .y = rect.y - d, .width = rect.width + 2 * d, .height = rect.height + 2 * d };
             try self.pushStrokeRect(outer, paint.FOCUS_WIDTH, Color.from(c), clip, radius + d);
         }
+    }
+
+    /// The box with everything that a shape in it draws.
+    fn reach(shape: types.Shape, rect: ComputedLayout) ComputedLayout {
+        const b = shape_mod.bounds(shape, .in(shape, rect.width, rect.height)) orelse return rect;
+        const x = @min(0, b[0]);
+        const y = @min(0, b[1]);
+        return .{ .x = rect.x + x, .y = rect.y + y, .width = @max(rect.width, b[2]) - x, .height = @max(rect.height, b[3]) - y };
+    }
+
+    /// In tiles, so that a large shape needs coverage only along its edges.
+    /// They are kept in the atlas until it is full.
+    fn buildShape(self: *Builder, shape: types.Shape, rect: ComputedLayout, stroke: ?f32, color: Color, clip: ClipRect) !void {
+        if (color.a <= 0) return;
+        const s = self.scale;
+        const fit = shape_mod.Fit.in(shape, rect.width, rect.height).scaled(s);
+        const line = if (stroke) |w| w * s else null;
+        var area = shape_mod.bounds(shape, fit) orelse return;
+        const more = 1 + (line orelse 0) / 2;
+        const x = @round(rect.x * s);
+        const y = @round(rect.y * s);
+        for (&area, 0..) |*v, i| v.* = if (i < 2) @floor(v.* - more) else @ceil(v.* + more);
+        const page = self.page;
+        for (0..2) |i| if (area[i + 2] - area[i] > 1024) {
+            // Only what can be seen, in large steps to keep it while scrolling.
+            const at = if (i == 0) x else y;
+            const from = (if (i == 0) page.x0 else page.y0) * s - at;
+            const to = (if (i == 0) page.x1 else page.y1) * s - at;
+            area[i] = @max(area[i], @floor(from / 256) * 256);
+            area[i + 2] = @min(area[i + 2], @ceil(to / 256) * 256, area[i] + 8192);
+            if (area[i + 2] <= area[i]) return;
+        };
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.sliceAsBytes(shape.points));
+        h.update(std.mem.sliceAsBytes(shape.steps));
+        h.update(std.mem.asBytes(&[_]f32{ fit.k, fit.at[0], fit.at[1], line orelse -1 } ++ area));
+        const hash = h.final();
+        const pieces = self.atlas.shapePieces(hash) orelse made: {
+            const cut_up = self.cut(shape, fit, line, area, hash) catch |err| return if (err == error.AtlasFull and self.crowded) {} else err;
+            try self.atlas.insertShape(hash, cut_up);
+            break :made cut_up;
+        };
+        for (pieces) |p| try self.scene.pushRect(.{
+            .x = (x + p.x) / s,
+            .y = (y + p.y) / s,
+            .w = p.w / s,
+            .h = p.h / s,
+            .color = color,
+            .mask = .{ .key = p.key },
+            .clip = clip,
+        });
+    }
+
+    fn cut(self: *Builder, shape: types.Shape, fit: shape_mod.Fit, line: ?f32, area: [4]f32, hash: u64) ![]const atlas_mod.Piece {
+        const TILE = atlas_mod.Atlas.tile_size - 2;
+        const a = self.atlas.allocator;
+        var scratch: std.heap.ArenaAllocator = .init(a);
+        defer scratch.deinit();
+        const width: usize = @intFromFloat(area[2] - area[0]);
+        const height: usize = @intFromFloat(area[3] - area[1]);
+        // One more pixel around it, for smooth scaling.
+        const stride = width + 2;
+        const pixels = try shape_mod.cover(scratch.allocator(), shape, fit, line, .{ area[0] - 1, area[1] - 1 }, stride, height + 2);
+        var out: std.ArrayList(atlas_mod.Piece) = .empty;
+        errdefer out.deinit(a);
+        var number: u32 = 0;
+        var top: usize = 0;
+        while (top < height) : (top += TILE) {
+            const tall: usize = @min(TILE, height - top);
+            var left: usize = 0;
+            var solid = false;
+            while (left < width) : (left += TILE) {
+                const wide: usize = @min(TILE, width - left);
+                var tile: [(TILE + 2) * (TILE + 2)]u8 = undefined;
+                var low: u8 = 255;
+                var high: u8 = 0;
+                for (0..tall + 2) |row| {
+                    const from = pixels[(top + row) * stride + left ..][0 .. wide + 2];
+                    @memcpy(tile[row * (wide + 2) ..][0 .. wide + 2], from);
+                    if (row > 0 and row <= tall) for (from[1 .. wide + 1]) |v| {
+                        low = @min(low, v);
+                        high = @max(high, v);
+                    };
+                }
+                const last_solid = solid;
+                solid = low == 255;
+                if (high == 0) continue;
+                if (solid and last_solid) {
+                    out.items[out.items.len - 1].w += @floatFromInt(wide);
+                    continue;
+                }
+                var key: ?atlas_mod.Key = null;
+                if (!solid) {
+                    key = .{ .len = 7, .style = hash };
+                    std.mem.writeInt(u32, &key.?.bytes, number, .little);
+                    number += 1;
+                    try self.atlas.insertTile(key.?, @intCast(wide + 2), @intCast(tall + 2), tile[0 .. (wide + 2) * (tall + 2)]);
+                }
+                try out.append(a, .{ .x = area[0] + @as(f32, @floatFromInt(left)), .y = area[1] + @as(f32, @floatFromInt(top)), .w = @floatFromInt(wide), .h = @floatFromInt(tall), .key = key });
+            }
+        }
+        return out.toOwnedSlice(a);
     }
 
     /// `radius = 0`: four filled edge-rects (unchanged from before rounded
@@ -673,12 +801,12 @@ pub fn buildSceneScaled(allocator: Allocator, core: *ViewerCore, root: ?*RenderN
 /// skipped, and surfaces are left for the app to draw.
 pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion) !Scene {
     try atlas.begin(if (text_stack) |stack| stack.font_context orelse stack.ptr else null);
-    return assemble(allocator, core, roots, atlas, text_stack, scale, window, motion) catch |err| switch (err) {
+    return assemble(allocator, core, roots, atlas, text_stack, scale, window, motion, false) catch |err| switch (err) {
         error.AtlasFull => {
             // Repack just the live scene. In particular, continuous zoom and
             // user font changes cannot grow the texture without bound.
             try atlas.reset();
-            return assemble(allocator, core, roots, atlas, text_stack, scale, window, motion);
+            return assemble(allocator, core, roots, atlas, text_stack, scale, window, motion, true);
         },
         else => return err,
     };
@@ -688,7 +816,7 @@ pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*Ren
 /// `owners` has what each root is declared in, if it is declared in another one.
 pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode };
 
-fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion) !Scene {
+fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion, crowded: bool) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     var ctx = Ctx{ .arena = arena_state.allocator(), .core = core, .text_stack = text_stack };
@@ -697,8 +825,11 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
     var scene = Scene{ .allocator = allocator, .clear_color = Color.from(surface) };
     errdefer scene.deinit();
 
-    var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack, .scale = scale, .embedded = window != null };
-    if (window) |w| builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
+    var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack, .scale = scale, .embedded = window != null, .crowded = crowded };
+    if (window) |w| {
+        builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
+        builder.page = builder.window;
+    }
     if (motion) |m| {
         builder.animator = m.animator;
         builder.motion = m;
@@ -719,6 +850,13 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
         try builder.leave();
     }
     for (scene.layers.items) |*layer| {
+        for (layer.rects.items) |*r| if (r.mask) |*m| if (m.key) |key| {
+            var uv = atlas.lookupUvFor(key).?;
+            const x = 1 / @as(f32, @floatFromInt(atlas.width));
+            const y = 1 / @as(f32, @floatFromInt(atlas.height));
+            uv = .{ .u0 = uv.u0 + x, .v0 = uv.v0 + y, .u1 = uv.u1 - x, .v1 = uv.v1 - y };
+            m.uv = uv;
+        };
         for (layer.glyphs.items) |*g| {
             if (g.atlas_key) |key| g.uv = atlas.lookupUvFor(key).?;
         }

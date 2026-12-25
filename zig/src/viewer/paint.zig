@@ -154,16 +154,43 @@ pub fn paintWithStack(allocator: Allocator, core: *ViewerCore, root: ?*RenderNod
     if (root) |r| try paintNode(&ctx, r, fb);
 }
 
+fn paintShape(ctx: *Ctx, s: types.Shape, rect: types.ComputedLayout, stroke: ?f32, color: RGBA, fb: *Framebuffer) !void {
+    const shape_mod = @import("shape.zig");
+    const fit: shape_mod.Fit = .in(s, rect.width, rect.height);
+    const b = shape_mod.bounds(s, fit) orelse return;
+    const more = 1 + (stroke orelse 0) / 2;
+    const x = @round(rect.x);
+    const y = @round(rect.y);
+    // From the top left of the element, but only what is in the picture.
+    const x0 = @max(@floor(b[0] - more), -x);
+    const y0 = @max(@floor(b[1] - more), -y);
+    const x1 = @min(@ceil(b[2] + more), @as(f32, @floatFromInt(fb.width)) - x);
+    const y1 = @min(@ceil(b[3] + more), @as(f32, @floatFromInt(fb.height)) - y);
+    if (x1 <= x0 or y1 <= y0) return;
+    const w: u32 = @intFromFloat(x1 - x0);
+    const h: u32 = @intFromFloat(y1 - y0);
+    fb.drawGlyphBitmap(x + x0, y + y0, w, h, try shape_mod.cover(ctx.arena, s, fit, stroke, .{ x0, y0 }, w, h), color);
+}
+
 fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     const rect = node.computed_layout orelse return;
     if (rect.width <= 0 or rect.height <= 0) return;
 
     const radius = node.look.border_radius orelse 0;
     const states = ctx.statesFor(node);
-    if (node.look.shadow) |shadow| if (ctx.resolveColorRef(shadow.color, states)) |c| {
+    const shape = node.extra.shape;
+    if (shape) |s| {
+        if (node.look.background) |ref| if (ctx.resolveColorRef(ref, states)) |c| try paintShape(ctx, s, rect, null, c, fb);
+        if (node.look.border) |b| {
+            const c = if (b.color) |ref| ctx.resolveColorRef(ref, states) orelse FALLBACK_BORDER else FALLBACK_BORDER;
+            const width = b.along();
+            if (width > 0) try paintShape(ctx, s, rect, width, c, fb);
+        }
+    }
+    if (shape == null) if (node.look.shadow) |shadow| if (ctx.resolveColorRef(shadow.color, states)) |c| {
         fb.fillShadow(rect.x + shadow.x, rect.y + shadow.y, rect.width, rect.height, radius, shadow.blur, c);
     };
-    if (node.look.background) |ref| {
+    if (shape == null) if (node.look.background) |ref| {
         if (ctx.resolveColorRef(ref, states)) |bg| {
             if (node.stroke_axis) |axis| {
                 fb.strokeSegment(rect.x, rect.y, rect.width, rect.height, axis, bg);
@@ -173,8 +200,8 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
                 fb.fillRect(rect.x, rect.y, rect.width, rect.height, bg);
             }
         }
-    }
-    if (node.look.border) |b| border: {
+    };
+    if (shape == null) if (node.look.border) |b| border: {
         const bc = if (b.color) |c| (ctx.resolveColorRef(c, states) orelse FALLBACK_BORDER) else FALLBACK_BORDER;
         const bw = b.even() orelse {
             for (b.lines(rect.x, rect.y, rect.width, rect.height)) |l| if (l[2] > 0 and l[3] > 0) fb.fillRect(l[0], l[1], l[2], l[3], bc);
@@ -186,7 +213,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
         } else {
             fb.strokeRect(rect.x, rect.y, rect.width, rect.height, bw, bc);
         }
-    }
+    };
 
     switch (node.node_type) {
         .text => try paintText(ctx, node, fb, rect),

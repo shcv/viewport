@@ -134,6 +134,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
               source: 6,
             },
           },
+          { id: 10, type: 'box', props: { background: '#ff0000', shape: { points: [0, 0, 24, 0.5, 24, 24, -3.25, 24, 1, 2, 3, 4], steps: ['line', 'cubic', 'close', 'move', 'line'], width: 24, height: 20 } } },
           { id: 9, type: 'box', props: { layer: 30, place: { side: 'over', align: 'center', alignY: 'fill', anchor: 0 }, flags: ['modal'] } },
         ],
       },

@@ -119,6 +119,9 @@ pub fn column(ui: *Ui, comptime gap: f32) *Node {
 pub const Button = struct {
     label: []const u8,
     icon: ?types.Icon = null,
+    /// An icon of your own, as the `d` of a path in SVG. It is drawn with a
+    /// line in a square of 24 units, like the others.
+    drawing: ?[]const u8 = null,
     /// The label is then only for screen readers and agents.
     icon_only: bool = false,
     primary: bool = false,
@@ -153,7 +156,7 @@ fn buttonFrom(ui: *Ui, key: anytype, o: Button, comptime look: Props, comptime c
         p.padding = null;
         break :square p;
     };
-    const bare = o.icon != null and o.icon_only;
+    const bare = (o.icon != null or o.drawing != null) and o.icon_only;
     const node = if (bare) ui.begin(key, .box, square) else ui.begin(key, .box, look);
     const on = states(.{ .selected = o.selected, .disabled = o.disabled });
     node.props.name = o.label;
@@ -161,6 +164,13 @@ fn buttonFrom(ui: *Ui, key: anytype, o: Button, comptime look: Props, comptime c
     node.props.action = o.action;
     node.props.description = o.description;
     if (o.icon) |kind| icon(ui, kind, 18, color, on);
+    if (o.drawing) |d| {
+        const drawn = ui.add(null, .box, .{ .width = .{ .number = 18 }, .height = .{ .number = 18 }, .border = .{ .width = .{ .uniform = 1.65 }, .color = color } });
+        drawn.props.states = on;
+        var path = ui.outline();
+        path.svg(d);
+        ui.shape(drawn, &path, .{ 24, 24 });
+    }
     if (!bare) caption(ui, o.label, color, on);
     return node;
 }

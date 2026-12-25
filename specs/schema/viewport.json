@@ -169,7 +169,8 @@
       {"id": 25, "name": "textAlt", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 26, "name": "extent", "kind": {"type": "message", "message": "Extent", "length_encoding": "varint"}, "optional": true},
       {"id": 27, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
-      {"id": 28, "name": "source", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "The element it comes from. Its poses scale around that one."}
+      {"id": 28, "name": "source", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "The element it comes from. Its poses scale around that one."},
+      {"id": 29, "name": "shape", "kind": {"type": "message", "message": "Shape", "length_encoding": "varint"}, "optional": true}
     ]},
     {"name": "Border", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "width", "bind_type": 10, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "optional": true},
@@ -243,6 +244,12 @@
       {"id": 3, "name": "easing", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Out if absent."},
       {"id": 4, "name": "glide", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true, "doc": "Also when the layout moves it."}
     ]},
+    {"name": "Shape", "unknown_policy": "skip", "doc": "An outline in place of the box of an element. The background fills it, and the border runs along it.", "fields": [
+      {"id": 1, "name": "points", "bind_type": 10, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "optional": true, "doc": "Pairs of x and y."},
+      {"id": 2, "name": "steps", "bind_type": 2, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 1}}, "optional": true, "doc": "Each takes as many points as its degree. Move takes one, and close none."},
+      {"id": 3, "name": "width", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true, "doc": "The size it was drawn for. It is made to fit the element."},
+      {"id": 4, "name": "height", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true}
+    ]},
     {"name": "Place", "unknown_policy": "skip", "doc": "Beside or over another element, instead of in the flow of its parent.", "fields": [
       {"id": 1, "name": "side", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Below if absent."},
       {"id": 2, "name": "align", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Start if absent."},
@@ -284,6 +291,7 @@
       "PlaceAlign": {"width": 1, "signed": false, "open": true, "variants": {"start": 0, "center": 1, "end": 2, "fill": 3}},
       "PlaceSide": {"width": 1, "signed": false, "open": true, "variants": {"below": 0, "above": 1, "right": 2, "left": 3, "over": 4}},
       "Role": {"width": 1, "signed": false, "open": true, "variants": {"button": 0, "textbox": 1, "checkbox": 2, "radio": 3, "combobox": 4, "listbox": 5, "option": 6, "tab": 7, "tablist": 8, "group": 9, "heading": 10, "img": 11, "dialog": 12, "status": 13, "slider": 14, "separator": 15, "menu": 16, "menuitem": 17, "grid": 18, "rowgroup": 19, "row": 20, "columnheader": 21, "rowheader": 22, "gridcell": 23, "tree": 24, "treeitem": 25, "list": 26, "listitem": 27, "tooltip": 28}},
+      "ShapeStep": {"width": 1, "signed": false, "open": true, "variants": {"move": 0, "line": 1, "quadratic": 2, "cubic": 3, "close": 4}},
       "SizeUnit": {"width": 1, "signed": false, "open": true, "variants": {"px": 0, "cell": 1}},
       "Sort": {"width": 1, "signed": false, "open": true, "variants": {"ascending": 0, "descending": 1}},
       "TextAlign": {"width": 1, "signed": false, "open": true, "variants": {"left": 0, "center": 1, "right": 2}},
@@ -328,6 +336,7 @@
       {"message": "Rule", "field_id": 1, "enum": "Axis"},
       {"message": "Rule", "field_id": 2, "enum": "Bound"},
       {"message": "Run", "field_id": 6, "enum": "TextDecoration"},
+      {"message": "Shape", "field_id": 2, "enum": "ShapeStep"},
       {"message": "Subscription", "field_id": 4, "enum": "Coalesce"},
       {"message": "Transition", "field_id": 3, "enum": "Easing"}
     ]

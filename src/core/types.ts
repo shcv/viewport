@@ -240,6 +240,17 @@ export interface Place {
   y?: number;
 }
 
+/** See specs/protocol.md §4.8. */
+export interface Shape {
+  /** Pairs of x and y. The first is where the first outline begins. */
+  points: number[];
+  /** 'line' takes one point, 'quadratic' two, 'cubic' three, 'move' one and 'close' none. */
+  steps: ('move' | 'line' | 'quadratic' | 'cubic' | 'close')[];
+  /** The size it was drawn for. It is made to fit the element. */
+  width?: number;
+  height?: number;
+}
+
 /** In the order of their bits in a message, so only add to the end. */
 export const FLAGS = ['modal', 'pass-through', 'toggle', 'multiline', 'secret', 'preserve-focus'] as const;
 /** A number is the bit of a flag from a newer version. */
@@ -337,6 +348,8 @@ export interface NodeProps {
   flags?: readonly Flag[];
   /** The element it comes from: its poses scale around that one. */
   source?: number;
+  /** An outline in place of the box, for the background and border. */
+  shape?: Shape;
 
   // Input
   value?: string;

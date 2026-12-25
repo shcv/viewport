@@ -179,6 +179,7 @@ const own_fields = [_]Entry{
     .{ .id = 26, .prop = "extent" },
     .{ .id = 27, .prop = "schema" },
     .{ .id = 28, .prop = "source" },
+    .{ .id = 29, .prop = "shape" },
 };
 
 const SplitRange = @typeInfo(@FieldType(types.ValueRange, "split")).optional.child;
@@ -257,6 +258,12 @@ fn fieldsOf(comptime T: type) []const Entry {
             .{ .id = 2, .prop = "delay", .omit = true },
             .{ .id = 3, .prop = "easing", .omit = true },
             .{ .id = 4, .prop = "glide", .omit = true },
+        },
+        types.Shape => &[_]Entry{
+            .{ .id = 1, .prop = "points", .omit = true },
+            .{ .id = 2, .prop = "steps", .omit = true },
+            .{ .id = 3, .prop = "width", .omit = true },
+            .{ .id = 4, .prop = "height", .omit = true },
         },
         types.Place => &[_]Entry{
             .{ .id = 1, .prop = "side", .omit = true },
@@ -348,6 +355,11 @@ fn isSlice(comptime T: type) bool {
     return @typeInfo(T) == .pointer;
 }
 
+/// Whether lists of these have no sizes in between.
+fn Fixed(comptime T: type) bool {
+    return T == f32 or @typeInfo(T) == .@"enum";
+}
+
 /// In the key of an unknown property: it belongs to the element, not its look.
 const own_bit = 1 << 31;
 
@@ -368,6 +380,7 @@ fn put(w: *Writer, comptime e: Entry, v: anytype) EncodeError!void {
         .uniform => |n| std.mem.asBytes(&n),
         inline else => |list| std.mem.asBytes(&list),
     });
+    if (comptime isSlice(T) and Fixed(std.meta.Child(T))) return w.fieldBlob(e.id, .varint, std.mem.sliceAsBytes(v));
     if (comptime isSlice(T)) {
         try w.beginList(e.id, .varint);
         for (v) |item| switch (@TypeOf(item)) {
@@ -680,7 +693,15 @@ fn get(comptime T: type, comptime e: Entry, a: Allocator, field: reader.Field) D
     if (T != []const u8 and comptime isSlice(T)) {
         const Item = std.meta.Child(T);
         var out: std.ArrayList(Item) = .empty;
-        if (Item == u32) {
+        if (comptime Fixed(Item)) {
+            if (bytes.len % @sizeOf(Item) != 0) return error.WrongForm;
+            const items = try a.alloc(Item, bytes.len / @sizeOf(Item));
+            for (items, 0..) |*item, i| {
+                // One unknown step changes the meaning of all that follow.
+                item.* = if (Item == f32) float(bytes[i * 4 ..][0..4]) else std.enums.fromInt(Item, bytes[i]) orelse return null;
+            }
+            return items;
+        } else if (Item == u32) {
             var it: Numbers = .{ .bytes = bytes };
             while (it.bytes.len > 0) try out.append(a, try it.next());
         } else {
@@ -1028,4 +1049,4 @@ test {
     _ = @import("encoding_test.zig");
 }
 
-pub const testing_tables = .{ .look = look_fields, .own = own_fields, .fieldsOf = fieldsOf, .Bits = Bits };
+pub const testing_tables = .{ .look = look_fields, .own = own_fields, .fieldsOf = fieldsOf, .Bits = Bits, .Fixed = Fixed };

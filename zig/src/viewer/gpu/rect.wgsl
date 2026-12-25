@@ -1,5 +1,7 @@
 struct Uniforms { viewport_size: vec2f, _pad: vec2f };
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(1) @binding(0) var atlas_tex: texture_2d<f32>;
+@group(1) @binding(1) var atlas_samp: sampler;
 
 struct VOut {
   @builtin(position) pos: vec4f,
@@ -27,12 +29,14 @@ fn vs_main(
   let corner = corners[vidx];
   var px = rect.xy + corner * rect.zw;
   let axis = style.zw;
-  if (any(axis != vec2f(0.0))) {
+  // Part of a shape: `style` is a place in the atlas.
+  let part = color.a < 0.0;
+  if (!part && any(axis != vec2f(0.0))) {
     // Pad for the antialiasing fringe. The clip stays in pixel coordinates.
     let offset = (corner - vec2f(0.5)) * (rect.zw + vec2f(2.0));
     px = rect.xy + rect.zw * 0.5 + axis * offset.x + vec2f(-axis.y, axis.x) * offset.y;
   }
-  if (style.y < 0.0) {
+  if (!part && style.y < 0.0) {
     px = px + (corner * 2.0 - vec2f(1.0)) * -style.y;
   }
   let ndc = vec2f(
@@ -62,6 +66,14 @@ fn roundedBoxSdf(p: vec2f, b: vec2f, r: f32) -> f32 {
 fn fs_main(in: VOut) -> @location(0) vec4f {
   if (in.pos.x < in.clip.x || in.pos.x > in.clip.z || in.pos.y < in.clip.y || in.pos.y > in.clip.w) {
     discard;
+  }
+  if (in.color.a < 0.0) {
+    var covered = 1.0;
+    if (in.style.x >= 0.0) {
+      let uv = mix(in.style.xy, in.style.zw, (in.pos.xy - in.rect.xy) / in.rect.zw);
+      covered = textureSampleLevel(atlas_tex, atlas_samp, uv, 0.0).r;
+    }
+    return vec4f(in.color.rgb, -in.color.a * covered);
   }
   let corner_radius = in.style.x;
   let border_width = in.style.y;

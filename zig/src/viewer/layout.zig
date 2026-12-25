@@ -206,6 +206,12 @@ pub fn measureTextBlockWithStack(allocator: Allocator, stack: *const TextStack, 
 
 // ── Prop helpers ────────────────────────────────────────────────────
 
+/// The size of its own that a shape gives an element without children.
+fn drawn(node: *const RenderNode) ?[2]f32 {
+    const s = node.extra.shape orelse return null;
+    return if (node.children.items.len == 0 and s.width > 0 and s.height > 0) .{ s.width, s.height } else null;
+}
+
 const Insets = struct { top: f32, right: f32, bottom: f32, left: f32 };
 
 fn insetsOf(node: *const RenderNode) Insets {
@@ -501,6 +507,7 @@ pub const LayoutEngine = struct {
                 const ins = insetsOf(node);
                 const kids = node.children.items;
                 const row = node.node_type != .scroll and isRow(node);
+                if (drawn(node)) |s| break :size if (axis == .width) s[0] + ins.left + ins.right else s[1] + ins.top + ins.bottom;
                 if (axis == .height and wraps(node)) {
                     // The widths are settled, so the lines are too: x starts over on each.
                     var height = ins.top + ins.bottom;
@@ -657,6 +664,10 @@ pub const LayoutEngine = struct {
                 main_sum += gaps;
                 w = (if (row) main_sum else cross_max) + ins.left + ins.right;
                 h = (if (row) cross_max else main_sum) + ins.top + ins.bottom;
+                if (drawn(node)) |s| {
+                    w += s[0];
+                    h += s[1];
+                }
             },
         }
 

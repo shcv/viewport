@@ -19,6 +19,16 @@ pub const PixelRect = struct {
 /// Normalized ([0,1]) UV rect, ready for a vertex/instance buffer.
 pub const UvRect = struct { u0: f32, v0: f32, u1: f32, v1: f32 };
 
+/// Part of a shape, in pixels from the top left of its element.
+pub const Piece = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    /// Its coverage. That has one more pixel on each side. Null: all covered.
+    key: ?Key,
+};
+
 pub const Key = struct {
     bytes: [4]u8 = .{ 0, 0, 0, 0 },
     len: u8 = 0,
@@ -128,6 +138,12 @@ pub const Atlas = struct {
     /// R8, row-major, `width * height` bytes.
     pixels: []u8,
     regions: RegionMap,
+    /// The shapes of the last few scenes, by hash. The coverage of older ones
+    /// makes room for that of new ones, for shapes that change all the time.
+    shapes: std.AutoHashMapUnmanaged(u64, Drawn) = .empty,
+    spare_tiles: std.ArrayList(PixelRect) = .empty,
+    tiles: u32 = 0,
+    scene: u32 = 0,
     fallback: PixelRect,
     /// Changes only when pixels or texture dimensions change.
     revision: u32 = 1,
@@ -143,6 +159,12 @@ pub const Atlas = struct {
     next_shelf_h: u32 = 0,
     const max_height = 4096;
     const max_regions = 65536;
+    /// Shapes cannot take the place that text needs.
+    const max_tiles = 2400;
+    /// With the pixel around it.
+    pub const tile_size = 34;
+
+    const Drawn = struct { pieces: []const Piece, scene: u32 };
 
     /// Builds the atlas from every printable-ASCII character the bitmap
     /// font has real coverage for (`font.hasGlyph`), plus one shared region
@@ -213,6 +235,10 @@ pub const Atlas = struct {
     pub fn deinit(self: *Atlas) void {
         self.allocator.free(self.pixels);
         self.regions.deinit();
+        var it = self.shapes.valueIterator();
+        while (it.next()) |shape| self.allocator.free(shape.pieces);
+        self.shapes.deinit(self.allocator);
+        self.spare_tiles.deinit(self.allocator);
     }
 
     /// Glyph IDs are local to a text engine. A reset must happen between
@@ -220,6 +246,17 @@ pub const Atlas = struct {
     pub fn begin(self: *Atlas, source: ?*const anyopaque) !void {
         if (self.invalidate or self.source != source and self.revision > 1) try self.reset();
         self.source = source;
+        self.scene +%= 1;
+        var it = self.shapes.iterator();
+        while (it.next()) |shape| if (self.scene -% shape.value_ptr.scene > 4) {
+            for (shape.value_ptr.pieces) |piece| if (piece.key) |key| {
+                const tile = self.regions.fetchRemove(key) orelse continue;
+                try self.spare_tiles.append(self.allocator, tile.value);
+            };
+            self.allocator.free(shape.value_ptr.pieces);
+            // Removing does not move the others.
+            self.shapes.removeByPtr(shape.key_ptr);
+        };
     }
 
     pub fn reset(self: *Atlas) !void {
@@ -228,6 +265,34 @@ pub const Atlas = struct {
         fresh.source = self.source;
         self.deinit();
         self.* = fresh;
+    }
+
+    /// Remember how to draw a shape. Takes ownership of the pieces.
+    pub fn insertShape(self: *Atlas, hash: u64, pieces: []const Piece) !void {
+        errdefer self.allocator.free(pieces);
+        try self.shapes.put(self.allocator, hash, .{ .pieces = pieces, .scene = self.scene });
+    }
+
+    /// How to draw a shape, if it was drawn lately. It is then kept for longer.
+    pub fn shapePieces(self: *Atlas, hash: u64) ?[]const Piece {
+        const shape = self.shapes.getPtr(hash) orelse return null;
+        shape.scene = self.scene;
+        return shape.pieces;
+    }
+
+    /// Coverage of part of a shape, at most `tile_size` in both directions. All
+    /// take the same room, so that any other can use it later.
+    pub fn insertTile(self: *Atlas, key: Key, width: u32, height: u32, bitmap: []const u8) !void {
+        if (self.regions.contains(key)) return;
+        var rect = self.spare_tiles.pop() orelse new: {
+            if (self.tiles >= max_tiles) return error.AtlasFull;
+            self.tiles += 1;
+            break :new try self.room(tile_size, tile_size);
+        };
+        rect.w = width;
+        rect.h = height;
+        self.write(rect, bitmap);
+        try self.regions.put(key, rect);
     }
 
     pub fn insertGlyph(self: *Atlas, key: Key, width: u32, height: u32, bitmap: []const u8) !PixelRect {
@@ -245,7 +310,16 @@ pub const Atlas = struct {
             return empty;
         }
         if (width > self.width or height > max_height or height > bitmap.len / width) return error.InvalidGlyphSize;
+        var rect = try self.room(width, height);
+        rect.bearing_x = bearing_x;
+        rect.bearing_y = bearing_y;
+        self.write(rect, bitmap);
+        try self.regions.put(key, rect);
+        return rect;
+    }
 
+    /// The next free place.
+    fn room(self: *Atlas, width: u32, height: u32) !PixelRect {
         const PAD: u32 = 1;
         if (self.next_shelf_x + width > self.width) {
             self.next_shelf_x = 0;
@@ -262,20 +336,18 @@ pub const Atlas = struct {
             self.height = new_height;
         }
 
-        const rect = PixelRect{ .x = self.next_shelf_x, .y = self.next_shelf_y, .w = width, .h = height, .bearing_x = bearing_x, .bearing_y = bearing_y };
-        var row: u32 = 0;
-        while (row < height) : (row += 1) {
-            const src = bitmap[row * width .. row * width + width];
-            const dst_start = (rect.y + row) * self.width + rect.x;
-            @memcpy(self.pixels[dst_start .. dst_start + width], src);
-        }
-
+        const rect = PixelRect{ .x = self.next_shelf_x, .y = self.next_shelf_y, .w = width, .h = height };
         self.next_shelf_x += width + PAD;
         self.next_shelf_h = @max(self.next_shelf_h, height);
-
-        self.revision +%= 1;
-        try self.regions.put(key, rect);
         return rect;
+    }
+
+    fn write(self: *Atlas, rect: PixelRect, bitmap: []const u8) void {
+        for (0..rect.h) |row| {
+            const at = (rect.y + row) * self.width + rect.x;
+            @memcpy(self.pixels[at..][0..rect.w], bitmap[row * rect.w ..][0..rect.w]);
+        }
+        self.revision +%= 1;
     }
 
     /// `insertGlyph`'s region, normalized to [0,1] UV space.

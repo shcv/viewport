@@ -54,7 +54,7 @@ fn cursorAt(root: ?*const Node, x: f32, y: f32) ?types.Cursor {
     const node = root orelse return null;
     const box = node.computed_layout orelse return null;
     if (node.flags().pass_through) return null;
-    const over = inside(box, x, y);
+    const over = touches(node, box, x, y);
     if (!over and (node.node_type == .scroll or node.node_type == .canvas)) return null;
     if (!disabled(node)) {
         var i = node.children.items.len;
@@ -85,13 +85,20 @@ fn inside(r: types.ComputedLayout, x: f32, y: f32) bool {
     return x >= r.x and x < r.x + r.width and y >= r.y and y < r.y + r.height;
 }
 
+/// Where an element has a shape, only what is drawn of it counts.
+fn touches(node: *const Node, box: types.ComputedLayout, x: f32, y: f32) bool {
+    const shape = node.extra.shape orelse return inside(box, x, y);
+    const line = if (node.look.border) |b| b.along() else null;
+    return @import("shape.zig").hit(shape, box.width, box.height, node.look.background != null, line, x - box.x, y - box.y);
+}
+
 /// Reverse paint order. A label hits its interactive ancestor. A clipped
 /// scroll child and a disabled subtree cannot receive pointer events.
 pub fn targetAt(root: ?*Node, x: f32, y: f32) ?*Node {
     const node = root orelse return null;
     const box = node.computed_layout orelse return null;
     if (disabled(node) or node.flags().pass_through) return null;
-    const over = inside(box, x, y);
+    const over = touches(node, box, x, y);
     if (!over and (node.node_type == .scroll or node.node_type == .canvas)) return null;
     var i = node.children.items.len;
     while (i > 0) {

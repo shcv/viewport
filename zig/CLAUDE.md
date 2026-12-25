@@ -37,6 +37,7 @@ src/
     collection.zig           Virtualized lists, shared columns, outlines
     actions.zig              Named commands shared by keys, buttons and agents
     navigation.zig           Pan and zoom for app-drawn areas
+    path.zig                 Outlines for `shape`: lines, curves, arcs, SVG paths
     source.zig               SourceState: pending + published state, deep-copy
                               ownership, flush()/commit()/discard() two-step
   viewer/                   Viewer implementation
@@ -55,6 +56,7 @@ src/
     interaction.zig          Router: hit testing, layers, focus, Tab order, keys, drags
     place.zig                Where an element with a `place` goes
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry
+    shape.zig                Outlines to pixels and hits; tiles are made in gpu/scene.zig
     look_test.zig            Whole-frame tests of layout, look and input properties
     paragraph.zig            Wrapping, clipping, "…" and shrinking for labels
     semantics.zig            Snapshot for accessibility and automation
@@ -309,6 +311,8 @@ glyphs in layers, one per stacking context. `embedded.zig` turns a scene into th
   split a draw call.
 - **Atlas glyphs** are rasterized at the target resolution and lie on whole pixels. Linear sampling smooths them while
   a transition scales them.
+- **Shapes** are tiles of coverage in the same atlas, drawn as rects with a negative alpha (`instances.zig`). Tiles are
+  reused when a shape was not drawn for a few scenes.
 - **Alpha** in the target stays opaque, as in `raster.Framebuffer.blend()`.
 
 The first GPU backend (wgpu-native bindings, a GLFW window, the `.texture` render target, `zig build
