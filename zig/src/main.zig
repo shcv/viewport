@@ -28,6 +28,7 @@ pub const viewer_mod = @import("viewer/viewer.zig");
 pub const viewer_core = @import("viewer/viewer_core.zig");
 pub const interaction = @import("viewer/interaction.zig");
 pub const embedded = @import("viewer/embedded.zig");
+pub const pictures = @import("viewer/pictures.zig");
 pub const Surface = @import("viewer/surface.zig").Surface;
 pub const semantics = @import("viewer/semantics.zig");
 pub const icons = @import("viewer/icons.zig");

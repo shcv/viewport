@@ -43,6 +43,18 @@ try {
   assert.equal(await bar.getAttribute("aria-pressed"), "true");
   await page.keyboard.press("Enter");
   assert.equal(await bar.getAttribute("aria-pressed"), "false");
+  // The picture beside the heading, down to its pixels.
+  const { x, y, width, height } = await first.getByRole("img", { name: "Logo" }).boundingBox();
+  assert.deepEqual([width, height].map(Math.round), [24, 24]);
+  const shot = await page.screenshot({ clip: { x, y, width, height } });
+  const inks = await page.evaluate(async bytes => {
+    const image = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+    const g = new OffscreenCanvas(image.width, image.height).getContext("2d");
+    g.drawImage(image, 0, 0);
+    const at = (x, y) => [...g.getImageData(x * image.width, y * image.height, 1, 1).data.slice(0, 3)];
+    return [at(0.5, 0.15), at(0.87, 0.7)];
+  }, [...shot]);
+  assert(inks[0].every((v, i) => Math.abs(v - [24, 120, 110][i]) < 4) && inks[1].every(v => v > 250), JSON.stringify(inks));
   const before = await chart.screenshot();
   await addBar(first).tap();
   assert.equal(await slider(first).inputValue(), "4");

@@ -19,6 +19,7 @@
 // allocator and is the caller's to free via `LayoutResult.deinit`.
 
 const std = @import("std");
+const Pictures = @import("pictures.zig").Pictures;
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
 const text_stack_mod = @import("text_stack.zig");
@@ -373,6 +374,7 @@ pub const LayoutEngine = struct {
     /// `PlatformStack` instead, once a viewer has opted into `.platform`
     /// text metrics.
     text_stack: ?*const TextStack = null,
+    pictures: ?*const Pictures = null,
     /// Width ranges from `rules`, for the elements that have any.
     ranges: Ranges = .empty,
     height_ranges: Ranges = .empty,
@@ -652,6 +654,18 @@ pub const LayoutEngine = struct {
             .image, .canvas => {
                 w = 80;
                 h = 40;
+                // One unit for each pixel, unless there is less room or one
+                // side is given. The other follows it.
+                if (if (self.pictures) |all| all.find(node.props.picture) else null) |picture| {
+                    const shape = @as(f32, @floatFromInt(picture.height)) / @as(f32, @floatFromInt(picture.width));
+                    if (eh) |given| {
+                        w = given / shape;
+                    } else {
+                        w = ew orelse @min(@as(f32, @floatFromInt(picture.width)), self.clamp(avail_w, node, .width));
+                        h = w * shape;
+                        steady = false;
+                    }
+                }
             },
             .scroll, .box => {
                 const ins = insetsOf(node);

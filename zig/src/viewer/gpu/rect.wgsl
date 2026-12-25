@@ -2,6 +2,8 @@ struct Uniforms { viewport_size: vec2f, _pad: vec2f };
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(1) @binding(0) var atlas_tex: texture_2d<f32>;
 @group(1) @binding(1) var atlas_samp: sampler;
+@group(2) @binding(0) var picture_tex: texture_2d<f32>;
+@group(2) @binding(1) var picture_samp: sampler;
 
 struct VOut {
   @builtin(position) pos: vec4f,
@@ -66,6 +68,21 @@ fn roundedBoxSdf(p: vec2f, b: vec2f, r: f32) -> f32 {
 fn fs_main(in: VOut) -> @location(0) vec4f {
   if (in.pos.x < in.clip.x || in.pos.x > in.clip.z || in.pos.y < in.clip.y || in.pos.y > in.clip.w) {
     discard;
+  }
+  if (in.color.a <= -2.0) {
+    let part = in.style.zw - in.style.xy;
+    let uv = in.style.xy + part * (in.pos.xy - in.rect.xy) / in.rect.zw;
+    // How many of its pixels fall on one here decides which size to read.
+    let ratio = part * vec2f(textureDimensions(picture_tex, 0)) / in.rect.zw;
+    // Its colors are multiplied by its opacity, so edges do not darken.
+    let c = textureSampleLevel(picture_tex, picture_samp, uv, log2(max(1.0, max(ratio.x, ratio.y))));
+    let size = in.rect.zw * 0.5;
+    var a = c.a * (-2.0 - in.color.a);
+    if (in.color.g > 0.0) {
+      let d = roundedBoxSdf(in.pos.xy - in.rect.xy - size, size, min(in.color.g, min(size.x, size.y)));
+      a = a * clamp(0.5 - d, 0.0, 1.0);
+    }
+    return vec4f(c.rgb / max(c.a, 0.001), a);
   }
   if (in.color.a < 0.0) {
     var covered = 1.0;

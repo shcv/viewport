@@ -60,6 +60,7 @@ src/
     interaction.zig          Router: hit testing, layers, focus, Tab order, keys, drags
     place.zig                Where an element with a `place` goes
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry
+    pictures.zig             Pictures from the app, by slot, and how they fit a box
     shape.zig                Outlines to pixels and hits; tiles are made in gpu/scene.zig
     look_test.zig            Whole-frame tests of layout, look and input properties
     paragraph.zig            Wrapping, clipping, "…" and shrinking for labels

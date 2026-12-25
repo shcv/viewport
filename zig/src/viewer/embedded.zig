@@ -17,6 +17,7 @@ const scene = @import("gpu/scene.zig");
 const instances = @import("gpu/instances.zig");
 const Atlas = @import("gpu/atlas.zig").Atlas;
 const Animator = @import("gpu/animator.zig").Animator;
+const pictures = @import("pictures.zig");
 const Rect = types.ComputedLayout;
 
 /// Counts in a pair of contiguous streams, one entry per paint layer.
@@ -35,6 +36,9 @@ pub const DrawList = extern struct {
     /// Increases when new shapes are added. A host can skip the upload
     /// entirely when the revision is unchanged for this viewer.
     atlas_revision: u32,
+    /// Every picture there is, also those that do not show now.
+    pictures: [*]const pictures.Picture,
+    picture_count: usize,
 };
 
 pub const Snapshot = struct {
@@ -69,6 +73,8 @@ pub const Viewer = struct {
     atlas: Atlas,
     /// Give it the time before each frame to animate. See `Animator`.
     animator: Animator,
+    /// What the app supplied for elements to show.
+    pictures: pictures.Pictures,
 
     pub fn init(a: Allocator) !Viewer {
         var core = try core_mod.ViewerCore.init(a, ignore, null);
@@ -77,7 +83,7 @@ pub const Viewer = struct {
         defer scratch.deinit();
         const c = controls.Controls{ .arena = scratch.allocator() };
         for (try c.styles()) |d| if (!try core.handleDefine(d.slot, d.value)) return error.InvalidStyle;
-        return .{ .core = core, .atlas = try Atlas.build(a, 1024), .animator = .{ .allocator = a } };
+        return .{ .core = core, .atlas = try Atlas.build(a, 1024), .animator = .{ .allocator = a }, .pictures = .{ .allocator = a } };
     }
 
     pub fn setDark(self: *Viewer, dark: bool) !void {
@@ -87,6 +93,7 @@ pub const Viewer = struct {
     }
 
     pub fn deinit(self: *Viewer) void {
+        self.pictures.deinit();
         self.animator.deinit();
         self.atlas.deinit();
         self.core.deinit();
@@ -139,6 +146,7 @@ pub const Frame = struct {
         try self.layers.append(self.arena, .{ .root = root });
         var engine = layout.LayoutEngine.init(self.arena);
         engine.setTextStack(self.stack);
+        engine.pictures = &self.viewer.pictures;
         engine.others = &self.tree.node_index;
         var out: Taken = .{};
         if (self.lifted) try self.take(root, first, &out);
@@ -269,7 +277,7 @@ pub const Frame = struct {
             root.* = layer.root;
             owner.* = layer.owner;
         }
-        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index, .owners = owners });
+        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index, .owners = owners, .pictures = &self.viewer.pictures });
         const counts = result.counts();
         const rects = try a.alloc(instances.RectInstance, counts.rects);
         const glyphs = try a.alloc(instances.GlyphInstance, counts.glyphs);
@@ -298,6 +306,8 @@ pub const Frame = struct {
             .atlas_width = atlas.width,
             .atlas_height = atlas.height,
             .atlas_revision = atlas.revision,
+            .pictures = self.viewer.pictures.map.values().ptr,
+            .picture_count = self.viewer.pictures.map.count(),
         };
     }
 };

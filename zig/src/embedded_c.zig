@@ -19,7 +19,7 @@ const SPECIAL: u32 = 0x8000_0000;
 const Presentation = extern struct { scene: vp.embedded.DrawList, state: c.VpBytes };
 
 comptime {
-    for (.{ .{ Presentation, c.VpFrame }, .{ vp.embedded.DrawList, c.VpDrawList }, .{ vp.shared_text.Table, c.VpTextTable }, .{ vp.text_stack.Span, c.VpSpan }, .{ vp.text_stack.WeightRun, c.VpWeightRun } }) |pair| {
+    for (.{ .{ Presentation, c.VpFrame }, .{ vp.embedded.DrawList, c.VpDrawList }, .{ vp.pictures.Picture, c.VpPicture }, .{ vp.shared_text.Table, c.VpTextTable }, .{ vp.text_stack.Span, c.VpSpan }, .{ vp.text_stack.WeightRun, c.VpWeightRun } }) |pair| {
         if (@sizeOf(pair[0]) != @sizeOf(pair[1]) or @alignOf(pair[0]) != @alignOf(pair[1])) @compileError("Viewport C ABI mismatch");
         for (std.meta.fields(pair[0])) |field| {
             if (@offsetOf(pair[0], field.name) != @offsetOf(pair[1], field.name)) @compileError("Viewport C ABI mismatch at " ++ field.name);
@@ -32,7 +32,7 @@ const LOOK_FLAGS: u32 = c.VP_BOLD | c.VP_ITALIC | c.VP_WRAP_ROW;
 /// The fields of a `VpNode` that decide its look.
 const Style = struct {
     from: ?*const Look,
-    bits: [8]u32,
+    bits: [9]u32,
     /// Those of the motion come last, and may be negative.
     numbers: [21 + 14]f32,
     colors: [4]?[]const u8,
@@ -51,6 +51,7 @@ const Style = struct {
                 n.cursor,
                 @intFromBool(n.motion != null),
                 m.easing << 1 | @intFromBool(m.glide != 0),
+                n.fit,
             },
             .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur } ++ parts(m.pose) ++ parts(m.enter) ++ parts(m.exit) ++ .{ m.duration, m.delay },
             .colors = .{ text(n.foreground), text(n.background), text(n.border), text(n.shadow) },
@@ -215,6 +216,7 @@ const App = struct {
             c.VP_FIELD => .input,
             c.VP_SURFACE => .canvas,
             c.VP_SEPARATOR => .separator,
+            c.VP_PICTURE => .image,
             else => null,
         };
     }
@@ -233,6 +235,11 @@ const App = struct {
                     else => if (label.len > 0) .group else null,
                 };
                 p.name = label;
+                p.states = statesOf(n.flags);
+            },
+            .image => {
+                p.picture = .{ .slot = n.picture };
+                if (label.len > 0) p.name = label;
                 p.states = statesOf(n.flags);
             },
             .text => {
@@ -439,6 +446,8 @@ const App = struct {
         if (n.text_overflow > c.VP_SCROLL_TEXT) return error.InvalidTextOverflow;
         if (n.text_overflow != 0) p.text_overflow = @enumFromInt(n.text_overflow);
         if (n.radius > 0) p.border_radius = n.radius;
+        if (n.fit > c.VP_STRETCH) return error.InvalidFit;
+        if (n.fit != 0) p.fit = @enumFromInt(n.fit);
         if (try paintColor(a, n.foreground)) |color| p.color = color;
         if (try paintColor(a, n.background)) |color| p.background = color;
         if (try paintColor(a, n.border)) |color| p.border = .{
@@ -560,6 +569,17 @@ export fn vp_ui_new(version: u32, text: ?*const vp.shared_text.Table) ?*App {
         app.stack = app.table.?.asTextStack();
     }
     return app;
+}
+
+export fn vp_picture(app: *App, id: u32, width: u32, height: u32, pixels: [*c]const u8) i32 {
+    const all = &app.host.viewer.pictures;
+    if (pixels == null) {
+        all.remove(id);
+        return 0;
+    }
+    const size = std.math.mul(usize, @as(usize, width) * 4, height) catch return app.fail(error.InvalidSize);
+    all.set(id, width, height, pixels[0..size]) catch |err| return app.fail(err);
+    return 0;
 }
 
 export fn vp_ui_free(maybe: ?*App) void {

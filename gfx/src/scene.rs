@@ -2,6 +2,16 @@
 //! changes independently (e.g. a model orbit or a video).
 use crate::{Frame, Gfx, Glyph, Layer, Rect, Ui};
 
+/// Matches Picture in zig/src/viewer/pictures.zig.
+#[repr(C)]
+pub struct Picture {
+    pub pixels: *const u8,
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub revision: u32,
+}
+
 /// Matches DrawList in zig/src/viewer/embedded.zig. Borrows all pointers.
 #[repr(C)]
 pub struct DrawList {
@@ -15,6 +25,8 @@ pub struct DrawList {
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub atlas_revision: u32,
+    pub pictures: *const Picture,
+    pub picture_count: usize,
 }
 
 #[derive(Default)]
@@ -36,7 +48,7 @@ impl Scene {
     /// # Safety
     /// Each nonempty pointer in the list must address the indicated number
     /// of initialized elements, readable throughout the call. The atlas is
-    /// one byte per pixel, with tightly packed rows.
+    /// one byte per pixel and pictures are four, with tightly packed rows.
     pub unsafe fn update(&mut self, gfx: &mut Gfx, list: &DrawList) -> Result<(), String> {
         unsafe fn copy<T: Copy>(vec: &mut Vec<T>, ptr: *const T, len: usize) {
             vec.clear();
@@ -58,6 +70,19 @@ impl Scene {
                 let pixels = std::slice::from_raw_parts(list.atlas, len);
                 gfx.set_atlas(list.atlas_width, list.atlas_height, pixels);
                 self.revision = Some(list.atlas_revision);
+            }
+            let pictures = if list.picture_count == 0 { &[] } else {
+                std::slice::from_raw_parts(list.pictures, list.picture_count)
+            };
+            gfx.keep_pictures(|id| pictures.iter().any(|p| p.id == id));
+            for p in pictures {
+                if gfx.picture_revision(p.id) == Some(p.revision) { continue; }
+                let len = (p.width as usize)
+                    .checked_mul(p.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .filter(|n| *n > 0 && *n <= isize::MAX as usize)
+                    .ok_or("invalid picture size")?;
+                gfx.set_picture(p.id, p.revision, p.width, p.height, std::slice::from_raw_parts(p.pixels, len));
             }
         }
         Ok(())

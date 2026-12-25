@@ -107,6 +107,22 @@ fn icon(ui: *Ui, kind: types.Icon, comptime size: f32, comptime color: types.Col
     p.states = on;
 }
 
+pub const PictureOptions = struct {
+    /// The number given to `Ui.picture`.
+    slot: u32,
+    /// What it shows. Without one it is decoration, and screen readers skip it.
+    name: ?[]const u8 = null,
+};
+
+/// Without a size it has a unit for each pixel, if there is room. If one side
+/// is set, the other keeps the proportions.
+pub fn picture(ui: *Ui, key: anytype, comptime look: types.NodeProps, o: PictureOptions) *Node {
+    const node = ui.add(key, .image, look);
+    node.props.picture = .{ .slot = o.slot };
+    node.props.name = o.name;
+    return node;
+}
+
 /// Open a row or column. Close it with `ui.end()`.
 pub fn row(ui: *Ui, comptime gap: f32) *Node {
     return ui.begin(null, .box, .{ .direction = .row, .@"align" = .center, .gap = gap });

@@ -52,10 +52,16 @@ typedef struct VpTextTable {
 
 /* The two GPU instance streams and their paint order. Units here are
  * physical pixels. The clip is min x, min y, max x, max y. A box with a
- * negative alpha is part of a shape: `style` is its place in the atlas. */
+ * negative alpha is part of a shape: `style` is its place in the atlas. With
+ * -2 or less it is a picture: red is its number, green the corner radius,
+ * alpha -2 minus the opacity, and `style` the part of it that shows. */
 typedef struct VpBoxInstance { float rect[4], color[4], clip[4], style[4]; } VpBoxInstance;
 typedef struct VpGlyphInstance { float rect[4], uv[4], color[4], clip[4]; } VpGlyphInstance;
 typedef struct VpLayer { uint32_t rects, glyphs; } VpLayer;
+typedef struct VpPicture {
+    const uint8_t *pixels; /* Straight RGBA, 4 * width bytes in a row */
+    uint32_t id, width, height, revision;
+} VpPicture;
 typedef struct VpDrawList {
     const VpBoxInstance *rects;
     size_t rect_count;
@@ -65,6 +71,8 @@ typedef struct VpDrawList {
     size_t layer_count;
     const uint8_t *atlas;
     uint32_t atlas_width, atlas_height, atlas_revision;
+    const VpPicture *pictures; /* All that the app has, for a renderer to keep. */
+    size_t picture_count;
 } VpDrawList;
 typedef struct VpFrame {
     VpDrawList scene;
@@ -78,8 +86,10 @@ typedef struct VpFrame {
 enum VpKind {
     VP_COLUMN, VP_ROW, VP_SCROLL, VP_TEXT, VP_HEADING, VP_BUTTON,
     VP_FIELD, VP_CHECKBOX, VP_COMBOBOX, VP_OPTION, VP_SURFACE,
-    VP_LISTBOX, VP_DIALOG, VP_STATUS, VP_SEPARATOR, VP_SLIDER, VP_SPLITTER
+    VP_LISTBOX, VP_DIALOG, VP_STATUS, VP_SEPARATOR, VP_SLIDER, VP_SPLITTER,
+    VP_PICTURE /* See vp_picture. */
 };
+enum VpFit { VP_CONTAIN, VP_COVER, VP_STRETCH };
 enum VpFlags {
     VP_DISABLED = 1u << 0,  VP_SELECTED = 1u << 1,
     VP_CHECKED = 1u << 2,   VP_PRIMARY = 1u << 3,
@@ -255,6 +265,10 @@ typedef struct VpNode {
     const VpPlace *place;
     const VpMotion *motion;
     const VpShape *shape;
+    /* VP_PICTURE: the number given to vp_picture, and a VpFit. The label says
+     * what it shows. Without one, screen readers skip it. Its natural size
+     * is a unit for each pixel, and its proportions hold if one side is set. */
+    uint32_t picture, fit;
 } VpNode;
 
 enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
@@ -295,6 +309,11 @@ typedef struct VpResult {
 VpUi *vp_ui_new(uint32_t version, const VpTextTable *text);
 void vp_ui_free(VpUi *ui);
 const char *vp_ui_error(const VpUi *ui);
+
+/* Supply a picture, or replace it, at any time but between vp_ui_frame and the
+ * use of that frame. The pixels are copied: straight RGBA, 4 * width * height
+ * bytes. id is 1 to 0xffffff, your own choice. Without pixels it is removed. */
+int32_t vp_picture(VpUi *ui, uint32_t id, uint32_t width, uint32_t height, const uint8_t *rgba);
 
 /* The viewport is in logical units. scale = physical / logical pixels.
  * Rebuild from current app data after consuming the preceding event.

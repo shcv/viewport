@@ -439,6 +439,13 @@ pub const Ui = struct {
         return ui.host.view.time;
     }
 
+    /// Supply the picture that image elements with this slot show, or replace
+    /// it. The pixels are copied: straight RGBA, 4 * width * height bytes.
+    /// Call it when they change, not in every frame.
+    pub fn picture(ui: *Ui, slot: u32, width: u32, height: u32, rgba: []const u8) void {
+        ui.host.viewer.pictures.set(slot, width, height, rgba) catch |err| ui.fail(err);
+    }
+
     /// Build again after this many milliseconds, if nothing else happens first.
     pub fn wake(ui: *Ui, after: f64) void {
         const at = (ui.time() orelse return) + @max(0, after);

@@ -458,6 +458,19 @@ and rows inside rows. Text in a field is always on the left, also in a column of
   of that area. Pressing beside the bar goes to what is there, because the bar lies over the content.
 - *A finger scrolls* in desktop windows as it does in browsers. It does not keep moving after it is lifted.
 
+**Pictures (2026-12-24).** The app supplies pixels under a number (`ui.picture`, `vp_picture`), and image elements show
+that number. So a picture is copied once however often it is shown, and replacing it changes all of them.
+
+- *Size.* A unit for each pixel if there is room. If one side is set, the other keeps the proportions. `fit` decides
+  what happens in a box of other proportions. `border_radius` rounds it, and transitions fade and move it.
+- *Drawing.* Each has a texture with smaller copies, so it is also smooth when shown small. A picture is one more kind of
+  box in the same stream, so the order with other boxes is exact. Each splits the draw call, which is fine for
+  hundreds. A page of thousands of tiny ones would want them to share a texture.
+- *Decoding is the app's work*, because browsers, desktops and apps each have a decoder already, and this library would
+  have to ship one more. Rejected for now, not for good.
+- Not done: sending pixels over the wire (the slot number is sent), pictures inside an app-drawn surface, and the CPU
+  painter, which shows the name.
+
 Not done: lines between items, menus inside menus, and showing Command instead of Ctrl on a Mac, where both work.
 
 Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
@@ -467,5 +480,4 @@ Limits: desktop windows do not know the user's reduced-motion setting, only brow
 app uses `ui.animate`.
 
 **Not done, in order:**
-1. Images.
-3. A markup layer in the style of QML, producing the same calls.
+2. A markup layer in the style of QML, producing the same calls.

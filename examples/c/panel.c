@@ -63,7 +63,10 @@ static const char *build(Panel *app) {
     VpBytes text;
     float number;
     vp_open(ui, "page", &(VpNode){ .kind = VP_COLUMN, .flex = 1, .gap = 14, .padding_x = 18, .padding_y = 18 });
+    vp_open(ui, NULL, &(VpNode){ .kind = VP_ROW, .flags = VP_CENTER, .gap = 8 });
+    vp_add(ui, "logo", &(VpNode){ .kind = VP_PICTURE, .label = "Logo", .picture = 1, .width = 24, .radius = 6 });
     vp_add(ui, NULL, &(VpNode){ .kind = VP_HEADING, .label = "Bar chart", .size = 19 });
+    vp_close(ui);
 
     vp_open(ui, NULL, &(VpNode){ .kind = VP_ROW, .flags = VP_CENTER, .gap = 10 });
     app->field = vp_add(ui, "title", &(VpNode){ .kind = VP_FIELD, .label = "Title", .value = app->title, .placeholder = "Chart title", .flex = 1 });
@@ -191,6 +194,19 @@ int32_t vp_web_open(const VpTextTable *text, VpClient *out) {
         return -1;
     }
     for (size_t i = 0; i < sizeof(initial); ++i) app->title[i] = initial[i];
+    /* A picture from elsewhere would be decoded first. This is three bars. */
+    static uint8_t logo[48 * 48 * 4];
+    for (int i = 0; i < 48 * 48; ++i) {
+        int x = i % 48, y = i / 48, bar = x / 16, ink = x % 16 > 3 && y > 34 - 12 * bar && y < 44;
+        logo[i * 4] = ink ? 255 : 24;
+        logo[i * 4 + 1] = ink ? 255 : 120;
+        logo[i * 4 + 2] = ink ? 255 : 110;
+        logo[i * 4 + 3] = 255;
+    }
+    if (vp_picture(app->ui, 1, 48, 48, logo)) {
+        destroy(app);
+        return -1;
+    }
     *out = (VpClient){.user = app, .update = update, .destroy = destroy};
     return 0;
 }
@@ -555,6 +571,50 @@ static int check_layers(const VpTextTable *table) {
         CHECK(!vp_ui_bounds(ui, curve, &box));
         CHECK(IS(AT(20, 0), 255, 0, 255) && !IS(AT(20, 10), 255, 0, 255));
     }
+    /* Pictures: red over blue, 40 by 80, with a clear left half. */
+    static uint8_t two[40 * 80 * 4];
+    for (size_t i = 0; i < 40 * 80; ++i) {
+        two[i * 4] = i < 40 * 40 ? 255 : 0;
+        two[i * 4 + 1] = 0;
+        two[i * 4 + 2] = i < 40 * 40 ? 0 : 255;
+        two[i * 4 + 3] = i % 40 < 20 ? 0 : 255;
+    }
+    CHECK(vp_picture(ui, 0, 40, 80, two) && !vp_picture(ui, 5, 40, 80, two));
+    for (int turn = 0; turn < 2; ++turn) {
+        uint32_t whole = 0, cover = 0, faded = 0, small = 0, gone = 0;
+        CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            vp_open(ui, "column", &(VpNode){.kind = VP_ROW, .background = "#00ff00", .flags = VP_CENTER});
+            whole = vp_add(ui, "whole", &(VpNode){.kind = VP_PICTURE, .label = "Whole", .picture = 5});
+            cover = vp_add(ui, "cover", &(VpNode){.kind = VP_PICTURE, .picture = 5, .width = 60, .height = 60, .fit = VP_COVER, .radius = 20});
+            faded = vp_add(ui, "faded", &(VpNode){.kind = VP_PICTURE, .picture = 5, .height = 80, .motion = &(VpMotion){.pose = {.fade = .5f}}});
+            small = vp_add(ui, "small", &(VpNode){.kind = VP_PICTURE, .picture = 5, .width = 5});
+            gone = vp_add(ui, "gone", &(VpNode){.kind = VP_PICTURE, .picture = 6, .width = 20, .height = 20});
+            vp_close(ui);
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(!vp_device_render(device, &frame.scene) && !vp_device_read(device, pixels, 400 * 300 * 4));
+        CHECK(!vp_ui_bounds(ui, whole, &box) && box.width == 40 && box.height == 80);
+        if (turn) {
+            /* Replaced under the same number. */
+            CHECK(IS(AT(5, 40), 90, 90, 90) && frame.scene.picture_count == 1);
+            break;
+        }
+        CHECK(IS(AT(5, 5), 0, 255, 0) && IS(AT(30, 5), 255, 0, 0) && IS(AT(30, 75), 0, 0, 255));
+        CHECK(!vp_ui_bounds(ui, cover, &box));
+        CHECK(IS(AT(45, 25), 255, 0, 0) && IS(AT(45, 35), 0, 0, 255) && IS(AT(59, 0), 0, 255, 0) && IS(AT(10, 30), 0, 255, 0));
+        CHECK(!vp_ui_bounds(ui, faded, &box) && box.width == 40);
+        CHECK(abs(AT(30, 5)[0] - 128) < 3 && abs(AT(30, 5)[1] - 128) < 3);
+        /* Shown small, the edge of the clear half is a mix, but not a dark one. */
+        CHECK(!vp_ui_bounds(ui, small, &box) && box.height == 10);
+        CHECK(AT(2, 2)[0] + AT(2, 2)[1] > 240 && IS(AT(4, 2), 255, 0, 0));
+        CHECK(gone);
+        static uint8_t flat[40 * 80 * 4];
+        for (size_t i = 0; i < sizeof flat; ++i) flat[i] = i % 4 == 3 ? 255 : 90;
+        CHECK(!vp_picture(ui, 5, 40, 80, flat));
+    }
+    CHECK(!vp_picture(ui, 5, 0, 0, NULL));
     /* A note in the corner of the window, over a modal box. */
     CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 400, 300, 1, 0));
     uint32_t note = 0, box_id = 0;

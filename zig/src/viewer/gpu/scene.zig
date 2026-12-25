@@ -39,6 +39,7 @@ const paint = @import("../paint.zig");
 const viewer_core_mod = @import("../viewer_core.zig");
 const shape_mod = @import("../shape.zig");
 const atlas_mod = @import("atlas.zig");
+const pictures_mod = @import("../pictures.zig");
 const text_stack_mod = @import("../text_stack.zig");
 const TextStack = text_stack_mod.TextStack;
 
@@ -115,6 +116,7 @@ pub const RectPrimitive = struct {
     blur: f32 = 0,
     /// Part of a shape.
     mask: ?Mask = null,
+    picture: ?struct { id: u32, uv: atlas_mod.UvRect, scaled: bool = false } = null,
     clip: ClipRect,
 
     /// The coverage in the atlas, or null where all of it is covered. `uv` is
@@ -215,6 +217,9 @@ const Mover = struct {
             item.corner_radius *= m.scale;
             item.border_width *= m.scale;
             item.blur *= m.scale;
+            if (m.scale != 1) if (item.picture) |*p| {
+                p.scaled = true;
+            };
         } else if (m.scale != 1) item.scaled = true;
     }
 };
@@ -439,6 +444,23 @@ const Builder = struct {
                     break :image;
                 }
                 if (self.embedded and node.node_type == .canvas) break :image;
+                if (if (self.motion) |m| m.pictures else null) |all| if (all.find(node.props.picture)) |picture| {
+                    // Inside the border.
+                    const line = if (node.look.border) |b| b.even() orelse 0 else 0;
+                    const inner: ComputedLayout = .{ .x = rect.x + line, .y = rect.y + line, .width = @max(0, rect.width - 2 * line), .height = @max(0, rect.height - 2 * line) };
+                    const at = pictures_mod.placed(picture, node.look.fit orelse .contain, inner);
+                    try self.scene.pushRect(.{
+                        .x = at.box.x,
+                        .y = at.box.y,
+                        .w = at.box.width,
+                        .h = at.box.height,
+                        .color = .{},
+                        .corner_radius = @max(0, radius - line),
+                        .picture = .{ .id = picture.id, .uv = at.uv },
+                        .clip = clip,
+                    });
+                    break :image;
+                };
                 const alt = node.props.name orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
                 try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip, 0);
                 const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
@@ -818,7 +840,7 @@ pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*Ren
 
 /// What changes over time, for elements that are in `index`.
 /// `owners` has what each root is declared in, if it is declared in another one.
-pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode };
+pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode, pictures: ?*const pictures_mod.Pictures = null };
 
 fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion, crowded: bool) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);

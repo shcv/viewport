@@ -122,3 +122,34 @@ test "a shape that changes all the time does not fill the atlas, and neither doe
     const list = try (try host.finish()).drawList(1);
     try t.expectEqual(1, list.rects[list.rect_count - 1].color[2]);
 }
+
+test "pictures take their size, and go with what leaves" {
+    const pose: types.Pose = .{ .opacity = 0 };
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    const pixels: [20 * 10 * 4]u8 = @splat(200);
+    for (0..4) |turn| {
+        try host.begin(.{ .width = 300, .height = 200, .time = 1000 + 40 * @as(f64, @floatFromInt(turn)) }, .none);
+        while (try host.next()) |ui| {
+            if (turn == 0) ui.picture(3, 20, 10, &pixels);
+            const outer = ui.begin(null, .box, .{ .direction = .column, .@"align" = .start });
+            _ = outer;
+            defer ui.end();
+            if (turn < 2) _ = w.picture(ui, "a", .{ .exit = pose, .transition = .{ .duration = 100 } }, .{ .slot = 3, .name = "Sample" });
+            _ = w.picture(ui, "b", .{ .width = .{ .number = 60 } }, .{ .slot = 3 });
+        }
+        const frame = try host.finish();
+        const list = try frame.drawList(2);
+        var seen: usize = 0;
+        for (list.rects[0..list.rect_count]) |r| if (r.color[3] <= -2) {
+            try t.expectEqual(3, r.color[0]);
+            // The one that leaves fades, over the other.
+            if (turn == 2 and seen == 1) {} else if (turn == 3 and seen == 1) try t.expect(r.color[3] > -3 and r.color[3] < -2) else try t.expectEqual(-3, r.color[3]);
+            if (seen == 0) try t.expectEqual(@as(f32, if (turn >= 2) 60 else 20) * 2, r.rect[2]);
+            seen += 1;
+        };
+        try t.expectEqual(2, seen);
+        try t.expectEqual(1, list.picture_count);
+        try t.expectEqual(@as(usize, if (turn >= 2) 0 else 1), (try frame.snapshot()).nodes.len);
+    }
+}

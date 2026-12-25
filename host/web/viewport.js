@@ -130,6 +130,14 @@ export class ViewportHost {
     this.prefix = "vp-" + (++serial) + "-";
     this.layer = document.createElement("div");
     this.layer.style.cssText = "position:absolute; inset:0; opacity:0; overflow:clip";
+    // Or a tap darkens the whole view. `stage.style` belongs to the page.
+    stage.classList.add("vp-stage");
+    if (!document.getElementById("vp-style")) {
+      const sheet = document.createElement("style");
+      sheet.id = "vp-style";
+      sheet.textContent = ".vp-stage { -webkit-tap-highlight-color: transparent }";
+      document.head.append(sheet);
+    }
     stage.append(this.layer);
     this.controls = new Map();
     this.pointers = new Map();

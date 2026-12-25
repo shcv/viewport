@@ -6,8 +6,9 @@
 
 use bytemuck::{Pod, Zeroable};
 pub use wgpu;
+mod picture;
 mod scene;
-pub use scene::{DrawList, Scene};
+pub use scene::{DrawList, Picture, Scene};
 
 /// Matches `RectInstance` in `zig/src/viewer/gpu/instances.zig`.
 #[repr(C)]
@@ -17,8 +18,13 @@ pub struct Rect {
     pub color: [f32; 4],
     pub clip: [f32; 4],
     /// Corner radius, border width, and the direction of a line. With a
-    /// negative alpha, the place of a shape's coverage in the atlas.
+    /// negative alpha, the place of a shape's coverage in the atlas. With one
+    /// of -2 or less it is a picture: see instances.zig.
     pub style: [f32; 4],
+}
+
+impl Rect {
+    fn picture(&self) -> Option<u32> { (self.color[3] <= -2.).then_some(self.color[0] as u32) }
 }
 
 /// Matches `GlyphInstance` in `zig/src/viewer/gpu/instances.zig`.
@@ -215,6 +221,16 @@ impl Gfx {
         self.ui.set_atlas(&self.device, &self.queue, width, height, pixels);
     }
 
+    /// Straight RGBA. Larger ones than the device can hold are halved until they fit.
+    pub fn set_picture(&mut self, id: u32, revision: u32, width: u32, height: u32, pixels: &[u8]) {
+        self.ui.pictures.set(&self.device, &self.queue, id, revision, width, height, pixels);
+    }
+
+    pub fn picture_revision(&self, id: u32) -> Option<u32> { self.ui.pictures.revision(id) }
+
+    /// Free the others.
+    pub fn keep_pictures(&mut self, keep: impl Fn(u32) -> bool) { self.ui.pictures.keep(keep); }
+
     /// `app` must clear the target. Returns false when the frame was skipped.
     pub fn draw(&mut self, ui: Ui, app: impl FnOnce(Frame)) -> Result<bool, String> {
         let layer = Layer {
@@ -324,6 +340,7 @@ struct UiRenderer {
     glyph_pipeline: wgpu::RenderPipeline,
     rects: Stream,
     glyphs: Stream,
+    pictures: picture::Pictures,
 }
 
 impl UiRenderer {
@@ -414,8 +431,12 @@ impl UiRenderer {
                 cache: None,
             })
         };
-        let rect_pipeline =
-            pipeline("ui rects", include_str!("../../zig/src/viewer/gpu/rect.wgsl"), &[Some(&uniform_layout), Some(&atlas_layout)]);
+        let pictures = picture::Pictures::new(device, queue, &atlas_layout);
+        let rect_pipeline = pipeline(
+            "ui rects",
+            include_str!("../../zig/src/viewer/gpu/rect.wgsl"),
+            &[Some(&uniform_layout), Some(&atlas_layout), Some(&atlas_layout)],
+        );
         let glyph_pipeline = pipeline(
             "ui glyphs",
             include_str!("../../zig/src/viewer/gpu/glyph.wgsl"),
@@ -431,6 +452,7 @@ impl UiRenderer {
             glyph_pipeline,
             rects: Stream { buffer: None, label: "ui rects" },
             glyphs: Stream { buffer: None, label: "ui glyphs" },
+            pictures,
         };
         // Both pipelines need one, also before there is any text.
         ui.set_atlas(device, queue, 1, 1, &[0]);
@@ -490,15 +512,29 @@ impl UiRenderer {
         });
         pass.set_bind_group(0, &self.uniform_group, &[]);
         pass.set_bind_group(1, &self.atlas_group, &[]);
+        const STRIDE: u64 = size_of::<Rect>() as u64;
         let (mut r, mut g) = (0, 0);
         for layer in layers {
             // Offset the buffer instead of using a nonzero first instance
             // (unavailable on WebGL2).
             if let Some(buffer) = rects.filter(|_| layer.rects != 0) {
                 pass.set_pipeline(&self.rect_pipeline);
-                pass.set_vertex_buffer(0, buffer.slice(r..));
-                pass.draw(0..6, 0..layer.rects);
-                r += u64::from(layer.rects) * size_of::<Rect>() as u64;
+                // Each picture needs its own texture, so it splits the run.
+                let first = (r / STRIDE) as usize;
+                let boxes = &ui.rects[first..first + layer.rects as usize];
+                let mut start = 0;
+                while start < boxes.len() {
+                    let picture = boxes[start].picture();
+                    let end = match picture {
+                        Some(_) => start + 1,
+                        None => boxes[start..].iter().position(|b| b.picture().is_some()).map_or(boxes.len(), |n| start + n),
+                    };
+                    pass.set_bind_group(2, self.pictures.group(picture), &[]);
+                    pass.set_vertex_buffer(0, buffer.slice(r + start as u64 * STRIDE..));
+                    pass.draw(0..6, 0..(end - start) as u32);
+                    start = end;
+                }
+                r += u64::from(layer.rects) * STRIDE;
             }
             if let Some(buffer) = glyphs.filter(|_| layer.glyphs != 0) {
                 pass.set_pipeline(&self.glyph_pipeline);
