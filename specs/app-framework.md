@@ -392,6 +392,34 @@ drawings belong in a surface that the app draws. Clipping children to an outline
 could also bring group fades and other effects; it waits until one of them is needed. Text around a shape needs a width for each line in
 the text engine.
 
+**Forms (2026-12-24).** What earlier systems taught, and what we took from it:
+
+| Seen before | Here |
+|-------------|------|
+| Form libraries that hold all data in one global store redraw everything on each key, and their authors moved away from that ([Final Form](https://erikras.com/blog/final-form-announcement) followed Redux Form) | The app keeps its own data. The form keeps only what data cannot hold: unfinished text, and which problems to show |
+| A list of fields or a schema beside the screen, which drift apart | No list. A check is written next to its field, in the code that draws it |
+| Errors while typing the first letters, or only after OK. People did better in a [small study](https://alistapart.com/article/inline-validation-in-web-forms/) when told after leaving the field, and [Baymard](https://baymard.com/blog/inline-form-validation) advises to clear an error at once | A problem shows after the user leaves the field or presses OK, and goes away the moment it is solved |
+| OK is gray and nobody says why | OK always works. It opens the page with the first problem and puts the focus there |
+| Typing is corrected or erased midway | Text stays as typed until it is a value. Number formats are a pair of functions, so apps add their own |
+| Placeholders as labels, which vanish | Labels are always there. A hint has its own place |
+| Dialogs that jump when the tab changes | The tallest page so far sets the height |
+
+- *Hidden pages are checked by building them.* When the user wants to be done, all pages are built once without being
+  shown, every control reports its flaws, and only then `ok` comes. So a page nobody opened is checked too, by the same
+  code.
+- *Three small additions to the core, for any component:* `ui.flaw` reports a problem, `ui.keep` lets state outlive a
+  hidden page, and `ui.follow` scrolls an area to what gets the focus. `ui.discard` leaves out what was built.
+- *Outside a form,* a number field returns to its last good value when the user leaves it, because nobody would ask for
+  it to be solved.
+- *`Form` does not know dialogs.* It fills its parent, and sets labels above the controls below 380 units.
+- *`confirm` gives Cancel the focus,* so Enter alone never deletes anything.
+- *Areas that scroll shrink first* when a column has too little room, so buttons and tabs keep their size. This changed
+  in both layout engines.
+
+Rejected: making forms from a description of the data, because real dialogs need a sample, a condition or an odd control
+in the middle, and then the description grows until it is a language; and two-way binding, because the app could not
+refuse or round a value.
+
 Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
 to say that two elements are the same thing, and waits for a screen that needs it.
 

@@ -230,6 +230,87 @@ static int check_library(const VpTextTable *table) {
 }
 
 /* Text styles, wrapping, shadows, scrolling and passwords, down to pixels. */
+static const char *find(const VpFrame *frame, const char *text) {
+    size_t n = strlen(text);
+    for (size_t i = 0; i + n <= frame->state.len; ++i)
+        if (!memcmp(frame->state.ptr + i, text, n)) return (const char *)frame->state.ptr + i;
+    return NULL;
+}
+
+/* Reads the hours from "h:mm", as an app's own format. */
+static size_t write_time(const void *context, char *buffer, size_t size, double value) {
+    (void)context;
+    int minutes = (int)(value * 60 + .5);
+    return (size_t)snprintf(buffer, size, "%d:%02d", minutes / 60, minutes % 60);
+}
+static int32_t read_time(const void *context, const char *text, size_t length, double *value) {
+    (void)context;
+    char copy[16];
+    int h, m;
+    if (length >= sizeof copy) return 0;
+    memcpy(copy, text, length);
+    copy[length] = 0;
+    if (sscanf(copy, "%d:%d", &h, &m) != 2 || m > 59) return 0;
+    *value = h + m / 60.;
+    return 1;
+}
+
+/* A form with two pages: OK finds the problem on the one that is not shown. */
+static int check_form(const VpTextTable *table) {
+    static const VpFormat clock = {.write = write_time, .read = read_time, .problem = "Not a time"};
+    static const char *const pages[] = {"First", "Second"};
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    CHECK(ui);
+    double length = 102.5, hours = 1.5;
+    uint32_t color = 0x336699ff;
+    int answers[3] = {0};
+    static const struct { VpEvent event; int ok, second; double length; } steps[] = {
+        {{.kind = BYTES("layout")}, 0, 0, 102.5},
+        {{.kind = BYTES("key"), .text = BYTES("Tab")}, 0, 0, 102.5},
+        {{.kind = BYTES("key"), .text = BYTES("Tab")}, 0, 0, 102.5},
+        {{.kind = BYTES("replace"), .text = BYTES("20'"), .a = 0, .b = 9}, 0, 0, 240},
+        {{.kind = BYTES("key"), .text = BYTES("Enter")}, 0, 1, 240},
+        {{.kind = BYTES("replace"), .text = BYTES("2:15"), .a = 0, .b = 4}, 0, 1, 240},
+        {{.kind = BYTES("key"), .text = BYTES("Enter")}, 1, 1, 240},
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; ++i) {
+        uint32_t second = 0;
+        CHECK(!vp_begin(ui, &steps[i].event, 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            second = 0;
+            VpForm *form = vp_form(ui, "form");
+            vp_form_tabs(form, "Pages", pages, 2);
+            if (vp_form_page(form, 0)) {
+                vp_form_row(form, "Length", "Of the wall", 0);
+                length = vp_number_as(ui, "length", &(VpNumber){.value = length, .format = &vp_feet_inches});
+                vp_form_row_end(form);
+                vp_form_row(form, "Color", NULL, 0);
+                color = vp_color(ui, "color", NULL, color, 0, 0);
+                vp_form_row_end(form);
+                vp_form_page_end(form);
+            }
+            if (vp_form_page(form, 1)) {
+                vp_form_row(form, "Time", NULL, 0);
+                hours = vp_number_as(ui, "time", &(VpNumber){.value = hours, .max = 24, .format = &clock});
+                if (hours < 2) vp_form_flaw(form, "Too early");
+                second = 1;
+                vp_form_row_end(form);
+                vp_form_page_end(form);
+            }
+            answers[vp_form_done(form, "OK", "Cancel")]++;
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(answers[VP_OK] == steps[i].ok && second == (uint32_t)steps[i].second && length == steps[i].length);
+        CHECK(!answers[VP_CANCEL] && color == 0x336699ff);
+        if (i == 0) CHECK(find(&frame, "8' 6 1/2"));
+        if (i == 4) CHECK(find(&frame, "Too early") && find(&frame, "1:30"));
+    }
+    CHECK(hours == 2.25);
+    vp_ui_free(ui);
+    return 0;
+}
+
 static int check_looks(const VpTextTable *table) {
     VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
     CHECK(ui);
@@ -296,12 +377,6 @@ static int check_looks(const VpTextTable *table) {
     return 0;
 }
 
-static const char *find(const VpFrame *frame, const char *text) {
-    size_t n = strlen(text);
-    for (size_t i = 0; i + n <= frame->state.len; ++i)
-        if (!memcmp(frame->state.ptr + i, text, n)) return (const char *)frame->state.ptr + i;
-    return NULL;
-}
 
 /* An app's own layers, in time, down to pixels. */
 static int check_layers(const VpTextTable *table) {
@@ -518,7 +593,7 @@ int main(int argc, char **argv) {
     int status;
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
-        if (!status) status = check_looks(&table);
+        if (!status) status = check_looks(&table) || check_form(&table);
         if (!status) status = check_layers(&table);
         if (!status) status = check_panel(app);
     } else {

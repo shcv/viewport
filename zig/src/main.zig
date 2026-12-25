@@ -47,6 +47,7 @@ pub const controls = @import("source/controls.zig");
 pub const actions = @import("source/actions.zig");
 pub const ui = @import("source/ui.zig");
 pub const widgets = @import("source/widgets.zig");
+pub const forms = @import("source/forms.zig");
 pub const Path = @import("source/path.zig").Path;
 pub const Dropdown = @import("source/dropdown.zig").Dropdown;
 pub const Dialog = @import("source/dialog.zig").Dialog;
@@ -140,6 +141,8 @@ test {
     _ = @import("source/path.zig");
     _ = @import("source/layer_test.zig");
     _ = @import("source/shape_test.zig");
+    _ = @import("source/forms.zig");
+    _ = @import("source/form_test.zig");
     _ = semantics;
     _ = icons;
     _ = layout;

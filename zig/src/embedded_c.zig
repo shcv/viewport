@@ -768,6 +768,7 @@ export fn vp_ui_event(app: *App, e: *const c.VpEvent, out: *c.VpResult) i32 {
 // ── Components ───────────────────────────────────────────────────────
 
 const widgets = vp.widgets;
+const forms = vp.forms;
 
 export fn vp_begin(app: *App, e: ?*const c.VpEvent, width: f32, height: f32, scale: f32, dark: u32) i32 {
     startBuild(app, e, width, height, scale, dark) catch |err| return app.fail(err);
@@ -1013,6 +1014,166 @@ export fn vp_dialog(app: *App, key: [*c]const u8, title: [*c]const u8, width: f3
     const ui = build(app) orelse return 0;
     if (!std.math.isFinite(width) or width < 0) ui.fail(error.InvalidSize);
     return widgets.dialog(ui, keyOf(key), str(ui, title), width).id;
+}
+
+export fn vp_radio(app: *App, key: [*c]const u8, name: [*c]const u8, labels: ?[*]const [*c]const u8, count: usize, selected: usize, disabled: u32) usize {
+    const ui = build(app) orelse return selected;
+    return widgets.radio(ui, keyOf(key), .{ .name = str(ui, name), .labels = strings(ui, labels, count), .selected = selected, .disabled = disabled != 0 }) orelse selected;
+}
+
+export fn vp_slider(app: *App, key: [*c]const u8, name: [*c]const u8, value: f64, min: f64, max: f64, step: f64, words: [*c]const u8) f64 {
+    const ui = build(app) orelse return value;
+    return widgets.slider(ui, keyOf(key), .{ .name = str(ui, name), .value = @floatCast(value), .min = @floatCast(min), .max = @floatCast(max), .step = @floatCast(step), .label = str(ui, words) }) orelse value;
+}
+
+export fn vp_color(app: *App, key: [*c]const u8, name: [*c]const u8, rgba: u32, alpha: u32, disabled: u32) u32 {
+    const ui = build(app) orelse return rgba;
+    var value: [4]u8 = undefined;
+    std.mem.writeInt(u32, &value, rgba, .big);
+    const next = forms.color(ui, keyOf(key), .{ .name = str(ui, name), .value = value, .alpha = alpha != 0, .disabled = disabled != 0 }) orelse return rgba;
+    return std.mem.readInt(u32, &next, .big);
+}
+
+export fn vp_number_as(app: *App, key: [*c]const u8, number: *const c.VpNumber) f64 {
+    const ui = build(app) orelse return number.value;
+    const n = number.*;
+    const free = n.min == n.max;
+    return widgets.number(ui, keyOf(key), .{
+        .name = str(ui, n.name),
+        .value = n.value,
+        .min = if (free) -std.math.inf(f64) else n.min,
+        .max = if (free) std.math.inf(f64) else n.max,
+        .step = n.step,
+        .steps = n.step != 0,
+        .decimals = @intCast(@min(n.decimals, 12)),
+        .placeholder = str(ui, n.placeholder),
+        .disabled = n.disabled != 0,
+        .format = if (n.format != null) formatOf(ui, n.format) else if (n.unit != null) unit: {
+            const kept = ui.arena.create(Unit) catch |err| {
+                ui.fail(err);
+                return n.value;
+            };
+            kept.* = .{ .name = str(ui, n.unit), .decimals = @intCast(@min(n.decimals, 12)) };
+            break :unit .{ .context = kept, .write = Unit.write, .read = Unit.read };
+        } else null,
+    }) orelse n.value;
+}
+
+const Unit = struct {
+    name: []const u8,
+    decimals: u8,
+
+    fn write(context: ?*const anyopaque, buffer: []u8, value: f64) []const u8 {
+        const u: *const Unit = @ptrCast(@alignCast(context));
+        return widgets.Format.withUnit(buffer, value, u.name, u.decimals);
+    }
+
+    fn read(context: ?*const anyopaque, text: []const u8) ?f64 {
+        const u: *const Unit = @ptrCast(@alignCast(context));
+        return widgets.Format.readUnit(text, u.name);
+    }
+};
+
+fn formatOf(ui: *vp.ui.Ui, f: *const c.VpFormat) widgets.Format {
+    if (f == &vp_feet_inches) return .feet_inches;
+    const Foreign = struct {
+        fn write(context: ?*const anyopaque, buffer: []u8, value: f64) []const u8 {
+            const own: *const c.VpFormat = @ptrCast(@alignCast(context));
+            return buffer[0..@min(buffer.len, own.write.?(own.context, buffer.ptr, buffer.len, value))];
+        }
+        fn read(context: ?*const anyopaque, text: []const u8) ?f64 {
+            const own: *const c.VpFormat = @ptrCast(@alignCast(context));
+            var value: f64 = 0;
+            return if (own.read.?(own.context, text.ptr, text.len, &value) != 0 and std.math.isFinite(value)) value else null;
+        }
+    };
+    var out: widgets.Format = .{ .context = f, .write = Foreign.write, .read = Foreign.read, .input_mode = .text };
+    if (f.write == null or f.read == null) {
+        ui.fail(error.InvalidFormat);
+        return .feet_inches;
+    }
+    if (f.problem != null) out.problem = str(ui, f.problem);
+    return out;
+}
+
+/// Only its address counts, in `formatOf`. The functions are for apps that
+/// want to show or read a length themselves.
+export const vp_feet_inches: c.VpFormat = .{ .context = null, .write = writeFeet, .read = readFeet, .problem = null };
+
+fn writeFeet(_: ?*const anyopaque, buffer: [*c]u8, size: usize, value: f64) callconv(.c) usize {
+    const f: widgets.Format = .feet_inches;
+    return f.write(null, buffer[0..size], value).len;
+}
+
+fn readFeet(_: ?*const anyopaque, text: [*c]const u8, len: usize, value: [*c]f64) callconv(.c) i32 {
+    const f: widgets.Format = .feet_inches;
+    value.* = f.read(null, text[0..len]) orelse return 0;
+    return 1;
+}
+
+export fn vp_area(app: *App, key: [*c]const u8) ?*widgets.Area {
+    const ui = build(app) orelse return null;
+    return lasting(ui, widgets.area(ui, keyOf(key), 0));
+}
+
+export fn vp_area_end(area: ?*widgets.Area) void {
+    if (area) |a| a.end();
+}
+
+fn lasting(ui: *vp.ui.Ui, value: anytype) ?*@TypeOf(value) {
+    const kept = ui.arena.create(@TypeOf(value)) catch |err| {
+        ui.fail(err);
+        return null;
+    };
+    kept.* = value;
+    return kept;
+}
+
+export fn vp_form(app: *App, key: [*c]const u8) ?*forms.Form {
+    const ui = build(app) orelse return null;
+    return lasting(ui, forms.begin(ui, keyOf(key)));
+}
+
+export fn vp_form_tabs(form: ?*forms.Form, name: [*c]const u8, labels: ?[*]const [*c]const u8, count: usize) void {
+    if (form) |f| f.tabs(str(f.ui, name), strings(f.ui, labels, count));
+}
+
+export fn vp_form_page(form: ?*forms.Form, page: usize) i32 {
+    return @intFromBool((form orelse return 0).page(page));
+}
+
+export fn vp_form_page_end(form: ?*forms.Form) void {
+    if (form) |f| f.endPage();
+}
+
+export fn vp_form_row(form: ?*forms.Form, label: [*c]const u8, hint: [*c]const u8, disabled: u32) void {
+    if (form) |f| f.row(str(f.ui, label), .{ .hint = str(f.ui, hint), .disabled = disabled != 0 });
+}
+
+export fn vp_form_flaw(form: ?*forms.Form, message: [*c]const u8) void {
+    if (form) |f| f.flaw(str(f.ui, message));
+}
+
+export fn vp_form_row_end(form: ?*forms.Form) void {
+    if (form) |f| f.endRow();
+}
+
+export fn vp_form_notice(form: ?*forms.Form, message: [*c]const u8) void {
+    if (form) |f| f.notice(str(f.ui, message));
+}
+
+export fn vp_form_done(form: ?*forms.Form, ok: [*c]const u8, cancel: [*c]const u8) i32 {
+    const f = form orelse return 0;
+    return @intFromEnum(f.done(.{ .ok = str(f.ui, ok), .cancel = str(f.ui, cancel) }));
+}
+
+export fn vp_form_finish(form: ?*forms.Form, wanted: u32) i32 {
+    return @intFromBool((form orelse return 0).finish(wanted != 0));
+}
+
+export fn vp_confirm(app: *App, key: [*c]const u8, title: [*c]const u8, message: [*c]const u8, ok: [*c]const u8, cancel: [*c]const u8) i32 {
+    const ui = build(app) orelse return 0;
+    return @intFromEnum(forms.confirm(ui, keyOf(key), .{ .title = str(ui, title), .message = str(ui, message), .ok = str(ui, ok), .cancel = str(ui, cancel) }));
 }
 
 export fn vp_tooltip(app: *App, id: u32, text: [*c]const u8) void {

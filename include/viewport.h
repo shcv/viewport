@@ -391,6 +391,80 @@ double vp_number(VpUi *ui, const char *key, const char *name, double value, doub
 size_t vp_select(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected);
 /* A button that opens a list of commands. Returns the one chosen, or count. */
 size_t vp_menu(VpUi *ui, const char *key, const char *label, const char *const *items, size_t count);
+/* One of a few, all in view. */
+size_t vp_radio(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected, uint32_t disabled);
+/* `words` is the value for screen readers, such as "40%", or null. */
+double vp_slider(VpUi *ui, const char *key, const char *name, double value, double min, double max, double step, const char *words);
+/* A button that opens a panel. Colors are 0xRRGGBBAA. With `alpha`, the user can change how opaque it is. */
+uint32_t vp_color(VpUi *ui, const char *key, const char *name, uint32_t rgba, uint32_t alpha, uint32_t disabled);
+
+/* How a number is shown, and read from what the user types. */
+typedef struct VpFormat {
+    const void *context;
+    /* Write UTF-8 into the buffer and return its length. */
+    size_t (*write)(const void *context, char *buffer, size_t size, double value);
+    /* Return nonzero and set the value, or zero if the text is not one, or not yet. */
+    int32_t (*read)(const void *context, const char *text, size_t length, double *value);
+    const char *problem; /* What to say then, or null. */
+} VpFormat;
+/* Inches, as 8' 6 1/2". Also reads 8'6.5, 8 ft 6 in and 102.5. */
+extern const VpFormat vp_feet_inches;
+typedef struct VpNumber {
+    const char *name;        /* In a form row, null takes the label. */
+    double value, min, max;  /* No limits if min and max are equal. */
+    double step;             /* Zero for no buttons. */
+    uint32_t decimals;
+    const char *unit;        /* Behind the number, such as "°", or null. */
+    const VpFormat *format;  /* In place of decimals and unit, or null. */
+    const char *placeholder;
+    uint32_t disabled;
+} VpNumber;
+double vp_number_as(VpUi *ui, const char *key, const VpNumber *number);
+
+/* A part that scrolls when it does not fit, and to what gets the focus in it. */
+typedef struct VpArea VpArea;
+VpArea *vp_area(VpUi *ui, const char *key);
+void vp_area_end(VpArea *area);
+
+/* Forms. The app keeps the data. The form keeps unfinished text, also on pages
+ * that are not shown, and knows which problems to show.
+ *
+ *     VpForm *form = vp_form(ui, "hatch");
+ *     vp_form_tabs(form, "Pages", pages, 2);
+ *     if (vp_form_page(form, 0)) {
+ *         vp_form_row(form, "Spacing", "Between lines", 0);
+ *         d->spacing = vp_number_as(ui, "spacing", &(VpNumber){.value = d->spacing, .format = &vp_feet_inches});
+ *         if (d->spacing > d->length) vp_form_flaw(form, "Larger than the wall");
+ *         vp_form_row_end(form);
+ *         vp_form_page_end(form);
+ *     }
+ *     ...
+ *     int answer = vp_form_done(form, "OK", "Cancel");
+ *
+ * Say what is wrong with a field right after it, each time. The form shows it
+ * once the user has left the field or wants to be done. */
+enum VpAnswer { VP_UNDECIDED, VP_OK, VP_CANCEL };
+typedef struct VpForm VpForm; /* Until the end of the form. */
+VpForm *vp_form(VpUi *ui, const char *key);
+void vp_form_tabs(VpForm *form, const char *name, const char *const *labels, size_t count);
+/* Nonzero if this page is to be built now, also when the form only checks it.
+ * Then close it with vp_form_page_end. A form without pages needs neither. */
+int32_t vp_form_page(VpForm *form, size_t page);
+void vp_form_page_end(VpForm *form);
+/* A label, and the controls until vp_form_row_end. The hint may be null. */
+void vp_form_row(VpForm *form, const char *label, const char *hint, uint32_t disabled);
+void vp_form_flaw(VpForm *form, const char *message);
+void vp_form_row_end(VpForm *form);
+/* Something that is not about one field. Nothing if null or empty. */
+void vp_form_notice(VpForm *form, const char *message);
+/* The buttons, and the end of the form. VP_OK comes only when no page has a
+ * problem. `cancel` may be null. */
+int32_t vp_form_done(VpForm *form, const char *ok, const char *cancel);
+/* The end of a form with your own buttons. Nonzero once it is all right. */
+int32_t vp_form_finish(VpForm *form, uint32_t wanted);
+/* A small dialog to be sure of something. Build it until there is an answer. */
+int32_t vp_confirm(VpUi *ui, const char *key, const char *title, const char *message, const char *ok, const char *cancel);
+
 /* A window over the page. What follows goes inside, until vp_close. Close it
  * when vp_dismissed says so. */
 uint32_t vp_dialog(VpUi *ui, const char *key, const char *title, float width);

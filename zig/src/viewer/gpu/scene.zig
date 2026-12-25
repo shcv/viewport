@@ -478,7 +478,11 @@ const Builder = struct {
         if (self.ctx.focusRing(node, states)) |c| {
             const d = paint.FOCUS_GAP + paint.FOCUS_WIDTH;
             const outer: ComputedLayout = .{ .x = rect.x - d, .y = rect.y - d, .width = rect.width + 2 * d, .height = rect.height + 2 * d };
-            try self.pushStrokeRect(outer, paint.FOCUS_WIDTH, Color.from(c), clip, radius + d);
+            // An area that scrolls cuts off what is outside it, but not the ring
+            // of something that is inside.
+            const inside = rect.x >= clip.x0 and rect.y >= clip.y0 and rect.x + rect.width <= clip.x1 and rect.y + rect.height <= clip.y1;
+            const around: ClipRect = if (inside) .{ .x0 = clip.x0 - d, .y0 = clip.y0 - d, .x1 = clip.x1 + d, .y1 = clip.y1 + d } else clip;
+            try self.pushStrokeRect(outer, paint.FOCUS_WIDTH, Color.from(c), around, radius + d);
         }
     }
 

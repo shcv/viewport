@@ -17,7 +17,7 @@ fn tint(comptime style: looks.Style) types.ColorRef {
 
 // Each look is a constant. Making a control copies it once and fills in the rest.
 const pressable: Props = .{ .direction = .row, .@"align" = .center, .interactive = .clickable, .min_height = looks.HEIGHT, .border_radius = 6, .transition = .{ .duration = 100 } };
-const button_look = look: {
+pub const button_look = look: {
     var p = pressable;
     p.role = .button;
     p.justify = .center;
@@ -72,7 +72,7 @@ pub const field_look: Props = .{
 };
 
 /// A raised panel over the page. It grows from its source and shrinks back.
-const sheet_look: Props = .{
+pub const sheet_look: Props = .{
     .direction = .column,
     .background = .token(Token.surface_raised),
     .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.border) },
@@ -261,33 +261,169 @@ pub const Number = struct {
     max: f64 = std.math.inf(f64),
     step: f64 = 1,
     decimals: u8 = 0,
+    /// How to show and read it, if not as a plain number.
+    format: ?Format = null,
+    placeholder: []const u8 = "",
+    disabled: bool = false,
+    /// Buttons to change it.
+    steps: bool = true,
 };
 
-/// A number with buttons to change it. Text that is not yet a valid number
-/// stays in the field while it has the focus, and app data keeps the last
-/// good value. Returns the new value.
+/// How a number is shown, and read from what the user types. An app can bring
+/// its own, for lengths, angles, dates or anything else that is one number.
+pub const Format = struct {
+    context: ?*const anyopaque = null,
+    /// Write it into the buffer and return that part of it.
+    write: *const fn (context: ?*const anyopaque, buffer: []u8, value: f64) []const u8,
+    /// Null if it is not one, or not yet.
+    read: *const fn (context: ?*const anyopaque, text: []const u8) ?f64,
+    /// What to say then.
+    problem: []const u8 = "This is not a number",
+    input_mode: types.InputMode = .decimal,
+
+    /// With a unit behind it, which may be left out: `45°`, `12 mm`.
+    pub fn unit(comptime name: []const u8, comptime decimals: u8) Format {
+        const Unit = struct {
+            fn write(_: ?*const anyopaque, buffer: []u8, value: f64) []const u8 {
+                return withUnit(buffer, value, name, decimals);
+            }
+            fn read(_: ?*const anyopaque, s: []const u8) ?f64 {
+                return readUnit(s, name);
+            }
+        };
+        return .{ .write = Unit.write, .read = Unit.read };
+    }
+
+    pub fn withUnit(buffer: []u8, value: f64, name: []const u8, decimals: u8) []const u8 {
+        var digits: [64]u8 = undefined;
+        return std.fmt.bufPrint(buffer, "{s}{s}", .{ plain(&digits, value, decimals), name }) catch "";
+    }
+
+    pub fn readUnit(s: []const u8, name: []const u8) ?f64 {
+        const all = std.mem.trim(u8, s, " ");
+        const bare = std.mem.trim(u8, name, " ");
+        return parse(if (std.ascii.endsWithIgnoreCase(all, bare)) all[0 .. all.len - bare.len] else all);
+    }
+
+    /// Inches, shown as `8' 6 1/2"` to the nearest sixteenth. Also reads
+    /// `8'6.5`, `8 ft 6 in`, `6-1/2` and `102.5`.
+    pub const feet_inches: Format = .{ .write = writeFeet, .read = readFeet, .problem = "Type a length, such as 8' 6 1/2\"", .input_mode = .text };
+
+    fn plain(buffer: []u8, value: f64, decimals: u8) []const u8 {
+        const s = std.fmt.bufPrint(buffer, "{d:.[1]}", .{ value, decimals }) catch return "";
+        // Not "-0.00".
+        return if (s[0] == '-' and std.mem.indexOfAny(u8, s, "123456789") == null) s[1..] else s;
+    }
+
+    fn parse(s: []const u8) ?f64 {
+        const v = std.fmt.parseFloat(f64, std.mem.trim(u8, s, " ")) catch return null;
+        return if (std.math.isFinite(v)) v else null;
+    }
+
+    fn writeFeet(_: ?*const anyopaque, buffer: []u8, value: f64) []const u8 {
+        if (!(@abs(value) < 1e12)) return "";
+        const all: u64 = @intFromFloat(@round(@abs(value) * 16));
+        const feet = all / 192;
+        const inches = all % 192 / 16;
+        var part = all % 16;
+        var of: u64 = 16;
+        while (part > 0 and part % 2 == 0) : (part /= 2) of /= 2;
+        var out: std.Io.Writer = .fixed(buffer);
+        const done = done: {
+            if (value < 0 and all > 0) out.writeByte('-') catch break :done false;
+            if (feet > 0) out.print("{d}'", .{feet}) catch break :done false;
+            if (feet > 0 and all % 192 > 0) out.writeByte(' ') catch break :done false;
+            if (inches > 0 or (feet == 0 and part == 0)) out.print("{d}", .{inches}) catch break :done false;
+            if (inches > 0 and part > 0) out.writeByte(' ') catch break :done false;
+            if (part > 0) out.print("{d}/{d}", .{ part, of }) catch break :done false;
+            if (feet == 0 or all % 192 > 0) out.writeByte('"') catch break :done false;
+            break :done true;
+        };
+        return if (done) out.buffered() else "";
+    }
+
+    fn readFeet(_: ?*const anyopaque, typed: []const u8) ?f64 {
+        var rest = std.mem.trim(u8, typed, " ");
+        const negative = std.mem.startsWith(u8, rest, "-");
+        if (negative) rest = rest[1..];
+        var total: f64 = 0;
+        var any = false;
+        for ([_][]const u8{ "'", "′", "’", "ft" }) |mark| if (std.mem.indexOf(u8, rest, mark)) |i| {
+            total = 12 * (amount(rest[0..i]) orelse return null);
+            rest = std.mem.trim(u8, rest[i + mark.len ..], " ");
+            any = true;
+            break;
+        };
+        for ([_][]const u8{ "\"", "″", "”", "in" }) |mark| if (std.mem.endsWith(u8, rest, mark)) {
+            rest = rest[0 .. rest.len - mark.len];
+            if (rest.len == 0) return null;
+            break;
+        };
+        if (rest.len > 0 or !any) total += amount(rest) orelse return null;
+        return if (negative) -total else total;
+    }
+
+    /// `6`, `6.5`, `1/2`, `6 1/2` or `6-1/2`, and not negative.
+    fn amount(s: []const u8) ?f64 {
+        const all = std.mem.trim(u8, s, " ");
+        const slash = std.mem.indexOfScalar(u8, all, '/') orelse return positive(all);
+        const under = positive(all[slash + 1 ..]) orelse return null;
+        const top = std.mem.trimEnd(u8, all[0..slash], " ");
+        const at = std.mem.lastIndexOfAny(u8, top, " -");
+        const whole = if (at) |i| positive(top[0..i]) orelse return null else 0;
+        const over = positive(if (at) |i| top[i + 1 ..] else top) orelse return null;
+        return if (under > 0) whole + over / under else null;
+    }
+
+    fn positive(s: []const u8) ?f64 {
+        const v = parse(s) orelse return null;
+        return if (v >= 0 and !std.mem.startsWith(u8, std.mem.trim(u8, s, " "), "-")) v else null;
+    }
+};
+
+/// A number that is typed, with buttons to change it. App data keeps the last
+/// good value while the text is not a valid number. Returns the new value.
 pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
     const Draft = struct {
-        text: [48]u8 = undefined,
+        text: [64]u8 = undefined,
         len: usize = 0,
         on: bool = false,
-
-        fn value(self: *const @This(), limits: Number) ?f64 {
-            const v = std.fmt.parseFloat(f64, std.mem.trim(u8, self.text[0..self.len], " ")) catch return null;
-            return if (v >= limits.min and v <= limits.max) v else null;
+        /// What app data should have. If not, something else changed it, such
+        /// as undo, and that counts more.
+        last: f64 = 0,
+    };
+    const Reading = union(enum) { value: f64, problem: []const u8 };
+    const read = struct {
+        fn read(a: std.mem.Allocator, n: Number, s: []const u8) Reading {
+            const v = (if (n.format) |f| f.read(f.context, s) else Format.parse(s)) orelse return .{ .problem = if (n.format) |f| f.problem else "This is not a number" };
+            if (v >= n.min and v <= n.max) return .{ .value = v };
+            var low: [64]u8 = undefined;
+            var high: [64]u8 = undefined;
+            const least = show(n, &low, n.min);
+            const most = show(n, &high, n.max);
+            return .{ .problem = (if (std.math.isInf(n.max)) std.fmt.allocPrint(a, "At least {s}", .{least}) else if (std.math.isInf(n.min)) std.fmt.allocPrint(a, "At most {s}", .{most}) else std.fmt.allocPrint(a, "Between {s} and {s}", .{ least, most })) catch "Out of range" };
+        }
+        fn show(n: Number, buffer: []u8, v: f64) []const u8 {
+            return if (n.format) |f| f.write(f.context, buffer, v) else Format.plain(buffer, v, n.decimals);
         }
     };
     const box = ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .gap = 4, .role = .group });
     defer ui.end();
     box.props.name = o.name;
     const draft = ui.state("draft", Draft, .{});
-    const typed = if (draft.on) draft.value(o) else null;
-    // Something else changed the number, such as undo.
-    if (typed != null and typed.? != o.value) draft.on = false;
-    const shown = if (draft.on) draft.text[0..draft.len] else std.fmt.allocPrint(ui.arena, "{d:.[1]}", .{ o.value, o.decimals }) catch "";
-    const input = fieldNode(ui, "value", .{ .name = o.name, .value = ui.arena.dupe(u8, shown) catch "", .input_mode = .decimal, .invalid = draft.on and typed == null });
+    if (draft.last != o.value or o.disabled) draft.on = false;
+    const reading = if (draft.on) read.read(ui.arena, o, draft.text[0..draft.len]) else null;
+    const bad = reading != null and reading.? == .problem;
+    var buffer: [64]u8 = undefined;
+    const shown = if (draft.on) draft.text[0..draft.len] else read.show(o, &buffer, o.value);
+    const input = fieldNode(ui, "value", .{ .name = o.name, .value = ui.arena.dupe(u8, shown) catch "", .placeholder = o.placeholder, .input_mode = if (o.format) |f| f.input_mode else .decimal, .disabled = o.disabled });
     ui.look(input).flex = 1;
-    if (draft.on and !ui.focused(input)) {
+    // In a form, problems can wait until the user goes on, and then stay to be
+    // solved. Elsewhere nobody would ask, so the last good value returns.
+    const form = ui.keeper != null;
+    if (bad and (!form or ui.strict or !ui.focused(input))) input.props.states = states(.{ .invalid = true });
+    if (bad) ui.flaw(input, reading.?.problem);
+    if (draft.on and !(bad and form) and !ui.focused(input)) {
         draft.on = false;
         ui.refresh();
     }
@@ -296,15 +432,23 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
         @memcpy(draft.text[0..now.len], now);
         draft.len = now.len;
         draft.on = true;
-        const v = draft.value(o) orelse return null;
-        return if (v != o.value) v else null;
+        draft.last = o.value;
+        switch (read.read(ui.arena, o, now)) {
+            .problem => return null,
+            .value => |v| {
+                draft.last = v;
+                return if (v != o.value) v else null;
+            },
+        }
     }
     var step: f64 = 0;
-    if (button(ui, "less", .{ .label = "Less", .icon = .minus, .icon_only = true, .disabled = o.value <= o.min })) step = -o.step;
-    if (button(ui, "more", .{ .label = "More", .icon = .plus, .icon_only = true, .disabled = o.value >= o.max })) step = o.step;
+    if (o.steps) {
+        if (button(ui, "less", .{ .label = "Less", .icon = .minus, .icon_only = true, .disabled = o.disabled or o.value <= o.min })) step = -o.step;
+        if (button(ui, "more", .{ .label = "More", .icon = .plus, .icon_only = true, .disabled = o.disabled or o.value >= o.max })) step = o.step;
+    }
     if (ui.pressed(box, "ArrowUp")) step = o.step;
     if (ui.pressed(box, "ArrowDown")) step = -o.step;
-    if (step == 0) return null;
+    if (step == 0 or o.disabled) return null;
     draft.on = false;
     const v = std.math.clamp(o.value + step, o.min, o.max);
     return if (v != o.value) v else null;
@@ -473,6 +617,110 @@ pub fn select(ui: *Ui, key: anytype, o: Select) ?usize {
     return if (chosen != at) chosen else null;
 }
 
+/// One choice out of a few, all in view. Returns the new choice. Arrow keys
+/// move it, and Tab goes past the others.
+pub fn radio(ui: *Ui, key: anytype, o: Select) ?usize {
+    const look = comptime look: {
+        var p = check_look;
+        p.role = .radio;
+        break :look p;
+    };
+    const ring = comptime ring: {
+        var p = empty_mark_look;
+        p.border_radius = 9;
+        p.@"align" = .center;
+        p.justify = .center;
+        p.direction = .row;
+        break :ring p;
+    };
+    const set = ui.begin(key, .box, .{ .direction = .row, .wrap = true, .gap = 8, .role = .group });
+    defer ui.end();
+    set.props.name = o.name;
+    if (o.labels.len == 0) return null;
+    const last = o.labels.len - 1;
+    const at = @min(o.selected orelse 0, last);
+    const moved: ?usize = if (ui.pressed(set, "ArrowRight") or ui.pressed(set, "ArrowDown")) (if (at == last) 0 else at + 1) else if (ui.pressed(set, "ArrowLeft") or ui.pressed(set, "ArrowUp")) (if (at == 0) last else at - 1) else null;
+    var chosen = moved;
+    for (o.labels, 0..) |label, i| {
+        const node = ui.begin(i, .box, look);
+        defer ui.end();
+        const on = states(.{ .checked = o.selected == i, .disabled = o.disabled });
+        node.props.name = label;
+        node.props.states = on;
+        node.props.tab_index = if (i == at) 0 else -1;
+        ui.begin(null, .box, ring).props.states = on;
+        if (o.selected == i) _ = ui.add(null, .box, .{ .width = .{ .number = 10 }, .height = .{ .number = 10 }, .border_radius = 5, .background = tint(.primary) });
+        ui.end();
+        caption(ui, label, tint(.button_text), on);
+        if (moved == i) ui.focus(node);
+        if (ui.clicked(node)) chosen = i;
+    }
+    return if (chosen != null and chosen != o.selected) chosen else null;
+}
+
+pub const Slider = struct {
+    name: []const u8,
+    value: f32,
+    min: f32 = 0,
+    max: f32 = 100,
+    step: f32 = 1,
+    /// The value in words, such as "40%", for screen readers.
+    label: []const u8 = "",
+    disabled: bool = false,
+};
+
+/// Returns the new value.
+pub fn slider(ui: *Ui, key: anytype, o: Slider) ?f32 {
+    const node = ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .min_height = looks.HEIGHT, .min_width = 60, .border_radius = 5, .role = .slider, .interactive = .focusable });
+    defer ui.end();
+    var range: types.ValueRange = .{ .value = o.value, .min = o.min, .max = o.max, .step = o.step };
+    if (!range.valid()) {
+        ui.fail(error.InvalidRange);
+        return null;
+    }
+    range.value = range.snap(range.value);
+    const at = (range.value - range.min) / (range.max - range.min);
+    const on = states(.{ .disabled = o.disabled });
+    ui.extra(node).range = range;
+    node.props.name = o.name;
+    node.props.value = if (o.label.len > 0) o.label else std.fmt.allocPrint(ui.arena, "{d}", .{range.value}) catch "";
+    node.props.states = on;
+    const done = ui.add(null, .box, .{ .height = .{ .number = 4 }, .background = tint(.primary), .border_radius = 2 });
+    ui.look(done).flex = at;
+    done.props.states = on;
+    ui.add(null, .box, .{ .width = .{ .number = 18 }, .height = .{ .number = 18 }, .border_radius = 9, .background = .token(Token.surface_raised), .border = .{ .width = .{ .uniform = 3 }, .color = tint(.primary) } }).props.states = on;
+    ui.look(ui.add(null, .box, .{ .height = .{ .number = 4 }, .background = .token(Token.border), .border_radius = 2 })).flex = 1 - at;
+    return if (o.disabled) null else ui.adjusted(node);
+}
+
+/// A part of the page that scrolls when it does not fit, and to what gets the
+/// focus in it. Close it with `end`.
+pub const Area = struct {
+    ui: *Ui,
+    node: *Node,
+    content: *Node,
+    offset: *f64,
+
+    pub fn end(a: Area) void {
+        const ui = a.ui;
+        ui.end();
+        const limit = @max(0, ui.size(a.content)[1] - ui.size(a.node)[1]);
+        _ = ui.scrolled(a.node, a.offset, limit);
+        a.offset.* = std.math.clamp(a.offset.*, 0, limit);
+        a.node.props.scroll_top = @floatCast(a.offset.*);
+        // Room for the scroll bar beside the controls.
+        if (limit > 0) ui.look(a.content).padding = .{ .sides = .{ 0, 14, 0, 0 } };
+        ui.end();
+    }
+};
+
+pub fn area(ui: *Ui, key: anytype, comptime gap: f32) Area {
+    const node = ui.begin(key, .scroll, .{ .direction = .column });
+    const offset = ui.state("offset", f64, 0);
+    ui.follow(node, offset);
+    return .{ .ui = ui, .node = node, .content = ui.begin("content", .box, .{ .direction = .column, .gap = gap }), .offset = offset };
+}
+
 /// A button that opens a list of commands. Returns the one chosen.
 pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
     const node = openButton(ui, key, o);
@@ -517,7 +765,8 @@ pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
     ui.extra(node).layer = ui.host.layers.dialog;
     ui.extra(node).source = source;
     node.props.name = title;
-    ui.look(node).width = .{ .number = width };
+    // On a phone, as wide as the window.
+    ui.look(node).width = .{ .number = @min(width, @max(0, ui.host.view.width - 16)) };
     _ = heading(ui, title);
     return node;
 }

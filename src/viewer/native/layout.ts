@@ -397,10 +397,21 @@ export class LayoutEngine {
       // wrapped height is irreducible — vertically only containers give
       // way. Non-compressible children keep their basis and content
       // overflows the container, as in CSS.
-      const compressible = kids.map((k) => row || k.type === 'box' || k.type === 'scroll');
+      // Areas that scroll give way before anything else, the last one first.
+      let over = -free;
+      if (!row) {
+        for (let i = sizes.length - 1; i >= 0; i--) {
+          if (kids[i].type !== 'scroll') continue;
+          const less = Math.min(over, sizes[i]);
+          sizes[i] -= less;
+          over -= less;
+        }
+      }
+      if (over <= 0) return sizes;
+      const compressible = kids.map((k) => row || k.type === 'box');
       const compTotal = basis.reduce((sum, b, i) => sum + (compressible[i] ? b : 0), 0);
       if (compTotal > 0) {
-        const scale = Math.max(0, (compTotal + free) / compTotal);
+        const scale = Math.max(0, (compTotal - over) / compTotal);
         for (let i = 0; i < sizes.length; i++) {
           if (compressible[i]) sizes[i] = basis[i] * scale;
         }

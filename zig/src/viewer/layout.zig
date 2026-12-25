@@ -973,14 +973,28 @@ pub const LayoutEngine = struct {
                 }
             }
         } else if (free < 0) {
+            // Areas that scroll give way before anything else, the last one first.
+            var over = -free;
+            var last = if (row) 0 else kids.len;
+            while (last > 0) {
+                last -= 1;
+                if (kids[last].node_type != .scroll) continue;
+                const less = @min(over, sizes[last]);
+                sizes[last] -= less;
+                over -= less;
+            }
+            if (over <= 0) {
+                try self.holdRanges(kids, sizes, main, axis, report);
+                return sizes;
+            }
             var comp_total: f32 = 0;
             const compressible = try arena.alloc(bool, kids.len);
             for (kids, 0..) |k, i| {
-                compressible[i] = row or k.node_type == .box or k.node_type == .scroll;
+                compressible[i] = row or k.node_type == .box;
                 if (compressible[i]) comp_total += basis[i];
             }
             if (comp_total > 0) {
-                const scale = @max(0, (comp_total + free) / comp_total);
+                const scale = @max(0, (comp_total - over) / comp_total);
                 for (0..sizes.len) |i| {
                     if (compressible[i]) sizes[i] = basis[i] * scale;
                 }

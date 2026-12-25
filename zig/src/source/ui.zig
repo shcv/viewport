@@ -60,7 +60,12 @@ const Entry = struct {
     pass: u64 = 0,
     state: ?[]align(16) u8 = null,
     kind: ?*const anyopaque = null,
+    /// The state that keeps this one, while it is not built itself.
+    keeper: ?u64 = null,
 };
+
+/// See `Ui.flaw`.
+pub const Flaw = struct { id: u32, message: []const u8 };
 
 const Level = struct { node: *Node, scope: u64, first: usize };
 
@@ -98,6 +103,14 @@ pub const Ui = struct {
     /// What asked whether it was `dismissed`.
     closers: std.ArrayList(u32) = .empty,
     unkeyed: u32 = UNKEYED,
+    /// What components reported so far. See `flaw`.
+    flaws: std.ArrayList(Flaw) = .empty,
+    /// Show all of them, also in fields that the user is still working on.
+    strict: bool = false,
+    /// See `keep`.
+    keeper: ?u64 = null,
+    /// See `follow`.
+    areas: std.ArrayList(struct { node: *Node, offset: *f64 }) = .empty,
     /// The first problem. Building goes on with a spare element, so components
     /// need no error handling, and `Host.next` reports it.
     problem: ?anyerror = null,
@@ -173,6 +186,20 @@ pub const Ui = struct {
     pub fn end(ui: *Ui) void {
         if (ui.depth <= 1) return ui.fail(error.UnexpectedEnd);
         ui.pop();
+    }
+
+    /// `end`, but leave the element out. What is in it ran, so it could report
+    /// its flaws. Call `refresh` too, because something may want its focus.
+    pub fn discard(ui: *Ui) void {
+        const level = if (ui.depth == 0 or ui.depth > MAX_DEPTH) return ui.fail(error.UnexpectedEnd) else ui.levels[ui.depth - 1];
+        ui.end();
+        if (level.first == std.math.maxInt(usize) or ui.pending.items.len == 0) return ui.fail(error.UnexpectedEnd);
+        ui.forget(ui.pending.pop().?);
+    }
+
+    fn forget(ui: *Ui, node: *const Node) void {
+        _ = ui.index.remove(node.id);
+        for (node.children.items) |child| ui.forget(child);
     }
 
     /// Give everything until `endGroup` its own keys, without an element. Use
@@ -364,6 +391,18 @@ pub const Ui = struct {
         ui.host.focus_after = node.id;
     }
 
+    /// Something is wrong with what this element holds. A form shows it, and
+    /// asks for it to be put right before it is done.
+    pub fn flaw(ui: *Ui, node: *const Node, message: []const u8) void {
+        ui.flaws.append(ui.arena, .{ .id = node.id, .message = message }) catch |err| ui.fail(err);
+    }
+
+    /// Scroll this area by changing `offset` when something in it gets the
+    /// focus and is out of sight. `offset` must be `state`.
+    pub fn follow(ui: *Ui, area: *Node, offset: *f64) void {
+        ui.areas.append(ui.arena, .{ .node = area, .offset = offset }) catch |err| ui.fail(err);
+    }
+
     /// Build once more before showing this frame, because data that is
     /// already on it has changed.
     pub fn refresh(ui: *Ui) void {
@@ -392,13 +431,28 @@ pub const Ui = struct {
         return value;
     }
 
+    /// Keep the state of everything built from here on, until this is called
+    /// with the result, for as long as the open element is built. So what is
+    /// in a hidden tab does not forget what was typed.
+    pub fn keep(ui: *Ui) ?u64 {
+        const before = ui.keeper;
+        _ = ui.state("keeper", u8, 0);
+        ui.keeper = ui.statePath("keeper");
+        return before;
+    }
+
+    fn statePath(ui: *Ui, name: anytype) ?u64 {
+        return std.hash.int((ui.hash(name) orelse return null) ^ 0x5747_4154_4553);
+    }
+
     pub const Memory = struct { data: []align(16) u8, new: bool };
 
     /// Untyped `state`, for other languages. New memory is zero.
     pub fn memory(ui: *Ui, name: anytype, len: usize, kind: ?*const anyopaque) !Memory {
-        const path = std.hash.int((ui.hash(name) orelse return error.MissingKey) ^ 0x5747_4154_4553);
+        const path = ui.statePath(name) orelse return error.MissingKey;
         const entry = try ui.host.entry(path);
         entry.pass = ui.host.pass;
+        entry.keeper = ui.keeper;
         if (entry.state) |old| {
             if (entry.kind != kind or old.len != len) return error.StateTypeChanged;
             return .{ .data = old, .new = false };
@@ -548,6 +602,10 @@ pub const Host = struct {
     ui: Ui = undefined,
     view: View = .{ .width = 0, .height = 0 },
     phase: enum { idle, ready, first, again, settle } = .idle,
+    rounds: u8 = 0,
+    settled: u8 = 0,
+    /// What had the focus when areas last scrolled to it.
+    seen: ?u32 = null,
 
     pub fn init(allocator: Allocator) !Host {
         return .{
@@ -677,9 +735,15 @@ pub const Host = struct {
         ui.pop();
         if (ui.problem) |err| return err;
         if (ui.depth != 0) return error.MissingEnd;
-        const rebuild = phase == .first and ui.used;
+        // Changing data may need another round, such as for a form that checks
+        // its hidden pages first. Something that never settles is shown as it is.
+        self.rounds += 1;
+        const rebuild = phase != .settle and ui.used and self.rounds < 5;
         if (rebuild) self.handled = true;
-        if (!rebuild and try self.show(phase == .settle)) return null;
+        // A size can change what is built, such as labels above their fields,
+        // and that another size.
+        if (phase == .settle) self.settled += 1;
+        if (!rebuild and try self.show(self.settled >= 3)) return null;
         ui.input = .{};
         return try self.start(if (rebuild) .again else .settle);
     }
@@ -689,7 +753,11 @@ pub const Host = struct {
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
         const expected = if (self.frame) |f| f.tree.node_index.count() else 0;
-        if (phase == .first) self.sweep();
+        if (phase == .first) {
+            self.sweep();
+            self.rounds = 0;
+            self.settled = 0;
+        }
         self.pass += 1;
         self.due = null;
         const ui = &self.ui;
@@ -722,12 +790,31 @@ pub const Host = struct {
             e.value_ptr.value = now;
             same = false;
         }
+        if (!final and self.reveal(&f)) same = false;
         if (!same and !final) return false;
         self.current +%= 1;
         self.frame = f;
         self.closers = self.ui.closers.items;
         self.shown = self.pass;
         return true;
+    }
+
+    /// Scroll to what got the focus. Returns whether anything moved.
+    fn reveal(self: *Host, f: *embedded.Frame) bool {
+        const id = self.focus_after orelse self.viewer.core.focus_node;
+        if (id == self.seen) return false;
+        self.seen = id;
+        const box = f.bounds(id orelse return false) orelse return false;
+        for (self.ui.areas.items) |area| {
+            const r = area.node.computed_layout orelse continue;
+            if (area.node.id == id or !interaction.inScope(area.node, id.?)) continue;
+            const above = box.y - 8 - r.y;
+            const below = box.y + box.height + 8 - r.y - r.height;
+            const by = if (above < 0) above else if (below > 0) @min(below, above) else continue;
+            area.offset.* = @max(0, area.offset.* + by);
+            return true;
+        }
+        return false;
     }
 
     /// Bring focus, presses and text editing in line with the new frame. This
@@ -786,12 +873,17 @@ pub const Host = struct {
     fn sweep(self: *Host) void {
         var it = self.known.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.pass >= self.shown) continue;
+            if (self.kept(e.value_ptr.*, 0)) continue;
             if (e.value_ptr.state) |s| self.allocator.free(s);
             e.value_ptr.state = null;
             // While it is still leaving the screen, it may come back.
             if (!self.viewer.animator.tracks.contains(e.value_ptr.id)) self.known.removeByPtr(e.key_ptr);
         }
+    }
+
+    fn kept(self: *const Host, e: Entry, depth: u8) bool {
+        if (e.pass >= self.shown) return true;
+        return depth < 8 and self.kept(self.known.get(e.keeper orelse return false) orelse return false, depth + 1);
     }
 
     fn entry(self: *Host, path: u64) !*Entry {

@@ -37,6 +37,9 @@ src/
     collection.zig           Virtualized lists, shared columns, outlines
     actions.zig              Named commands shared by keys, buttons and agents
     navigation.zig           Pan and zoom for app-drawn areas
+    ui.zig                   Component core: elements by key, events, state, passes
+    widgets.zig              Standard controls, built only from ui.zig's public parts
+    forms.zig                Forms: labels, problems, pages; color choice; confirm
     path.zig                 Outlines for `shape`: lines, curves, arcs, SVG paths
     source.zig               SourceState: pending + published state, deep-copy
                               ownership, flush()/commit()/discard() two-step
