@@ -420,6 +420,31 @@ Rejected: making forms from a description of the data, because real dialogs need
 in the middle, and then the description grows until it is a language; and two-way binding, because the app could not
 refuse or round a value.
 
+**Tables (2026-12-24).** Nearly every large app ends up writing its own table. Why, and what we took from it:
+
+| Why people rebuild it | Here |
+|-----------------------|------|
+| The table owns the data, so sorting, filtering, paging or a server do not fit | The app gives a count and builds the rows it is asked for. It sorts and filters, and the table says what the user asked for. [TanStack Table](https://tanstack.com/table/latest/docs/overview) splits logic from looks for the same reason |
+| Cells hold only text, or go through a special editor object ([Qt's delegates](https://forum.qt.io/topic/24510/solved-model-view-setindexwidget-performance-issue)) | A cell is an element like any other. Any control works in it |
+| A control in each cell is slow, as it is made for every row | Only the cells on screen exist, in both directions. 100,000 rows cost what 100 do |
+| Editing changes data at each key, and the row jumps away while sorted | The new value comes once, with Enter or when the user leaves. Escape drops it |
+| Scrolling loses what was half typed | The row that is being changed stays in view |
+| Arrow keys, screen readers and controls in cells get in each other's way | The [W3C pattern](https://www.w3.org/WAI/ARIA/apg/patterns/grid): the table is one Tab stop, arrows move by cell, Enter goes in, Escape comes back |
+| Columns jump while scrolling, as they fit to what shows | A column fits itself to its text once, and again after a double click on its edge |
+
+- *Three kinds of columns:* a fixed width, a share of what is left, or as wide as their text. Users can change all.
+- *What is selected belongs to the app,* by its own IDs, so it survives sorting. The table reports a range of rows.
+- *The focus ring goes to the current cell,* though the table has the focus. This holds for any element that names an
+  active part.
+- *Additions to the core, for any component:* `ui.dragged`, `ui.pointerIn`, `ui.clicks`, `ui.modifiers`, `ui.measure`,
+  `ui.focusEnd` and `ui.scrolledAcross`. Hosts now send sideways scrolling.
+
+Rejected: size rules between cells for the columns, because the width would depend on which rows are built; and giving
+each cell the focus, because it would be lost when the row scrolls away.
+
+Not done: columns that stay in place while the others scroll, moving columns, rows of different heights, copying cells,
+and rows inside rows. Text in a field is always on the left, also in a column of numbers.
+
 Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
 to say that two elements are the same thing, and waits for a screen that needs it.
 

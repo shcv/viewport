@@ -119,6 +119,7 @@ let serial = 0;
 const hosts = new Set();
 let activeHost;
 export class ViewportHost {
+  // `scroll` gets how far to go down and to the right.
   constructor(stage, { send, gesture, wheel, scroll, fail }) {
     this.stage = stage;
     this.send = send;
@@ -137,6 +138,18 @@ export class ViewportHost {
     hosts.add(this);
     activeHost ??= this;
     this.bind();
+  }
+
+  // Whether a finger has moved far enough to scroll. Sideways only over a
+  // table, and not when it began on something to drag.
+  swiped({ x, y }) {
+    const dx = Math.abs(x - this.start.x);
+    const dy = Math.abs(y - this.start.y);
+    if (dy > 8 && dy > dx) return true;
+    const { x: left, y: top } = this.start;
+    const under = roles => this.ui.nodes.some(({ role, bounds: b }) => roles.includes(role) &&
+      left >= b.x && top >= b.y && left < b.x + b.width && top < b.y + b.height);
+    return dx > 8 && under(["grid"]) && !under(["slider", "separator", "textbox"]);
   }
 
   dispose() {
@@ -388,12 +401,11 @@ export class ViewportHost {
       } else if (this.drag === "orbit") {
         this.wheel({ ...p, dx: p.x - prev.x, dy: p.y - prev.y });
       } else if (this.drag === "scroll" || (
-        e.pointerType === "touch" && this.drag === "panel" && Math.abs(p.y - this.start.y) > 8 &&
-        Math.abs(p.y - this.start.y) > Math.abs(p.x - this.start.x)
+        e.pointerType === "touch" && this.drag === "panel" && this.swiped(p)
       )) {
         if (this.drag !== "scroll") send("cancel");
         this.drag = "scroll";
-        this.scroll(prev.y - p.y);
+        this.scroll(prev.y - p.y, prev.x - p.x);
       } else send("move", p);
     });
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) on(stage, type, e => {
@@ -414,13 +426,16 @@ export class ViewportHost {
     });
     on(stage, "wheel", e => {
       const p = point(e);
-      const delta = e.deltaY * (e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? stage.clientHeight : 1);
+      const unit = e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? stage.clientHeight : 1;
+      const turn = e.shiftKey && !e.deltaX; // Some browsers leave this to the page.
+      const delta = turn ? 0 : e.deltaY * unit;
+      const across = (turn ? e.deltaY : e.deltaX) * unit;
       const gesture = this.ui.scope ? "panel" : this.gesture(p);
       const zoom = Math.exp(Math.max(-3, Math.min(3, -delta * 0.0015)));
       if (gesture === "orbit") this.wheel({ ...p, ratio: zoom });
       else if (gesture === "surface") {
         if (!send("gesture", { ...p, zoom })) return;
-      } else if (gesture !== "panel" || this.scroll(delta) === false) return; // The page may scroll instead.
+      } else if (gesture !== "panel" || this.scroll(delta, across) === false) return; // The page may scroll instead.
       e.preventDefault();
     }, { passive: false });
   }

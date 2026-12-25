@@ -311,6 +311,62 @@ static int check_form(const VpTextTable *table) {
     return 0;
 }
 
+/* A table: move by cell, change a number, and sort from the header. */
+static int check_table(const VpTextTable *table) {
+    static const VpColumn columns[] = {
+        {.title = "Name", .flex = 1, .min = 100},
+        {.title = "Hidden", .flags = VP_COLUMN_HIDDEN},
+        {.title = "Height", .width = 90, .flags = VP_COLUMN_RIGHT},
+    };
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    CHECK(ui);
+    double heights[1000];
+    for (size_t i = 0; i < 1000; ++i) heights[i] = (double)(i + 90);
+    size_t selected = VP_NONE, sort = VP_NONE, most = 0;
+    static const VpEvent steps[] = {
+        {.kind = BYTES("layout")},
+        {.kind = BYTES("key"), .text = BYTES("Tab")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowDown")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowRight")},
+        {.kind = BYTES("key"), .text = BYTES("Enter")},
+        {.kind = BYTES("replace"), .text = BYTES("8'"), .a = 0, .b = 5},
+        {.kind = BYTES("key"), .text = BYTES("Enter")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowUp")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowUp")},
+        {.kind = BYTES("key"), .text = BYTES("Enter")},
+    };
+    VpFrame frame;
+    for (size_t step = 0; step < sizeof steps / sizeof *steps; ++step) {
+        CHECK(!vp_begin(ui, &steps[step], 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            VpTable t = {.name = "Walls", .columns = columns, .column_count = 3, .count = 1000, .sort = sort, .current = VP_NONE};
+            vp_table(ui, "walls", &t);
+            most = t.end - t.first > most ? t.end - t.first : most;
+            for (size_t i = t.first; i < t.end; ++i) {
+                vp_table_row(&t, i, i, i == selected);
+                for (size_t s = 0; s < t.shown_count; ++s) {
+                    CHECK(t.shown[s] != 1);
+                    if (t.shown[s] == 0) vp_cell_text(&t, 0, "Wall");
+                    else heights[i] = vp_cell_number(&t, 2, &(VpNumber){.value = heights[i], .format = &vp_feet_inches});
+                }
+                vp_table_row_end(&t);
+            }
+            VpTableDone done;
+            vp_table_done(&t, &done);
+            if (done.pick) selected = done.first;
+            if (done.sort != VP_NONE) sort = done.sort;
+        }
+        CHECK(!vp_ui_frame(ui, &frame));
+        if (step == 3) CHECK(selected == 1 && find(&frame, "7' 7"));
+        if (step == 5) CHECK(heights[1] == 91);
+        if (step == 6) CHECK(heights[1] == 96);
+    }
+    CHECK(sort == 2 && selected == 0 && most < 12);
+    CHECK(find(&frame, "\"rows\":1001") && find(&frame, "ascending"));
+    vp_ui_free(ui);
+    return 0;
+}
+
 static int check_looks(const VpTextTable *table) {
     VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
     CHECK(ui);
@@ -593,7 +649,7 @@ int main(int argc, char **argv) {
     int status;
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
-        if (!status) status = check_looks(&table) || check_form(&table);
+        if (!status) status = check_looks(&table) || check_form(&table) || check_table(&table);
         if (!status) status = check_layers(&table);
         if (!status) status = check_panel(app);
     } else {

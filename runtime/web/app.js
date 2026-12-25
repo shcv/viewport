@@ -32,7 +32,7 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
     gesture: p => snapshot?.ui.nodes.findLast(({ surface, raised, bounds: r }) => (surface || raised) &&
       p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height)?.surface ? "surface" : "panel",
     wheel: () => {},
-    scroll: y => send("scroll", { y }),
+    scroll: (y, x) => send("scroll", { x, y }),
   });
 
   function draw() {

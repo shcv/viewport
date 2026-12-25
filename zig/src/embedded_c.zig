@@ -1036,9 +1036,13 @@ export fn vp_color(app: *App, key: [*c]const u8, name: [*c]const u8, rgba: u32, 
 
 export fn vp_number_as(app: *App, key: [*c]const u8, number: *const c.VpNumber) f64 {
     const ui = build(app) orelse return number.value;
+    return widgets.number(ui, keyOf(key), numberOf(ui, number)) orelse number.value;
+}
+
+fn numberOf(ui: *vp.ui.Ui, number: *const c.VpNumber) widgets.Number {
     const n = number.*;
     const free = n.min == n.max;
-    return widgets.number(ui, keyOf(key), .{
+    return .{
         .name = str(ui, n.name),
         .value = n.value,
         .min = if (free) -std.math.inf(f64) else n.min,
@@ -1051,12 +1055,12 @@ export fn vp_number_as(app: *App, key: [*c]const u8, number: *const c.VpNumber) 
         .format = if (n.format != null) formatOf(ui, n.format) else if (n.unit != null) unit: {
             const kept = ui.arena.create(Unit) catch |err| {
                 ui.fail(err);
-                return n.value;
+                break :unit null;
             };
             kept.* = .{ .name = str(ui, n.unit), .decimals = @intCast(@min(n.decimals, 12)) };
             break :unit .{ .context = kept, .write = Unit.write, .read = Unit.read };
         } else null,
-    }) orelse n.value;
+    };
 }
 
 const Unit = struct {
@@ -1185,6 +1189,114 @@ export fn vp_tooltip(app: *App, id: u32, text: [*c]const u8) void {
 export fn vp_number(app: *App, key: [*c]const u8, name: [*c]const u8, value: f64, min: f64, max: f64, step: f64, decimals: u32) f64 {
     const ui = build(app) orelse return value;
     return widgets.number(ui, keyOf(key), .{ .name = str(ui, name), .value = value, .min = min, .max = max, .step = step, .decimals = @intCast(@min(decimals, 12)) }) orelse value;
+}
+
+const NONE = std.math.maxInt(usize);
+
+fn someOf(i: usize) ?usize {
+    return if (i == NONE) null else i;
+}
+
+fn tableOf(t: *const c.VpTable) ?*vp.table.Table {
+    return @ptrCast(@alignCast(t.state orelse return null));
+}
+
+export fn vp_table(app: *App, key: [*c]const u8, out: *c.VpTable) void {
+    out.first = 0;
+    out.end = 0;
+    out.id = 0;
+    out.shown = null;
+    out.shown_count = 0;
+    out.state = null;
+    const ui = build(app) orelse return;
+    const columns = ui.arena.alloc(vp.table.Column, out.column_count) catch |err| return ui.fail(err);
+    for (columns, 0..) |*to, i| {
+        const from = out.columns[i];
+        to.* = .{
+            .title = str(ui, from.title),
+            .width = if (from.width > 0) .{ .fixed = from.width } else if (from.flex > 0) .{ .flex = from.flex } else .fit,
+            .min = if (from.min > 0) from.min else 48,
+            .end = from.flags & c.VP_COLUMN_RIGHT != 0,
+            .hidden = from.flags & c.VP_COLUMN_HIDDEN != 0,
+            .sorts = from.flags & c.VP_COLUMN_UNSORTED == 0,
+        };
+    }
+    const t = vp.table.begin(ui, keyOf(key), .{
+        .name = str(ui, out.name),
+        .columns = columns,
+        .count = out.count,
+        .row_height = if (out.row_height > 0) out.row_height else 32,
+        .sort = if (someOf(out.sort)) |i| .{ .column = i, .down = out.down != 0 } else null,
+        .current = someOf(out.current),
+        .multiple = out.multiple != 0,
+        .empty = str(ui, out.empty),
+    });
+    out.first = t.first;
+    out.end = t.end;
+    out.id = t.node.id;
+    out.shown = t.shown.ptr;
+    out.shown_count = t.shown.len;
+    out.state = t;
+}
+
+export fn vp_table_row(table: *const c.VpTable, key: u64, index: usize, selected: u32) void {
+    (tableOf(table) orelse return).row(key, index, selected != 0);
+}
+
+export fn vp_table_row_end(table: *const c.VpTable) void {
+    (tableOf(table) orelse return).endRow();
+}
+
+export fn vp_cell_text(table: *const c.VpTable, column: usize, text: [*c]const u8) void {
+    const t = tableOf(table) orelse return;
+    t.text(column, str(t.ui, text));
+}
+
+export fn vp_cell_edit(table: *const c.VpTable, column: usize, text: [*c]const u8) [*c]const u8 {
+    const t = tableOf(table) orelse return text;
+    const now = t.edit(column, str(t.ui, text)) orelse return text;
+    return (t.ui.arena.dupeZ(u8, now) catch |err| {
+        t.ui.fail(err);
+        return text;
+    }).ptr;
+}
+
+export fn vp_cell_number(table: *const c.VpTable, column: usize, number: *const c.VpNumber) f64 {
+    const t = tableOf(table) orelse return number.value;
+    return t.number(column, numberOf(t.ui, number)) orelse number.value;
+}
+
+export fn vp_cell(table: *const c.VpTable, column: usize) void {
+    _ = (tableOf(table) orelse return).cell(column);
+}
+
+export fn vp_cell_end(table: *const c.VpTable) void {
+    (tableOf(table) orelse return).endCell();
+}
+
+export fn vp_cell_editing(table: *const c.VpTable, column: usize) i32 {
+    return @intFromBool((tableOf(table) orelse return 0).editing(column));
+}
+
+export fn vp_table_done(table: *const c.VpTable, out: *c.VpTableDone) void {
+    out.* = .{ .sort = NONE, .open = NONE, .resized = NONE };
+    const did = (tableOf(table) orelse return).done();
+    if (did.sort) |s| {
+        out.sort = s.column;
+        out.down = @intFromBool(s.down);
+    }
+    if (did.pick) |p| {
+        out.pick = 1;
+        out.toggle = @intFromBool(p.toggle);
+        out.first = p.first;
+        out.last = p.last;
+        out.at = p.at;
+    }
+    if (did.open) |i| out.open = i;
+    if (did.resized) |r| {
+        out.resized = r.column;
+        out.width = r.width;
+    }
 }
 
 export fn vp_list(app: *App, key: [*c]const u8, out: *c.VpList) void {

@@ -270,6 +270,8 @@ impl<A: Application> Surface<A> {
                         (-delta.x, -delta.y)
                     }
                 };
+                // Shift turns a plain wheel sideways.
+                let (x, y) = if x == 0. && self.modifiers & SHIFT != 0 { (y, 0.) } else { (x, y) };
                 self.send(Event { x, y, modifiers: self.modifiers, ..Event::new("scroll") })?;
             }
             Touch(t) => {

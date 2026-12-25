@@ -77,7 +77,10 @@ pub const Ctx = struct {
     /// The outline of an element reached by keyboard. The viewer draws it, so
     /// no app can forget it.
     pub fn focusRing(self: *Ctx, node: *const RenderNode, states: []const []const u8) ?RGBA {
-        if (node.props.interactive == null and node.node_type != .input) return null;
+        // One with an active part, such as a cell, leaves the ring to that. The
+        // app gives the part this state, as it cannot have the focus itself.
+        if (node.extra.collection) |c| if (c.active != 0) return null;
+        if (node.props.interactive == null and node.node_type != .input and node.props.states == null) return null;
         var focused = false;
         for (states) |s| {
             if (std.mem.eql(u8, s, "disabled")) return null;

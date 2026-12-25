@@ -22,6 +22,7 @@ const types = @import("../core/types.zig");
 const Path = @import("path.zig").Path;
 const embedded = @import("../viewer/embedded.zig");
 const interaction = @import("../viewer/interaction.zig");
+const layout = @import("../viewer/layout.zig");
 const TextStack = @import("../viewer/text_stack.zig").TextStack;
 pub const Node = types.RenderNode;
 
@@ -80,6 +81,8 @@ const Input = struct {
     scroll: [2]f32 = .{ 0, 0 },
     /// Everything under the pointer, for `scrolled`.
     under: []const u32 = &.{},
+    /// What the pointer drags, and how far it has moved since it was pressed.
+    drag: ?struct { id: u32, by: [2]f32 } = null,
     /// Layers that the pointer was pressed away from.
     away: []const u32 = &.{},
     /// The layer that Escape closes.
@@ -273,15 +276,53 @@ pub const Ui = struct {
         return ui.take(true);
     }
 
+    /// The modifier keys held during this event. See `types.Modifiers`.
+    pub fn modifiers(ui: *const Ui) u32 {
+        return ui.input.modifiers;
+    }
+
+    /// 2 when the click is the second of a double click, and so on.
+    pub fn clicks(ui: *const Ui) u32 {
+        return ui.host.clicks;
+    }
+
+    /// How far the pointer has moved, in x and y, since it was pressed on this
+    /// element. Keep what is dragged as it was then, and add this to it.
+    /// Its first call is with zeros.
+    pub fn dragged(ui: *Ui, node: *const Node) ?[2]f32 {
+        const drag = ui.input.drag orelse return null;
+        return if (ui.take(drag.id == node.id)) drag.by else null;
+    }
+
+    /// Where the pointer is, from the top left of a keyed element as it is on
+    /// screen. Null if it is not over it.
+    pub fn pointerIn(ui: *const Ui, node: *const Node) ?[2]f32 {
+        const f = if (ui.host.frame) |*f| f else return null;
+        const r = f.bounds(node.id) orelse return null;
+        const x = ui.host.pointer[0] - r.x;
+        const y = ui.host.pointer[1] - r.y;
+        return if (x >= 0 and y >= 0 and x < r.width and y < r.height) .{ x, y } else null;
+    }
+
     /// Move `offset`, between 0 and `limit`, if the user scrolled down or up
     /// over this element. Ask after building the children. An area that can
     /// go no further leaves the rest to the one around it.
     pub fn scrolled(ui: *Ui, node: *const Node, offset: *f64, limit: f64) bool {
         if (std.mem.indexOfScalar(u32, ui.input.under, node.id) == null) return false;
-        const to = std.math.clamp(offset.* + ui.input.scroll[1], 0, @max(0, limit));
+        return ui.scrolledBy(offset, 1, limit);
+    }
+
+    /// The same for scrolling sideways. An area that does both asks twice.
+    pub fn scrolledAcross(ui: *Ui, node: *const Node, offset: *f64, limit: f64) bool {
+        if (std.mem.indexOfScalar(u32, ui.input.under, node.id) == null) return false;
+        return ui.scrolledBy(offset, 0, limit);
+    }
+
+    fn scrolledBy(ui: *Ui, offset: *f64, axis: usize, limit: f64) bool {
+        const to = std.math.clamp(offset.* + ui.input.scroll[axis], 0, @max(0, limit));
         if (to == offset.*) return false;
         offset.* = to;
-        ui.input.under = &.{};
+        ui.input.scroll[axis] = 0;
         return ui.take(true);
     }
 
@@ -386,9 +427,23 @@ pub const Ui = struct {
         return ui.host.viewer.core.focus_node == node.id;
     }
 
-    /// Move the keyboard focus once this frame is laid out.
+    /// Move the keyboard focus once this frame is laid out. All text in an
+    /// input is then selected.
     pub fn focus(ui: *Ui, node: *const Node) void {
         ui.host.focus_after = node.id;
+        ui.host.select_after = true;
+    }
+
+    /// The same, but with the caret behind the text, to go on typing.
+    pub fn focusEnd(ui: *Ui, node: *const Node) void {
+        ui.host.focus_after = node.id;
+        ui.host.select_after = false;
+    }
+
+    /// The width of a line of text, in the font of the interface.
+    pub fn measure(ui: *const Ui, content: []const u8, weight: ?types.FontWeight) f32 {
+        const stack = ui.host.view.stack orelse return layout.textWidth(content, layout.scaleFor(null));
+        return @ceil(stack.measureLine(content, layout.lookOptions(stack, &.{ .weight = weight })).width);
     }
 
     /// Something is wrong with what this element holds. A form shows it, and
@@ -583,6 +638,10 @@ pub const Host = struct {
     /// The build now on screen.
     shown: u64 = 0,
     focus_after: ?u32 = null,
+    select_after: bool = true,
+    /// Where the pointer was pressed, and on what.
+    grabbed: struct { id: ?u32 = null, at: [2]f32 = .{ 0, 0 } } = .{},
+    clicks: u32 = 0,
     /// The layers that a dialog, a menu and so on belong in.
     layers: Layers = .{},
     /// See `Ui.opener`.
@@ -680,10 +739,23 @@ pub const Host = struct {
                     for (f.layers.items, 0..) |layer, i| if (router.away(i, at, point)) try ids.append(f.arena, layer.root.id);
                     in.away = ids.items;
                 }
+                const held = core.pressed_node;
                 in.result = try router.dispatch(e);
+                in.modifiers = core.modifiers;
+                if (e == .input) switch (e.input.kind) {
+                    .pointer_down, .click => {
+                        self.clicks = @max(1, e.input.click_count);
+                        self.grabbed = .{ .id = core.pressed_node, .at = self.pointer };
+                        if (core.pressed_node) |id| in.drag = .{ .id = id, .by = .{ 0, 0 } };
+                    },
+                    .key => self.clicks = 0,
+                    .pointer_move, .pointer_up => if (held) |id| {
+                        if (id == self.grabbed.id) in.drag = .{ .id = id, .by = .{ self.pointer[0] - self.grabbed.at[0], self.pointer[1] - self.grabbed.at[1] } };
+                    },
+                    else => {},
+                };
                 if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
                     in.key = e.input.key_name;
-                    in.modifiers = core.modifiers;
                     var path: std.ArrayList(u32) = .empty;
                     if (core.focus_node) |id| try around(f.arena, f, id, &path);
                     in.path = path.items;
@@ -855,7 +927,9 @@ pub const Host = struct {
         if (self.focus_after) |id| if (f.tree.node_index.contains(id)) {
             self.focus_after = null;
             try router.focus(id, self.viewer.core.modality == .keyboard);
-            if (self.viewer.core.editorFor(id)) |ed| ed.selectAll();
+            if (self.viewer.core.editorFor(id)) |ed| {
+                if (self.select_after) ed.selectAll() else ed.select(ed.current.text.len, ed.current.text.len);
+            }
         };
         return f;
     }

@@ -267,6 +267,23 @@ pub const Number = struct {
     disabled: bool = false,
     /// Buttons to change it.
     steps: bool = true,
+
+    pub const Reading = union(enum) { value: f64, problem: []const u8 };
+
+    /// What typed text means.
+    pub fn read(n: Number, arena: std.mem.Allocator, s: []const u8) Reading {
+        const v = (if (n.format) |f| f.read(f.context, s) else Format.parse(s)) orelse return .{ .problem = if (n.format) |f| f.problem else "This is not a number" };
+        if (v >= n.min and v <= n.max) return .{ .value = v };
+        var low: [64]u8 = undefined;
+        var high: [64]u8 = undefined;
+        const least = n.write(&low, n.min);
+        const most = n.write(&high, n.max);
+        return .{ .problem = (if (std.math.isInf(n.max)) std.fmt.allocPrint(arena, "At least {s}", .{least}) else if (std.math.isInf(n.min)) std.fmt.allocPrint(arena, "At most {s}", .{most}) else std.fmt.allocPrint(arena, "Between {s} and {s}", .{ least, most })) catch "Out of range" };
+    }
+
+    pub fn write(n: Number, buffer: []u8, v: f64) []const u8 {
+        return if (n.format) |f| f.write(f.context, buffer, v) else Format.plain(buffer, v, n.decimals);
+    }
 };
 
 /// How a number is shown, and read from what the user types. An app can bring
@@ -392,30 +409,15 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
         /// as undo, and that counts more.
         last: f64 = 0,
     };
-    const Reading = union(enum) { value: f64, problem: []const u8 };
-    const read = struct {
-        fn read(a: std.mem.Allocator, n: Number, s: []const u8) Reading {
-            const v = (if (n.format) |f| f.read(f.context, s) else Format.parse(s)) orelse return .{ .problem = if (n.format) |f| f.problem else "This is not a number" };
-            if (v >= n.min and v <= n.max) return .{ .value = v };
-            var low: [64]u8 = undefined;
-            var high: [64]u8 = undefined;
-            const least = show(n, &low, n.min);
-            const most = show(n, &high, n.max);
-            return .{ .problem = (if (std.math.isInf(n.max)) std.fmt.allocPrint(a, "At least {s}", .{least}) else if (std.math.isInf(n.min)) std.fmt.allocPrint(a, "At most {s}", .{most}) else std.fmt.allocPrint(a, "Between {s} and {s}", .{ least, most })) catch "Out of range" };
-        }
-        fn show(n: Number, buffer: []u8, v: f64) []const u8 {
-            return if (n.format) |f| f.write(f.context, buffer, v) else Format.plain(buffer, v, n.decimals);
-        }
-    };
     const box = ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .gap = 4, .role = .group });
     defer ui.end();
     box.props.name = o.name;
     const draft = ui.state("draft", Draft, .{});
     if (draft.last != o.value or o.disabled) draft.on = false;
-    const reading = if (draft.on) read.read(ui.arena, o, draft.text[0..draft.len]) else null;
+    const reading = if (draft.on) o.read(ui.arena, draft.text[0..draft.len]) else null;
     const bad = reading != null and reading.? == .problem;
     var buffer: [64]u8 = undefined;
-    const shown = if (draft.on) draft.text[0..draft.len] else read.show(o, &buffer, o.value);
+    const shown = if (draft.on) draft.text[0..draft.len] else o.write(&buffer, o.value);
     const input = fieldNode(ui, "value", .{ .name = o.name, .value = ui.arena.dupe(u8, shown) catch "", .placeholder = o.placeholder, .input_mode = if (o.format) |f| f.input_mode else .decimal, .disabled = o.disabled });
     ui.look(input).flex = 1;
     // In a form, problems can wait until the user goes on, and then stay to be
@@ -433,7 +435,7 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
         draft.len = now.len;
         draft.on = true;
         draft.last = o.value;
-        switch (read.read(ui.arena, o, now)) {
+        switch (o.read(ui.arena, now)) {
             .problem => return null,
             .value => |v| {
                 draft.last = v;
@@ -769,6 +771,28 @@ pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
     ui.look(node).width = .{ .number = @min(width, @max(0, ui.host.view.width - 16)) };
     _ = heading(ui, title);
     return node;
+}
+
+/// Say something beside a keyed element for as long as this is built, such as
+/// what is wrong with it.
+pub fn note(ui: *Ui, node: *const Node, content: []const u8) void {
+    ui.group(node.id);
+    defer ui.endGroup();
+    const box = ui.begin("note", .box, comptime look: {
+        var p = sheet_look;
+        p.role = .status;
+        p.padding = .{ .axis = .{ 5, 9 } };
+        p.max_width = 280;
+        p.place = .{ .side = .below, .gap = 4 };
+        p.flags = .{ .pass_through = true };
+        break :look p;
+    });
+    defer ui.end();
+    box.props.name = content;
+    ui.extra(box).place.?.anchor = node.id;
+    ui.extra(box).layer = ui.host.layers.hint;
+    ui.extra(box).source = node.id;
+    _ = text(ui, content);
 }
 
 /// Explain an element while the pointer rests on it, or the keyboard is there.

@@ -493,6 +493,79 @@ typedef struct VpList {
 void vp_list(VpUi *ui, const char *key, VpList *list);
 uint32_t vp_list_row(VpUi *ui, const VpList *list, uint64_t key, size_t index);
 void vp_list_close(VpUi *ui, const VpList *list);
+
+/* A table of any length. Only the cells on screen are built. The app sorts and
+ * filters its data, and knows what is selected:
+ *
+ *     static const VpColumn columns[] = {
+ *         {.title = "Name", .flex = 1, .min = 120}, {.title = "Height", .width = 90, .flags = VP_COLUMN_RIGHT}};
+ *     VpTable table = {.name = "Walls", .columns = columns, .column_count = 2, .count = count, .sort = VP_NONE, .current = VP_NONE};
+ *     vp_table(ui, "walls", &table);
+ *     for (size_t i = table.first; i < table.end; i++) {
+ *         vp_table_row(&table, walls[i].id, i, walls[i].id == selected);
+ *         for (size_t s = 0; s < table.shown_count; s++) {
+ *             size_t c = table.shown[s];
+ *             if (c == 0) vp_cell_text(&table, c, walls[i].name);
+ *             if (c == 1) walls[i].height = vp_cell_number(&table, c, &(VpNumber){.value = walls[i].height, .format = &vp_feet_inches});
+ *         }
+ *         vp_table_row_end(&table);
+ *     }
+ *     VpTableDone done;
+ *     vp_table_done(&table, &done);
+ *     if (done.pick) selected = walls[done.first].id;
+ *
+ * Arrow keys move by cell. Enter, F2, a double click or typing changes one. */
+#define VP_NONE ((size_t)-1)
+enum VpColumnFlag {
+    VP_COLUMN_RIGHT = 1,    /* Text against the right side, for numbers. */
+    VP_COLUMN_HIDDEN = 2,
+    VP_COLUMN_UNSORTED = 4  /* A click on the title does not ask to sort. */
+};
+typedef struct VpColumn {
+    const char *title;
+    float width;  /* Or: */
+    float flex;   /* a share of what is left. If both are zero, as wide as its text. */
+    float min;
+    uint32_t flags;
+} VpColumn;
+typedef struct VpTable {
+    const char *name;
+    const VpColumn *columns; /* Also the hidden ones. At most 64. */
+    size_t column_count, count;
+    float row_height;        /* Zero for the usual one. */
+    size_t sort;             /* The column that the app sorted by, or VP_NONE. */
+    uint32_t down, multiple; /* Sorted from large to small; several rows can be selected. */
+    size_t current;          /* Where the current row is now, if the app keeps track of it, or VP_NONE. */
+    const char *empty;       /* What to show without rows, or null. */
+    uint32_t id;             /* Set by vp_table, with the ones below. */
+    size_t first, end;
+    const size_t *shown;     /* The columns to build in each row. */
+    size_t shown_count;
+    void *state;
+} VpTable;
+typedef struct VpTableDone {
+    size_t sort;           /* Sort by this column, or VP_NONE. */
+    uint32_t down;
+    uint32_t pick;         /* Rows first to last are now selected, and no others. */
+    uint32_t toggle;       /* With pick: change these, and leave the others. */
+    size_t first, last, at; /* `at` is the current row. */
+    size_t open;           /* Enter or a double click where there is nothing to change, or VP_NONE. */
+    size_t resized;        /* This column is now this wide, or VP_NONE. */
+    float width;
+} VpTableDone;
+void vp_table(VpUi *ui, const char *key, VpTable *table);
+void vp_table_row(const VpTable *table, uint64_t key, size_t index, uint32_t selected);
+void vp_table_row_end(const VpTable *table);
+void vp_cell_text(const VpTable *table, size_t column, const char *text);
+/* Text and numbers to change. They return the value, new or not. */
+const char *vp_cell_edit(const VpTable *table, size_t column, const char *text);
+double vp_cell_number(const VpTable *table, size_t column, const VpNumber *number);
+/* Any controls, until vp_cell_end. With vp_cell_editing they are there only
+ * while the user changes the cell. Build text if it returns zero. */
+void vp_cell(const VpTable *table, size_t column);
+void vp_cell_end(const VpTable *table);
+int32_t vp_cell_editing(const VpTable *table, size_t column);
+void vp_table_done(const VpTable *table, VpTableDone *done);
 static inline int32_t vp_button(VpUi *ui, const char *key, const char *label) {
     VpNode node = {0};
     node.kind = VP_BUTTON;

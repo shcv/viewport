@@ -175,7 +175,10 @@ pub const Paragraph = @import("paragraph.zig").Paragraph;
 /// A node's own text options, before any runs: its face, then its own size and
 /// weight on top.
 pub fn baseOptions(stack: ?*const TextStack, node: *const RenderNode) text_stack_mod.ShapeOptions {
-    const look = node.look;
+    return lookOptions(stack, node.look);
+}
+
+pub fn lookOptions(stack: ?*const TextStack, look: *const types.Look) text_stack_mod.ShapeOptions {
     const faces = (if (stack) |s| s.faces else null) orelse return .{ .size = look.size, .weight = look.weight orelse .normal, .italic = look.italic orelse false, .line_height = look.line_height };
     const face = faces.get(look.face);
     return .{
