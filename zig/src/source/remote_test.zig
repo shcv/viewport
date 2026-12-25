@@ -664,6 +664,9 @@ test "what does not fit is an error, not a crash" {
         const bytes = try encoder.encode(a, msg);
         try t.expectError(error.BadValue, link.session.receive(header(msg.messageType(), bytes.len), bytes));
     }
+    const many = [_]types.CellUpdateWire{.{ .slot = 4000, .value = .{ .number = 1 }, .seq = 1 }} ** 65;
+    const bytes = try encoder.encode(a, .{ .update = .{ .updates = &many } });
+    try t.expectError(error.TooLarge, link.session.receive(header(.update, bytes.len), bytes));
 }
 
 test "damaged messages are refused or drawn, never fatal" {

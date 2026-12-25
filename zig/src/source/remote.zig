@@ -411,6 +411,8 @@ pub const cells = struct {
     pub const motion = @intFromEnum(slots.PreferenceCell.reduced_motion);
 };
 
+const MAX_WRITES = 64;
+
 /// No element has it, so the router finds nothing.
 const NOTHING: u32 = std.math.maxInt(u32);
 
@@ -484,7 +486,11 @@ pub const Session = struct {
                 self.view.height = @floatFromInt(env.display_height);
                 try self.step(.none, null);
             },
-            .update => |m| try self.apply(m.updates),
+            // One user event writes a few cells. Each may rebuild the frame.
+            .update => |m| {
+                if (m.updates.len > MAX_WRITES) return error.TooLarge;
+                try self.apply(m.updates);
+            },
             .error_msg => |e| std.log.warn("viewer: {s}: {s}", .{ e.code, e.message }),
             else => return error.Unexpected,
         }
