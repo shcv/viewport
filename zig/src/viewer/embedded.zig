@@ -200,7 +200,7 @@ pub const Frame = struct {
             }
             if (lifts) {
                 base = self.layers.items.len;
-                try self.layers.append(self.arena, .{ .root = child, .owner = node, .base = layer, .before = before });
+                try self.layers.append(self.arena, .{ .root = child, .owner = node, .base = layer, .before = before, .at = i });
             } else before += 1;
             try self.take(child, base, out);
         }
