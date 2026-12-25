@@ -389,6 +389,21 @@ const Digits = struct {
     }
 };
 
+/// A field with a hint that goes away once enough is typed.
+const Hint = struct {
+    text: [16]u8 = undefined,
+    len: usize = 0,
+
+    fn build(ctx: *anyopaque, ui: *ui_mod.Ui) void {
+        const self: *Hint = @ptrCast(@alignCast(ctx));
+        const hint: ?[]const u8 = if (self.len < 2) "Too short" else null;
+        if (w.field(ui, "n", .{ .name = "Name", .value = self.text[0..self.len], .description = hint })) |v| {
+            self.len = @min(v.len, self.text.len);
+            @memcpy(self.text[0..self.len], v[0..self.len]);
+        }
+    }
+};
+
 fn typed(link: *Link) []const u8 {
     return link.screen.viewer.core.editor.?.current.text;
 }
@@ -422,6 +437,29 @@ test "typing while answers are on their way loses nothing" {
         try t.expectEqualStrings("abcd", typed(link));
     }
     try t.expectEqualStrings("abcd", app.name.get());
+}
+
+test "a hint that goes away does not take typing with it" {
+    var app: Hint = .{};
+    const link = try Link.create(&app, Hint.build);
+    defer link.destroy();
+    try press(link, .textbox, "Name");
+    var held: [4][]u8 = undefined;
+    for (&held, [_][]const u8{ "a", "b", "c", "d" }) |*bytes, c| {
+        _ = try link.screen.input(.{ .text = .{ .value = c } });
+        try link.screen.flush(&link.viewer_bytes);
+        bytes.* = try link.viewer_bytes.toOwnedSlice(t.allocator);
+    }
+    for (held) |bytes| {
+        defer t.allocator.free(bytes);
+        const f = wire.decodeFrame(bytes).?;
+        try link.session.receive(f.header, f.payload);
+        try link.deliver();
+        try t.expectEqualStrings("abcd", typed(link));
+    }
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    try same(arena.allocator(), &link.host.frame.?, try link.screen.snapshot(), &link.screen);
 }
 
 test "what the app does not take, the viewer does not keep" {
@@ -500,7 +538,11 @@ const Random = struct {
 fn sameElements(a: *const types.RenderNode, b: *const types.RenderNode) !void {
     try t.expectEqual(a.node_type, b.node_type);
     if (a.id < UNKEYED) try t.expectEqual(a.id, b.id) else try t.expect(b.id >= UNKEYED);
-    try t.expectEqualDeep(a.props, b.props);
+    var props = a.props;
+    inline for (remote.clearable) |name| if (@field(props, name)) |v| {
+        if (v.len == 0) @field(props, name) = null;
+    };
+    try t.expectEqualDeep(props, b.props);
     try t.expectEqualDeep(a.look.*, b.look.*);
     var x = a.extra.*;
     var y = b.extra.*;

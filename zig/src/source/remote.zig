@@ -180,6 +180,10 @@ const Build = struct {
             try b.wire.put(b.a, src.id, id);
         }
         out.* = .{ .id = id, .app = src.id, .kind = src.node_type, .old = old, .own = try clone(b.a, src.props), .look = &types.no_look, .extra = &types.no_extra };
+        // Empty is the same as absent for these, so send one of them.
+        inline for (clearable) |name| if (@field(out.own, name)) |v| {
+            if (v.len == 0) @field(out.own, name) = null;
+        };
         if (src.look != &types.no_look) {
             const look = try b.a.create(types.Look);
             look.* = try clone(b.a, src.look.*);
@@ -247,8 +251,18 @@ const Matcher = struct {
     }
 };
 
+/// Properties that are taken away by setting them empty, which means the same.
+/// They come and go on fields as the user types, and sending a field again can
+/// undo typing that is still on its way to the app.
+pub const clearable = [_][]const u8{ "description", "states" };
+
+fn clears(comptime name: []const u8) bool {
+    for (clearable) |c| if (std.mem.eql(u8, c, name)) return true;
+    return false;
+}
+
 /// Whether a patch can turn `old` into `new`. It cannot change the type, or
-/// take a property away: `set` only sets. Such an element is sent again.
+/// take any other property away: `set` only sets. Such an element is sent again.
 fn compatible(new: *const Element, old: *const Node) bool {
     return new.node_type == old.kind and (new.id >= UNKEYED) == (old.app >= UNKEYED) and
         (new.id >= UNKEYED or new.id == old.app) and
@@ -256,7 +270,9 @@ fn compatible(new: *const Element, old: *const Node) bool {
 }
 
 fn unsets(comptime T: type, new: *const T, old: *const T) bool {
-    inline for (std.meta.fields(T)) |f| if (@field(old, f.name) != null and @field(new, f.name) == null) return true;
+    inline for (std.meta.fields(T)) |f| if (comptime !clears(f.name)) {
+        if (@field(old, f.name) != null and @field(new, f.name) == null) return true;
+    };
     return false;
 }
 
@@ -353,6 +369,9 @@ fn updates(a: Allocator, node: *const Node, ops: *std.ArrayList(types.PatchOp)) 
     inline for (.{ .{ types.Own, &node.own, &old.own }, .{ types.Look, node.look, old.look }, .{ types.Extra, node.extra, old.extra } }) |part| {
         inline for (std.meta.fields(part[0])) |f| if (!eql(@field(part[1], f.name), @field(part[2], f.name))) {
             @field(set, f.name) = @field(part[1], f.name);
+            if (comptime clears(f.name)) {
+                if (@field(set, f.name) == null) @field(set, f.name) = &.{};
+            }
             changed = true;
         };
     }

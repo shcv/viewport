@@ -204,6 +204,13 @@ pub const Screen = struct {
             }
             if (op.replace) |r| try check(r, at, &count);
             if (!try tree_mod.applyPatch(&self.tree, op)) return error.BadPatch;
+            if (op.set) |set| {
+                // Set empty to take it away (`remote.clearable`).
+                const node = self.tree.node_index.get(op.target).?;
+                inline for (remote.clearable) |name| if (@field(set, name)) |v| {
+                    if (v.len == 0) @field(node.props, name) = null;
+                };
+            }
             if (op.children_insert) |c| try depths(a, self.tree.node_index.get(c.node.id).?, at + 1, &depth);
             if (op.replace) |r| try depths(a, self.tree.node_index.get(r.id).?, at, &depth);
         }
