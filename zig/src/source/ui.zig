@@ -55,6 +55,22 @@ pub const Event = union(enum) {
     action: []const u8,
 };
 
+/// An event as windows and pages send it. See `Host.read`. Lengths are in
+/// layout units, and what `a` and `b` are depends on the kind.
+pub const Message = struct {
+    kind: []const u8,
+    text: []const u8 = "",
+    x: f32 = 0,
+    y: f32 = 0,
+    /// Zero for what is under the point.
+    target: u32 = 0,
+    modifiers: u32 = 0,
+    a: u32 = 0,
+    b: u32 = 0,
+
+    pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture, inactive, action, frame };
+};
+
 const Entry = struct {
     id: u32,
     /// The last build that used it.
@@ -682,6 +698,69 @@ pub const Host = struct {
         self.opened.deinit(self.allocator);
         for (&self.arenas) |*a| a.deinit();
         self.viewer.deinit();
+    }
+
+    /// What a message means for the frame on screen.
+    pub fn read(self: *Host, m: Message) !Event {
+        const kind = std.meta.stringToEnum(Message.Kind, m.kind) orelse return error.UnknownEvent;
+        const core = &self.viewer.core;
+        const target: ?u32 = if (m.target != 0) m.target else null;
+        if (!std.math.isFinite(m.x) or !std.math.isFinite(m.y)) return error.InvalidPoint;
+        const selection: @import("../viewer/editor.zig").Selection = .{ .anchor = m.a, .caret = m.b };
+        const ev: interaction.Event = switch (kind) {
+            .layout, .gesture => return .none,
+            .frame => return .frame,
+            .scroll => return .{ .scroll = .{ m.x, m.y } },
+            .action => return .{ .action = m.text },
+            .adjust => return .{ .input = .{ .adjust = .{ .id = m.target, .value = m.x } } },
+            .down, .move, .up, .click => .{ .input = .{
+                .kind = switch (kind) {
+                    .down => .pointer_down,
+                    .up => .pointer_up,
+                    .click => .click,
+                    else => .pointer_move,
+                },
+                .target = target,
+                .x = m.x,
+                .y = m.y,
+                .buttons = if (kind == .down or (kind == .move and core.pressed_node != null)) 1 else 0,
+                .modifiers = m.modifiers,
+                .click_count = @max(1, m.a),
+                .pointer_type = switch (m.b) {
+                    1 => .touch,
+                    2 => .pen,
+                    else => .mouse,
+                },
+            } },
+            .focus, .blur => .{ .input = .{ .kind = if (kind == .focus) .focus else .blur, .target = target } },
+            .cancel => .cancel_pointer,
+            .inactive => .deactivate,
+            .key, .repeat, .release => .{ .input = .{
+                .kind = .key,
+                .key_name = m.text,
+                .modifiers = m.modifiers,
+                .phase = switch (kind) {
+                    .release => .release,
+                    .repeat => .repeat,
+                    else => .press,
+                },
+            } },
+            .blink => {
+                if (core.editor) |*ed| ed.caret_visible = m.a != 0;
+                return .none;
+            },
+            .preedit => .{ .preedit = .{ .value = m.text, .caret = if (m.a == std.math.maxInt(u32)) null else m.a } },
+            .text, .paste, .ime => .{ .text = .{ .value = m.text, .source = switch (kind) {
+                .ime => .ime,
+                .paste => .paste,
+                else => .keyboard,
+            } } },
+            .select => .{ .selection = selection },
+            .replace => .{ .replace = .{ .value = m.text, .selection = selection } },
+            .cut => .cut,
+        };
+        if (ev != .input and target != null and core.focus_node != target) return .none;
+        return .{ .input = ev };
     }
 
     /// Give an event to the frame on screen and get ready to build the next.

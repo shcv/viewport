@@ -670,69 +670,8 @@ export fn vp_ui_frame(app: *App, out: *Presentation) i32 {
     return 0;
 }
 
-const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture, inactive, action, frame };
-
 fn translate(app: *App, e: *const c.VpEvent) !vp.ui.Event {
-    const kind = std.meta.stringToEnum(Kind, try slice(e.kind)) orelse return error.UnknownEvent;
-    const text = try slice(e.text);
-    const core = &app.host.viewer.core;
-    const target: ?u32 = if (e.target != 0) e.target else null;
-    if (!std.math.isFinite(e.x) or !std.math.isFinite(e.y)) return error.InvalidPoint;
-    const selection: vp.editor.Selection = .{ .anchor = e.a, .caret = e.b };
-    const ev: vp.interaction.Event = switch (kind) {
-        .layout, .gesture => return .none,
-        .frame => return .frame,
-        .scroll => return .{ .scroll = .{ e.x, e.y } },
-        .action => return .{ .action = text },
-        .adjust => return .{ .input = .{ .adjust = .{ .id = e.target, .value = e.x } } },
-        .down, .move, .up, .click => .{ .input = .{
-            .kind = switch (kind) {
-                .down => .pointer_down,
-                .up => .pointer_up,
-                .click => .click,
-                else => .pointer_move,
-            },
-            .target = target,
-            .x = e.x,
-            .y = e.y,
-            .buttons = if (kind == .down or (kind == .move and core.pressed_node != null)) 1 else 0,
-            .modifiers = e.modifiers,
-            .click_count = @max(1, e.a),
-            .pointer_type = switch (e.b) {
-                1 => .touch,
-                2 => .pen,
-                else => .mouse,
-            },
-        } },
-        .focus, .blur => .{ .input = .{ .kind = if (kind == .focus) .focus else .blur, .target = target } },
-        .cancel => .cancel_pointer,
-        .inactive => .deactivate,
-        .key, .repeat, .release => .{ .input = .{
-            .kind = .key,
-            .key_name = text,
-            .modifiers = e.modifiers,
-            .phase = switch (kind) {
-                .release => .release,
-                .repeat => .repeat,
-                else => .press,
-            },
-        } },
-        .blink => {
-            if (core.editor) |*ed| ed.caret_visible = e.a != 0;
-            return .none;
-        },
-        .preedit => .{ .preedit = .{ .value = text, .caret = if (e.a == std.math.maxInt(u32)) null else e.a } },
-        .text, .paste, .ime => .{ .text = .{ .value = text, .source = switch (kind) {
-            .ime => .ime,
-            .paste => .paste,
-            else => .keyboard,
-        } } },
-        .select => .{ .selection = selection },
-        .replace => .{ .replace = .{ .value = text, .selection = selection } },
-        .cut => .cut,
-    };
-    if (ev != .input and target != null and core.focus_node != target) return .none;
-    return .{ .input = ev };
+    return app.host.read(.{ .kind = try slice(e.kind), .text = try slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b });
 }
 
 fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
@@ -1175,9 +1114,9 @@ export fn vp_form_finish(form: ?*forms.Form, wanted: u32) i32 {
     return @intFromBool((form orelse return 0).finish(wanted != 0));
 }
 
-export fn vp_confirm(app: *App, key: [*c]const u8, title: [*c]const u8, message: [*c]const u8, ok: [*c]const u8, cancel: [*c]const u8) i32 {
+export fn vp_confirm(app: *App, key: [*c]const u8, title: [*c]const u8, message: [*c]const u8, ok: [*c]const u8, other: [*c]const u8, cancel: [*c]const u8) i32 {
     const ui = build(app) orelse return 0;
-    return @intFromEnum(forms.confirm(ui, keyOf(key), .{ .title = str(ui, title), .message = str(ui, message), .ok = str(ui, ok), .cancel = str(ui, cancel) }));
+    return @intFromEnum(forms.confirm(ui, keyOf(key), .{ .title = str(ui, title), .message = str(ui, message), .ok = str(ui, ok), .other = str(ui, other), .cancel = str(ui, cancel) }));
 }
 
 export fn vp_tooltip(app: *App, id: u32, text: [*c]const u8) void {

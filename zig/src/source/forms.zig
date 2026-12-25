@@ -48,7 +48,7 @@ pub const Buttons = struct {
     cancel: []const u8 = "",
 };
 
-pub const Answer = enum(i32) { none, ok, cancel };
+pub const Answer = enum(i32) { none, ok, cancel, other };
 
 const State = struct {
     page: usize = 0,
@@ -284,6 +284,8 @@ pub const Question = struct {
     message: []const u8 = "",
     /// Say what happens, such as "Delete" or "Discard changes".
     ok: []const u8 = "OK",
+    /// A third answer, such as "Discard" beside "Save". Empty for none.
+    other: []const u8 = "",
     cancel: []const u8 = "Cancel",
 };
 
@@ -300,6 +302,7 @@ pub fn confirm(ui: *Ui, key: anytype, o: Question) Answer {
     _ = ui.begin(null, .box, .{ .direction = .row, .justify = .end, .gap = 8 });
     defer ui.end();
     if (w.button(ui, "cancel", .{ .label = o.cancel }) or ui.dismissed(node)) return .cancel;
+    if (o.other.len > 0 and w.button(ui, "other", .{ .label = o.other })) return .other;
     return if (w.button(ui, "ok", .{ .label = o.ok, .primary = true })) .ok else .none;
 }
 

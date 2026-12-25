@@ -445,13 +445,7 @@ each cell the focus, because it would be lost when the row scrolls away.
 Not done: columns that stay in place while the others scroll, moving columns, rows of different heights, copying cells,
 and rows inside rows. Text in a field is always on the left, also in a column of numbers.
 
-Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
-to say that two elements are the same thing, and waits for a screen that needs it.
-
-Limits: desktop windows do not know the user's reduced-motion setting, only browsers do. Sizes change at once unless the
-app uses `ui.animate`.
-
 **Not done, in order:**
 1. Primitives: right-click and images. Shortcuts inside components, dragging a scroll bar (they
    only show the position so far), and scrolling by touch on the desktop.
-4. A markup layer in the style of QML, producing the same calls.
+3. A markup layer in the style of QML, producing the same calls.

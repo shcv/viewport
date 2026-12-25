@@ -50,7 +50,7 @@ const App = struct {
         switch (form.done(.{ .cancel = "Cancel" })) {
             .ok => app.applied += 1,
             .cancel => app.cancelled = true,
-            .none => {},
+            .none, .other => {},
         }
     }
 

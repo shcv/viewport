@@ -443,7 +443,7 @@ void vp_area_end(VpArea *area);
  *
  * Say what is wrong with a field right after it, each time. The form shows it
  * once the user has left the field or wants to be done. */
-enum VpAnswer { VP_UNDECIDED, VP_OK, VP_CANCEL };
+enum VpAnswer { VP_UNDECIDED, VP_OK, VP_CANCEL, VP_OTHER };
 typedef struct VpForm VpForm; /* Until the end of the form. */
 VpForm *vp_form(VpUi *ui, const char *key);
 void vp_form_tabs(VpForm *form, const char *name, const char *const *labels, size_t count);
@@ -462,8 +462,9 @@ void vp_form_notice(VpForm *form, const char *message);
 int32_t vp_form_done(VpForm *form, const char *ok, const char *cancel);
 /* The end of a form with your own buttons. Nonzero once it is all right. */
 int32_t vp_form_finish(VpForm *form, uint32_t wanted);
-/* A small dialog to be sure of something. Build it until there is an answer. */
-int32_t vp_confirm(VpUi *ui, const char *key, const char *title, const char *message, const char *ok, const char *cancel);
+/* A small dialog to be sure of something. Build it until there is an answer.
+ * `other` is a third one, such as "Discard" beside "Save", or null. */
+int32_t vp_confirm(VpUi *ui, const char *key, const char *title, const char *message, const char *ok, const char *other, const char *cancel);
 
 /* A window over the page. What follows goes inside, until vp_close. Close it
  * when vp_dismissed says so. */
