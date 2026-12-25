@@ -445,7 +445,27 @@ each cell the focus, because it would be lost when the row scrolls away.
 Not done: columns that stay in place while the others scroll, moving columns, rows of different heights, copying cells,
 and rows inside rows. Text in a field is always on the left, also in a column of numbers.
 
+**Menus, shortcuts and scroll bars (2026-12-24).**
+
+- *A menu for what is under the pointer* comes from the right button, a long press, or the menu key (Shift+F10). It is
+  one event, `menu`, and `ui.menuAsked` gives it to the innermost element that asks, like scrolling. If no component
+  wants it, a browser shows its own menu. In a table it first selects the row, unless that is selected already.
+- *Shortcuts belong to the thing they do.* A button or a menu item has a `shortcut`, which shows beside it and works for
+  as long as it is built, also in a closed menu. `ui.shortcut` is the primitive. There is no list of shortcuts beside the
+  controls that could disagree with them. While a dialog is open, only its own work. A single letter does nothing while
+  the user is in a field. Controls come first, so an app cannot take Ctrl+Z from a field by accident.
+- *Scroll bars* can be dragged in every scroll area, without any code in components: a drag becomes an ordinary scroll
+  of that area. Pressing beside the bar goes to what is there, because the bar lies over the content.
+- *A finger scrolls* in desktop windows as it does in browsers. It does not keep moving after it is lifted.
+
+Not done: lines between items, menus inside menus, and showing Command instead of Ctrl on a Mac, where both work.
+
+Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
+to say that two elements are the same thing, and waits for a screen that needs it.
+
+Limits: desktop windows do not know the user's reduced-motion setting, only browsers do. Sizes change at once unless the
+app uses `ui.animate`.
+
 **Not done, in order:**
-1. Primitives: right-click and images. Shortcuts inside components, dragging a scroll bar (they
-   only show the position so far), and scrolling by touch on the desktop.
+1. Images.
 3. A markup layer in the style of QML, producing the same calls.

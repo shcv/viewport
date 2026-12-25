@@ -261,7 +261,7 @@ enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
 enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
 /* kind is one of layout, down, move, up, click, cancel, focus, blur,
  * key, repeat, release, text, paste, preedit, ime, select, replace, cut,
- * adjust, blink, scroll, gesture, inactive, frame (time has passed) or action
+ * adjust, blink, scroll, menu (a right click, with x and y), gesture, inactive, frame (time has passed) or action
  * (text is its name; only for vp_begin). Blur ends editing. Inactive
  * means the window lost the keyboard: focus, selection and undo stay. The host reports UTF-8 separately from key names.
  * a/b are anchor/caret in UTF-8 bytes for select/replace, click count
@@ -361,6 +361,10 @@ int32_t vp_adjusted(VpUi *ui, uint32_t id, float *value);
 /* A key that no control used, while the focus is on or inside this element.
  * The first to ask gets it. */
 int32_t vp_pressed(VpUi *ui, uint32_t id, const char *key);
+/* Keys such as "mod+shift+z" or "Delete" that nothing used, wherever the focus
+ * is. "mod" is Control, or Command on a Mac. The first to ask gets them, so ask
+ * for those of the whole window last. Not while a dialog is open over it. */
+int32_t vp_shortcut(VpUi *ui, const char *keys);
 void vp_focus(VpUi *ui, uint32_t id);
 int32_t vp_hovered(VpUi *ui, uint32_t id);
 /* The user pressed outside this layer, or Escape: stop building it. Ask after
@@ -389,8 +393,19 @@ size_t vp_tabs(VpUi *ui, const char *key, const char *name, const char *const *l
 double vp_number(VpUi *ui, const char *key, const char *name, double value, double min, double max, double step, uint32_t decimals);
 /* Returns the new choice, or selected. count means none is selected. */
 size_t vp_select(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected);
+typedef struct VpItem {
+    const char *label;
+    const char *shortcut; /* Keys that choose it, as for vp_shortcut, also while the menu is closed. Or null. */
+    const char *action;   /* Its name for agents, or null. */
+    uint32_t disabled;
+} VpItem;
 /* A button that opens a list of commands. Returns the one chosen, or count. */
-size_t vp_menu(VpUi *ui, const char *key, const char *label, const char *const *items, size_t count);
+size_t vp_menu(VpUi *ui, const char *key, const char *label, const VpItem *items, size_t count);
+/* A menu for what an element shows. The user asks for it with the right button,
+ * a long press or the menu key: send a "menu" event. Call this after building
+ * what is in the element, before vp_close. The shortcuts work while the focus
+ * is on it or inside it. Returns the one chosen, or count. */
+size_t vp_context_menu(VpUi *ui, uint32_t id, const char *name, const VpItem *items, size_t count);
 /* One of a few, all in view. */
 size_t vp_radio(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected, uint32_t disabled);
 /* `words` is the value for screen readers, such as "40%", or null. */
@@ -538,6 +553,8 @@ typedef struct VpTable {
     uint32_t down, multiple; /* Sorted from large to small; several rows can be selected. */
     size_t current;          /* Where the current row is now, if the app keeps track of it, or VP_NONE. */
     const char *empty;       /* What to show without rows, or null. */
+    const VpItem *menu;      /* What can be done with the selected rows, for a "menu" event, or null. */
+    size_t menu_count;
     uint32_t id;             /* Set by vp_table, with the ones below. */
     size_t first, end;
     const size_t *shown;     /* The columns to build in each row. */
@@ -550,6 +567,7 @@ typedef struct VpTableDone {
     uint32_t pick;         /* Rows first to last are now selected, and no others. */
     uint32_t toggle;       /* With pick: change these, and leave the others. */
     size_t first, last, at; /* `at` is the current row. */
+    size_t command;        /* The item chosen in the menu, or VP_NONE. */
     size_t open;           /* Enter or a double click where there is nothing to change, or VP_NONE. */
     size_t resized;        /* This column is now this wide, or VP_NONE. */
     float width;

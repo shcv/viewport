@@ -56,6 +56,7 @@ fn cursorAt(root: ?*const Node, x: f32, y: f32) ?types.Cursor {
     if (node.flags().pass_through) return null;
     const over = touches(node, box, x, y);
     if (!over and (node.node_type == .scroll or node.node_type == .canvas)) return null;
+    if (layout.scrollBarAt(node, x, y) != null) return .default;
     if (!disabled(node)) {
         var i = node.children.items.len;
         while (i > 0) {

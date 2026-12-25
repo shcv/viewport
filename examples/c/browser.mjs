@@ -85,6 +85,39 @@ try {
   for (let i = 0; i < 11; i++) await page.keyboard.press("Shift+Tab");
   assert.equal(await page.evaluate(() => document.activeElement.textContent), "Bar 1");
   assert.equal(await last.count(), 0);
+  // Its scroll bar can be dragged, and a right click opens a menu there.
+  const thumb = async (from, to) => {
+    const r = await list.boundingBox();
+    await page.mouse.move(r.x + r.width - 4, r.y + from);
+    await page.mouse.down();
+    await page.mouse.move(r.x + r.width - 4, r.y + to, { steps: 4 });
+    await page.mouse.up();
+  };
+  await thumb(10, 400);
+  await last.waitFor();
+  assert.equal(await last.getAttribute("aria-pressed"), "true");
+  await thumb((await list.boundingBox()).height - 10, -50);
+  await last.waitFor({ state: "detached" });
+  const third = list.getByRole("button", { name: "Bar 3" });
+  await third.click({ button: "right" });
+  const actions = next.getByRole("menu", { name: "Bar 3" });
+  assert.equal(await actions.getByRole("menuitem").count(), 2);
+  assert.equal(await actions.getByRole("menuitem").last().getAttribute("aria-description"), "Delete");
+  assert.equal(await third.getAttribute("aria-pressed"), "false");
+  await actions.getByRole("menuitem").first().click();
+  assert.equal(await slider(next).inputValue(), "3");
+  await third.focus();
+  await page.keyboard.press("Shift+F10");
+  await actions.waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Bar 3");
+  await page.keyboard.press("Delete");
+  assert.equal(await slider(next).inputValue(), "1");
+  await page.keyboard.press("Control+2");
+  assert.equal(await slider(next).inputValue(), "12");
+  // The browser keeps its own menu where the app has none.
+  const own = target => target.evaluate(el => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 30, clientY: 30 })));
+  assert(await own(title(first)));
   // A menu and a dialog, which fade. The host asks for frames until they rest.
   const more = first.getByRole("button", { name: "More" });
   const rest = () => page.waitForFunction(() => window.viewport.snapshot().wake == null);

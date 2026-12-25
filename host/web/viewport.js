@@ -382,6 +382,14 @@ export class ViewportHost {
       this.start = p;
       this.stage.style.cursor = this.drag === "orbit" ? "grabbing" : this.stage.style.cursor;
     });
+    // A right click, a long press or the menu key.
+    on(stage, "contextmenu", e => {
+      const el = e.target.closest("[data-vp-id]");
+      const keyboard = !e.clientX && !e.clientY;
+      if (this.pointers.size) send("cancel"); // It began as a press.
+      this.drag = null;
+      if (send("menu", keyboard && el ? { target: idOf(el) } : point(e))) e.preventDefault();
+    });
     on(stage, "pointermove", e => {
       const p = point(e);
       const prev = this.pointers.get(e.pointerId);

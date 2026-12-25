@@ -86,6 +86,9 @@ pub const Options = struct {
     multiple: bool = false,
     /// Shown when there are no rows.
     empty: []const u8 = "",
+    /// What can be done with the selected rows, for the right button and the
+    /// menu key. A row that is not selected becomes so first.
+    menu: []const widgets.Item = &.{},
 };
 
 /// The rows that the user selected.
@@ -104,6 +107,8 @@ pub const Done = struct {
     pick: ?Pick = null,
     /// Enter or a double click on this row, in a cell that has nothing to edit.
     open: ?usize = null,
+    /// The item chosen in `menu`, or by its shortcut.
+    command: ?usize = null,
     /// The user made this column as wide as this.
     resized: ?struct { column: usize, width: f32 } = null,
 };
@@ -328,6 +333,7 @@ pub const Table = struct {
         const w = &s.window;
         ui.end();
         if (t.order.len == 0) return .{};
+        if (t.o.menu.len > 0 and t.o.count > 0) t.did.command = t.menu();
         ui.end();
         t.fit();
         if (s.edit != null) t.follow();
@@ -361,6 +367,39 @@ pub const Table = struct {
         return t.did;
     }
 
+    fn menu(t: *Table) ?usize {
+        const ui = t.ui;
+        const s = t.s;
+        if (ui.input.menu) |*asked| if (std.mem.indexOfScalar(u32, asked.path, t.node.id) != null) {
+            const on: ?usize = for (t.body.children.items, t.first..) |child, i| {
+                if (std.mem.indexOfScalar(u32, asked.path, child.id) != null) break i;
+            } else null;
+            if (s.edit != null) {
+                // It is about the text in the cell, not the row.
+                ui.input.menu = null;
+            } else if (on) |i| {
+                s.row = i;
+                s.head = false;
+                t.under();
+                ui.focus(t.node);
+                if (!interaction.hasState(t.body.children.items[i - t.first], "selected")) t.move(i, false, false);
+            } else if (ui.focused(t.node) and !s.head) {
+                const spot = if (t.active) |a| ui.host.frame.?.bounds(a.id) else null;
+                if (spot) |r| asked.at = .{ r.x, r.y + r.height };
+            } else ui.input.menu = null;
+        };
+        return widgets.contextMenu(ui, t.node, t.o.name, t.o.menu);
+    }
+
+    /// Make the column under the pointer the current one.
+    fn under(t: *Table) void {
+        const p = t.ui.pointerIn(t.body) orelse return;
+        const x = p[0] + @as(f32, @floatCast(t.s.x));
+        for (t.order) |c| if (x >= t.starts[c]) {
+            t.s.column = c;
+        };
+    }
+
     /// Bring the focus into the cell that is being changed, and see when it leaves.
     fn follow(t: *Table) void {
         const ui = t.ui;
@@ -390,12 +429,7 @@ pub const Table = struct {
     fn click(t: *Table, index: usize) void {
         const ui = t.ui;
         const s = t.s;
-        if (ui.pointerIn(t.body)) |p| {
-            const x = p[0] + @as(f32, @floatCast(s.x));
-            for (t.order) |c| if (x >= t.starts[c]) {
-                s.column = c;
-            };
-        }
+        t.under();
         const held = ui.modifiers();
         const twice = ui.clicks() == 2;
         const same = s.row == index and !s.head;

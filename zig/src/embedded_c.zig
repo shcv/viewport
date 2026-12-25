@@ -679,7 +679,7 @@ fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
     return switch (try translate(app, e)) {
         .none, .frame => .{ .handled = std.mem.eql(u8, try slice(e.kind), "blink") },
         .input => |ev| try f.router(0).dispatch(ev),
-        .scroll => .{},
+        .scroll, .menu => .{},
         .action => error.UnknownEvent,
     };
 }
@@ -850,6 +850,11 @@ export fn vp_pressed(app: *App, id: u32, name: [*c]const u8) i32 {
     return @intFromBool(ui.pressed(node, keyOf(name) orelse return 0));
 }
 
+export fn vp_shortcut(app: *App, keys: [*c]const u8) i32 {
+    const ui = build(app) orelse return 0;
+    return @intFromBool(ui.shortcut(keyOf(keys) orelse return 0));
+}
+
 export fn vp_focus(app: *App, id: u32) void {
     const ui, const node = nodeOf(app, id) orelse return;
     ui.focus(node);
@@ -938,15 +943,29 @@ export fn vp_select(app: *App, key: [*c]const u8, name: [*c]const u8, labels: ?[
     return widgets.select(ui, keyOf(key), .{ .name = str(ui, name), .labels = strings(ui, labels, count), .selected = selected }) orelse selected;
 }
 
-export fn vp_menu(app: *App, key: [*c]const u8, label: [*c]const u8, items: ?[*]const [*c]const u8, count: usize) usize {
-    const ui = build(app) orelse return count;
-    const labels = strings(ui, items, count);
-    const list = ui.arena.alloc(widgets.Item, labels.len) catch |err| {
+fn menuItems(ui: *vp.ui.Ui, items: ?[*]const c.VpItem, count: usize) []const widgets.Item {
+    const from = items orelse return &.{};
+    const list = ui.arena.alloc(widgets.Item, count) catch |err| {
         ui.fail(err);
-        return count;
+        return &.{};
     };
-    for (list, labels) |*item, text| item.* = .{ .label = text };
-    return widgets.menu(ui, keyOf(key), .{ .label = str(ui, label) }, list) orelse count;
+    for (list, from[0..count]) |*item, given| item.* = .{
+        .label = str(ui, given.label),
+        .shortcut = if (given.shortcut != null) str(ui, given.shortcut) else null,
+        .action = if (given.action != null) str(ui, given.action) else null,
+        .disabled = given.disabled != 0,
+    };
+    return list;
+}
+
+export fn vp_menu(app: *App, key: [*c]const u8, label: [*c]const u8, items: ?[*]const c.VpItem, count: usize) usize {
+    const ui = build(app) orelse return count;
+    return widgets.menu(ui, keyOf(key), .{ .label = str(ui, label) }, menuItems(ui, items, count)) orelse count;
+}
+
+export fn vp_context_menu(app: *App, id: u32, name: [*c]const u8, items: ?[*]const c.VpItem, count: usize) usize {
+    const ui, const node = nodeOf(app, id) orelse return count;
+    return widgets.contextMenu(ui, node, str(ui, name), menuItems(ui, items, count)) orelse count;
 }
 
 export fn vp_dialog(app: *App, key: [*c]const u8, title: [*c]const u8, width: f32) u32 {
@@ -1169,6 +1188,7 @@ export fn vp_table(app: *App, key: [*c]const u8, out: *c.VpTable) void {
         .current = someOf(out.current),
         .multiple = out.multiple != 0,
         .empty = str(ui, out.empty),
+        .menu = menuItems(ui, out.menu, out.menu_count),
     });
     out.first = t.first;
     out.end = t.end;
@@ -1218,7 +1238,7 @@ export fn vp_cell_editing(table: *const c.VpTable, column: usize) i32 {
 }
 
 export fn vp_table_done(table: *const c.VpTable, out: *c.VpTableDone) void {
-    out.* = .{ .sort = NONE, .open = NONE, .resized = NONE };
+    out.* = .{ .sort = NONE, .command = NONE, .open = NONE, .resized = NONE };
     const did = (tableOf(table) orelse return).done();
     if (did.sort) |s| {
         out.sort = s.column;
@@ -1231,6 +1251,7 @@ export fn vp_table_done(table: *const c.VpTable, out: *c.VpTableDone) void {
         out.last = p.last;
         out.at = p.at;
     }
+    if (did.command) |i| out.command = i;
     if (did.open) |i| out.open = i;
     if (did.resized) |r| {
         out.resized = r.column;

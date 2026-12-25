@@ -129,11 +129,29 @@ pub const Button = struct {
     disabled: bool = false,
     action: ?[]const u8 = null,
     description: ?[]const u8 = null,
+    /// Keys that do the same, as in `Ui.shortcut`. They work for as long as the
+    /// button is built. Only `button` looks at them.
+    shortcut: ?[]const u8 = null,
 };
 
 /// Returns whether it was clicked.
 pub fn button(ui: *Ui, key: anytype, o: Button) bool {
-    return ui.clicked(buttonNode(ui, key, o));
+    const node = buttonNode(ui, key, o);
+    const keys = o.shortcut orelse return ui.clicked(node);
+    if (node.props.description == null) node.props.description = keysLabel(ui, keys);
+    return ui.clicked(node) or (!o.disabled and ui.shortcut(keys));
+}
+
+/// "mod+shift+z" as "Ctrl+Shift+Z", to show in menus and hints.
+pub fn keysLabel(ui: *Ui, keys: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var parts = std.mem.splitScalar(u8, keys, '+');
+    while (parts.next()) |part| {
+        const word = if (std.ascii.eqlIgnoreCase(part, "mod")) "Ctrl" else if (part.len == 0) "+" else part;
+        if (part.len == 0 and parts.next() == null) {} // "mod++"
+        out.print(ui.arena, "{s}{c}{s}", .{ if (out.items.len > 0) "+" else "", std.ascii.toUpper(word[0]), word[1..] }) catch |err| ui.fail(err);
+    }
+    return out.items;
 }
 
 /// The button itself, for components which change more of it.
@@ -463,6 +481,8 @@ pub const Item = struct {
     icon: ?types.Icon = null,
     disabled: bool = false,
     action: ?[]const u8 = null,
+    /// Keys that choose it, as in `Ui.shortcut`, also while the menu is closed.
+    shortcut: ?[]const u8 = null,
 };
 
 const Choices = struct {
@@ -471,6 +491,8 @@ const Choices = struct {
     /// The focus was sent to the list.
     entered: bool = false,
     offset: f64 = 0,
+    /// A point in the element to open from, instead of beside it.
+    from: ?[2]f32 = null,
 
     fn toggle(self: *Choices, at: usize) void {
         self.* = .{ .open = !self.open, .at = at };
@@ -516,8 +538,13 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
     defer ui.end();
     ui.extra(node).layer = ui.host.layers.floating;
     ui.extra(node).source = opener;
-    // At least as wide as what it opens from.
-    ui.extra(node).rules = ui.arena.dupe(types.SizeRule, &.{.{ .source = .{ .width_of = opener } }}) catch |err| none: {
+    if (s.from) |p| {
+        ui.extra(node).place.?.x = p[0];
+        ui.extra(node).place.?.y = p[1];
+        ui.extra(node).place.?.gap = 0;
+        ui.look(node).min_width = 160;
+    } else ui.extra(node).rules = // At least as wide as what it opens from.
+        ui.arena.dupe(types.SizeRule, &.{.{ .source = .{ .width_of = opener } }}) catch |err| none: {
         ui.fail(err);
         break :none null;
     };
@@ -556,6 +583,13 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
         option.props.tab_index = if (i == s.at) 0 else -1;
         if (item.icon) |kind| icon(ui, kind, 16, tint(.item_text), on);
         caption(ui, item.label, tint(.item_text), on);
+        if (item.shortcut) |keys| {
+            _ = ui.add(null, .box, .{ .flex = 1, .min_width = 12 });
+            const hint = ui.add(null, .text, .{ .color = tint(.item_text), .size = 12 });
+            hint.props.content = keysLabel(ui, keys);
+            hint.props.states = on;
+            option.props.description = hint.props.content;
+        }
         if (moved and i == s.at) ui.focus(option);
         if (ui.clicked(option)) chosen = i;
         inside = inside or ui.focused(option);
@@ -730,7 +764,32 @@ pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
     const s = ui.state("choices", Choices, .{});
     if (ui.clicked(node)) s.toggle(0);
     if (s.open) node.props.states = states(.{ .expanded = true, .selected = o.selected, .disabled = o.disabled });
-    return choices(ui, true, o.label, items, null, s);
+    if (choices(ui, true, o.label, items, null, s)) |i| return i;
+    return if (o.disabled) null else byKeys(ui, items);
+}
+
+fn byKeys(ui: *Ui, items: []const Item) ?usize {
+    for (items, 0..) |item, i| if (item.shortcut) |keys| if (!item.disabled and ui.shortcut(keys)) return i;
+    return null;
+}
+
+/// A menu for what an element shows, which the user asks for with the right
+/// button, a long press, or the menu key. Everything in it also needs another
+/// way, since many people never look for this one. Call it while the element
+/// is open, after its children. Returns the one chosen. The shortcuts work
+/// while the focus is on the element or inside it.
+///
+///     const row = ui.begin(wall.id, .box, .{ ... });
+///     defer ui.end();
+///     ...
+///     if (widgets.contextMenu(ui, row, "Wall", &.{ .{ .label = "Remove", .shortcut = "Delete" } })) |_| remove(wall);
+pub fn contextMenu(ui: *Ui, node: *const Node, name: []const u8, items: []const Item) ?usize {
+    ui.group("context menu");
+    defer ui.endGroup();
+    const s = ui.state("choices", Choices, .{});
+    if (ui.menuAsked(node)) |at| s.* = .{ .open = true, .from = at };
+    if (choices(ui, true, name, items, null, s)) |i| return i;
+    return if (std.mem.indexOfScalar(u32, ui.input.path, node.id) != null) byKeys(ui, items) else null;
 }
 
 /// Open a window over the page, which takes no input until this closes. Put
@@ -848,7 +907,7 @@ pub const Rows = struct {
     state: *State,
     look: *const types.Look,
 
-    const State = struct { window: Window = .{}, focus: ?u32 = null, inside: bool = false };
+    const State = struct { window: Window = .{}, focus: ?u32 = null, row: ?u32 = null };
 
     /// Open a row. Close it with `ui.end()`. The key is the item's own ID, so
     /// that the row keeps its focus and state when the order changes.
@@ -874,17 +933,17 @@ pub const Rows = struct {
         _ = ui.scrolled(self.node, &w.offset, w.limit());
 
         const focus = ui.host.viewer.core.focus_node;
-        if (focus != s.focus or s.inside) {
+        if (focus != s.focus or s.row != null) {
             const found: ?usize = if (focus) |id| for (self.node.children.items, self.first..) |child, i| {
                 if (holds(child, id)) break i;
             } else null else null;
             if (found) |i| {
                 if (focus != s.focus) w.reveal(@intCast(i));
-            } else if (s.inside and focus != null and focus == s.focus) {
+            } else if (s.row != null and focus != null and focus == s.focus and !ui.index.contains(s.row.?)) {
                 // Its row scrolled away. Stay in the list, for the keyboard.
                 ui.focus(self.node);
             }
-            s.inside = found != null;
+            s.row = if (found) |i| self.node.children.items[i - self.first].id else null;
             s.focus = focus;
         }
         if (w.offset != at) ui.refresh();

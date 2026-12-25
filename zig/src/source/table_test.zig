@@ -19,6 +19,8 @@ const App = struct {
     current: ?usize = null,
     follow: bool = false,
     multiple: bool = false,
+    menu: []const w.Item = &.{},
+    command: ?usize = null,
     opened: ?usize = null,
     columns: [5]table.Column = .{
         .{ .title = "Name", .width = .{ .flex = 1 }, .min = 100 },
@@ -33,7 +35,7 @@ const App = struct {
 
     fn build(app: *App, ui: *Ui) void {
         ui.look(ui.parent().?).height = .{ .number = app.height };
-        const g = table.begin(ui, "table", .{ .name = "Parts", .columns = &app.columns, .count = app.order.len, .row_height = 25, .sort = app.sort, .multiple = app.multiple, .current = if (app.follow) app.current else null, .empty = "Nothing here" });
+        const g = table.begin(ui, "table", .{ .name = "Parts", .columns = &app.columns, .count = app.order.len, .row_height = 25, .sort = app.sort, .multiple = app.multiple, .current = if (app.follow) app.current else null, .empty = "Nothing here", .menu = app.menu });
         app.built = g.end - g.first;
         for (g.first..g.end) |i| {
             const r = &app.rows[app.order[i]];
@@ -63,6 +65,7 @@ const App = struct {
         }
         const did = g.done();
         if (did.open) |i| app.opened = i;
+        if (did.command) |i| app.command = i;
         if (did.pick) |p| {
             if (!p.toggle) app.selected = @splat(false);
             for (p.first..p.last + 1) |i| {
@@ -111,6 +114,45 @@ const App = struct {
         try app.step(host, .{ .input = .{ .replace = .{ .value = text, .selection = .{ .anchor = 0, .caret = ed.current.text.len } } } });
     }
 };
+
+test "a table's menu is about the selected rows" {
+    var all: Test = try .init(20);
+    defer all.deinit();
+    const app = &all.app;
+    const host = &all.host;
+    app.multiple = true;
+    app.menu = &.{ .{ .label = "Copy", .shortcut = "mod+c" }, .{ .label = "Remove", .shortcut = "Delete" } };
+    try app.step(host, .none);
+    try app.step(host, .none);
+    const body = (try find(host, .grid, "Parts")).bounds;
+    const at = struct {
+        fn row(r: types.ComputedLayout, i: f32) [2]f32 {
+            return .{ r.x + 30, r.y + 32 + 25 * i + 12 };
+        }
+    }.row;
+    try app.press(host, at(body, 1)[0], at(body, 1)[1], 1, 0);
+    try app.press(host, at(body, 3)[0], at(body, 3)[1], 1, types.Modifiers.shift);
+    try t.expect(app.selected[1] and app.selected[2] and app.selected[3]);
+    // On one of them, all stay selected.
+    try app.step(host, .{ .menu = .{ .at = at(body, 2) } });
+    try t.expect(app.selected[1] and app.selected[2] and app.selected[3]);
+    _ = try find(host, .menuitem, "Copy");
+    try app.key(host, "ArrowDown");
+    try app.key(host, "Enter");
+    try t.expectEqual(1, app.command);
+    // On another, only that one.
+    try app.step(host, .{ .menu = .{ .at = at(body, 5) } });
+    try t.expect(!app.selected[2] and app.selected[5]);
+    try app.key(host, "Escape");
+    try app.keyWith(host, "c", types.Modifiers.control);
+    try t.expectEqual(0, app.command);
+    // With the menu key it opens under the current cell.
+    try app.keyWith(host, "Home", types.Modifiers.control);
+    try app.key(host, "ContextMenu");
+    const box = (try find(host, .menu, "Parts")).bounds;
+    const cell = (try active(host)).bounds;
+    try t.expectEqual(cell.y + cell.height, box.y);
+}
 
 fn items(host: *Host) ![]const semantics.Item {
     return (try host.frame.?.snapshot()).nodes;

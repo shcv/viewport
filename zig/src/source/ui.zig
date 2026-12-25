@@ -51,6 +51,9 @@ pub const Event = union(enum) {
     input: interaction.Event,
     /// Move the scroll area under the pointer by this much, x then y.
     scroll: [2]f32,
+    /// The user asks for a menu about what is at this point, or about an
+    /// element. See `Ui.menuAsked`.
+    menu: struct { at: [2]f32, target: ?u32 = null },
     /// Run a control by its action name, for a menu, shortcut or agent.
     action: []const u8,
 };
@@ -68,7 +71,7 @@ pub const Message = struct {
     a: u32 = 0,
     b: u32 = 0,
 
-    pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, gesture, inactive, action, frame };
+    pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, gesture, inactive, action, frame };
 };
 
 const Entry = struct {
@@ -97,6 +100,8 @@ const Input = struct {
     scroll: [2]f32 = .{ 0, 0 },
     /// Everything under the pointer, for `scrolled`.
     under: []const u32 = &.{},
+    /// Where the user asks for a menu, and what is there.
+    menu: ?struct { at: [2]f32, path: []const u32 } = null,
     /// What the pointer drags, and how far it has moved since it was pressed.
     drag: ?struct { id: u32, by: [2]f32 } = null,
     /// Layers that the pointer was pressed away from.
@@ -290,6 +295,52 @@ pub const Ui = struct {
         if (!std.ascii.eqlIgnoreCase(name_now, name) or std.mem.indexOfScalar(u32, ui.input.path, node.id) == null) return false;
         ui.input.key = null;
         return ui.take(true);
+    }
+
+    /// A combination of keys that no control used, such as "mod+shift+z" or
+    /// "Delete". "mod" is Control, or Command on a Mac. The focus can be
+    /// anywhere, but while a dialog is open only what is in it gets any. The
+    /// first to ask gets it, so ask for those of the whole window last. Keys
+    /// that type something do nothing while the user is in a field.
+    pub fn shortcut(ui: *Ui, keys: []const u8) bool {
+        const now = ui.input.key orelse return false;
+        const M = types.Modifiers;
+        const held = ui.input.modifiers;
+        var mod = false;
+        var shift = false;
+        var alt = false;
+        var rest = keys;
+        while (std.mem.indexOfScalar(u8, rest[0..@max(rest.len, 1) - 1], '+')) |i| {
+            const part = rest[0..i];
+            if (std.ascii.eqlIgnoreCase(part, "mod")) mod = true else if (std.ascii.eqlIgnoreCase(part, "shift")) shift = true else if (std.ascii.eqlIgnoreCase(part, "alt")) alt = true else {
+                ui.fail(error.InvalidShortcut);
+                return false;
+            }
+            rest = rest[i + 1 ..];
+        }
+        if (!std.ascii.eqlIgnoreCase(now, rest)) return false;
+        // Shift is how some keyboards make "?" at all.
+        const sign = rest.len == 1 and !std.ascii.isAlphanumeric(rest[0]) and rest[0] != ' ';
+        if (mod != (held & (M.control | M.meta) != 0) or alt != (held & M.alt != 0) or (!sign and shift != (held & M.shift != 0))) return false;
+        if (!mod and !alt and rest.len == 1 and ui.host.viewer.core.editor != null) return false;
+        if (ui.host.frame.?.scope) |id| for (ui.levels[0..@min(ui.depth, MAX_DEPTH)]) |level| {
+            if (level.node.id == id) break;
+        } else return false;
+        ui.input.key = null;
+        return ui.take(true);
+    }
+
+    /// The user asked for a menu here or on something inside: with the right
+    /// button, a long press, or the menu key. Returns where to open it, from
+    /// the top left of this element. The first to ask gets it, so ask after
+    /// building the children. `widgets.contextMenu` does the rest.
+    pub fn menuAsked(ui: *Ui, node: *const Node) ?[2]f32 {
+        const menu = ui.input.menu orelse return null;
+        if (std.mem.indexOfScalar(u32, menu.path, node.id) == null) return null;
+        const r = ui.host.frame.?.bounds(node.id) orelse return null;
+        ui.input.menu = null;
+        _ = ui.take(true);
+        return .{ menu.at[0] - r.x, menu.at[1] - r.y };
     }
 
     /// The modifier keys held during this event. See `types.Modifiers`.
@@ -658,6 +709,8 @@ pub const Host = struct {
     /// Where the pointer was pressed, and on what.
     grabbed: struct { id: ?u32 = null, at: [2]f32 = .{ 0, 0 } } = .{},
     clicks: u32 = 0,
+    /// The scroll bar being dragged, and where on it.
+    bar: ?struct { id: u32, axis: u1, grip: f32 } = null,
     /// The layers that a dialog, a menu and so on belong in.
     layers: Layers = .{},
     /// See `Ui.opener`.
@@ -711,6 +764,7 @@ pub const Host = struct {
             .layout, .gesture => return .none,
             .frame => return .frame,
             .scroll => return .{ .scroll = .{ m.x, m.y } },
+            .menu => return .{ .menu = .{ .at = .{ m.x, m.y }, .target = target } },
             .action => return .{ .action = m.text },
             .adjust => return .{ .input = .{ .adjust = .{ .id = m.target, .value = m.x } } },
             .down, .move, .up, .click => .{ .input = .{
@@ -792,6 +846,26 @@ pub const Host = struct {
                 if (f.router(0).layerAt(x, y)) |i| try beneath(f.arena, f.layers.items[i].root, x, y, &under);
                 in.under = under.items;
             },
+            .menu => |m| {
+                const router = f.router(0);
+                var at = m.at;
+                var path: std.ArrayList(u32) = .empty;
+                const layer = if (m.target) |id| router.layerOf(id) else router.layerAt(at[0], at[1]);
+                if (m.target) |id| {
+                    if (f.bounds(id)) |r| at = .{ r.x, r.y + r.height };
+                    try around(f.arena, f, id, &path);
+                } else {
+                    self.pointer = at;
+                    if (layer) |i| try beneath(f.arena, f.layers.items[i].root, at[0], at[1], &path);
+                }
+                try self.leave(f, layer, if (m.target == null) at else null, &in);
+                core.cancelPress();
+                // Like a press, it goes to a control under it.
+                if (if (m.target) |id| f.tree.node_index.get(id) else router.hit(at[0], at[1])) |n| {
+                    if (!n.flags().preserve_focus) try router.focus(n.id, false);
+                }
+                in.menu = .{ .at = at, .path = path.items };
+            },
             .action => |name| {
                 const router = f.router(0);
                 var i = f.layers.items.len;
@@ -811,12 +885,19 @@ pub const Host = struct {
                 };
                 const router = f.router(0);
                 in.top = router.top(self.closers);
-                if (self.closers.len > 0 and e == .input and (e.input.kind == .pointer_down or e.input.kind == .click)) {
+                if (e == .input and (e.input.kind == .pointer_down or e.input.kind == .click)) {
                     const point: ?[2]f32 = if (e.input.target == null) .{ e.input.x orelse -1, e.input.y orelse -1 } else null;
                     const at = if (point) |p| router.layerAt(p[0], p[1]) else router.layerOf(e.input.target.?);
-                    var ids: std.ArrayList(u32) = .empty;
-                    for (f.layers.items, 0..) |layer, i| if (router.away(i, at, point)) try ids.append(f.arena, layer.root.id);
-                    in.away = ids.items;
+                    try self.leave(f, at, point, &in);
+                    if (e.input.kind == .pointer_down and e.input.pointer_type != .touch and point != null) if (at) |i| {
+                        self.bar = barUnder(f.layers.items[i].root, point.?);
+                    };
+                }
+                if (self.bar != null) {
+                    self.dragBar(f, e, &in);
+                    in.result.handled = true;
+                    self.handled = true;
+                    return in;
                 }
                 const held = core.pressed_node;
                 in.result = try router.dispatch(e);
@@ -838,10 +919,16 @@ pub const Host = struct {
                     var path: std.ArrayList(u32) = .empty;
                     if (core.focus_node) |id| try around(f.arena, f, id, &path);
                     in.path = path.items;
+                    const shift = core.modifiers & types.Modifiers.shift != 0;
+                    if (std.ascii.eqlIgnoreCase(in.key.?, "ContextMenu") or (shift and std.ascii.eqlIgnoreCase(in.key.?, "F10"))) {
+                        if (core.focus_node) |id| if (f.bounds(id)) |r| {
+                            in.menu = .{ .at = .{ r.x, r.y + r.height }, .path = in.path };
+                        };
+                    }
                 }
             },
         }
-        const began = event == .action or (event == .input and event.input == .input and switch (event.input.input.kind) {
+        const began = event == .action or event == .menu or (event == .input and event.input == .input and switch (event.input.input.kind) {
             .pointer_down, .click => true,
             .key => event.input.input.phase != .release,
             else => false,
@@ -851,6 +938,31 @@ pub const Host = struct {
         if (in.result.edited) |id| in.value = f.tree.node_index.get(id).?.props.value orelse "";
         self.handled = in.result.handled;
         return in;
+    }
+
+    /// Which layers the user pressed away from.
+    fn leave(self: *const Host, f: *embedded.Frame, at: ?usize, point: ?[2]f32, in: *Input) !void {
+        if (self.closers.len == 0) return;
+        const router = f.router(0);
+        in.top = router.top(self.closers);
+        var ids: std.ArrayList(u32) = .empty;
+        for (f.layers.items, 0..) |layer, i| if (router.away(i, at, point)) try ids.append(f.arena, layer.root.id);
+        in.away = ids.items;
+    }
+
+    fn dragBar(self: *Host, f: *embedded.Frame, e: interaction.Event, in: *Input) void {
+        const bar = self.bar.?;
+        const kind = if (e == .input) e.input.kind else {
+            if (e == .cancel_pointer or e == .deactivate) self.bar = null;
+            return;
+        };
+        if (kind == .pointer_up) self.bar = null;
+        if (kind != .pointer_move and kind != .pointer_up) return;
+        const node = f.tree.node_index.get(bar.id) orelse return;
+        const r = node.computed_layout orelse return;
+        const to = if (bar.axis == 0) self.pointer[1] - r.y else self.pointer[0] - r.x;
+        in.scroll[1 - @as(usize, bar.axis)] = @floatCast(layout.scrollFor(node, bar.axis, to - bar.grip));
+        in.under = f.arena.dupe(u32, &.{bar.id}) catch &.{};
     }
 
     /// `id`, or what the menus around it opened from.
@@ -1055,6 +1167,26 @@ fn named(maybe: ?*Node, name: []const u8) ?*Node {
     if (interaction.disabled(node)) return null;
     if (node.props.action) |a| if (node.props.interactive == .clickable and std.mem.eql(u8, a, name)) return node;
     for (node.children.items) |child| if (named(child, name)) |n| return n;
+    return null;
+}
+
+/// The scroll bar at a point. One around another is drawn over it.
+fn barUnder(maybe: ?*Node, at: [2]f32) @FieldType(Host, "bar") {
+    const node = maybe orelse return null;
+    if (node.node_type == .scroll) {
+        const r = node.computed_layout orelse return null;
+        if (at[0] < r.x or at[1] < r.y or at[0] >= r.x + r.width or at[1] >= r.y + r.height) return null;
+        if (layout.scrollBarAt(node, at[0], at[1])) |axis| {
+            const b = layout.scrollBars(node)[axis].?;
+            return .{ .id = node.id, .axis = axis, .grip = if (axis == 0) at[1] - b.y else at[0] - b.x };
+        }
+    }
+    if (interaction.disabled(node)) return null;
+    var i = node.children.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (barUnder(node.children.items[i], at)) |bar| return bar;
+    }
     return null;
 }
 

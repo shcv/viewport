@@ -421,3 +421,152 @@ test "merged properties reach their part and leave the others" {
     defer plain.deinit();
     try t.expectEqual(&types.no_look, plain.look);
 }
+
+const Reach = struct {
+    offset: f64 = 0,
+    saved: u32 = 0,
+    letters: u32 = 0,
+    removed: u32 = 0,
+    asked: ?usize = null,
+    boxed: u32 = 0,
+    open: bool = false,
+    title: []const u8 = "",
+    area: u32 = 0,
+    card: u32 = 0,
+    field: u32 = 0,
+
+    const items = [_]w.Item{ .{ .label = "Rename" }, .{ .label = "Remove", .shortcut = "Delete" } };
+
+    fn build(self: *Reach, ui: *Ui) void {
+        self.field = w.fieldNode(ui, "title", .{ .name = "Title", .value = self.title }).id;
+        const area = ui.begin("area", .scroll, .{ .height = .{ .number = 200 } });
+        self.area = area.id;
+        area.props.scroll_top = @floatCast(self.offset);
+        ui.look(ui.add(null, .box, .{})).height = .{ .number = 1000 };
+        ui.end();
+        if (ui.scrolled(area, &self.offset, 800)) area.props.scroll_top = @floatCast(self.offset);
+        {
+            const card = ui.begin("card", .box, .{ .height = .{ .number = 60 } });
+            defer ui.end();
+            self.card = card.id;
+            if (w.button(ui, "inner", .{ .label = "Inner" })) self.boxed += 1;
+            if (w.contextMenu(ui, card, "Card", &items)) |i| {
+                self.asked = i;
+                if (i == 1) self.removed += 1;
+            }
+        }
+        if (self.open) {
+            const box = w.dialog(ui, "box", "Box", 200);
+            defer ui.end();
+            _ = w.button(ui, "ok", .{ .label = "OK" });
+            if (ui.shortcut("mod+b")) self.boxed += 1;
+            if (ui.dismissed(box)) self.open = false;
+        }
+        if (w.button(ui, "save", .{ .label = "Save", .shortcut = "mod+s" })) self.saved += 1;
+        if (ui.shortcut("n")) self.letters += 1;
+        if (ui.shortcut("?")) self.letters += 10;
+    }
+
+    fn step(self: *Reach, host: *Host, event: ui_mod.Event) !void {
+        try host.begin(.{ .width = 300, .height = 500 }, event);
+        while (try host.next()) |ui| self.build(ui);
+        _ = try host.finish();
+    }
+
+    fn pointer(self: *Reach, host: *Host, kind: types.InputKind, x: f32, y: f32) !void {
+        try self.step(host, .{ .input = .{ .input = .{ .kind = kind, .x = x, .y = y } } });
+    }
+
+    fn key(self: *Reach, host: *Host, name: []const u8, modifiers: u32) !void {
+        try self.step(host, .{ .input = .{ .input = .{ .kind = .key, .key_name = name, .phase = .press, .modifiers = modifiers } } });
+    }
+};
+
+test "a scroll bar can be dragged, and keeps its grip" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Reach = .{};
+    try app.step(&host, .none);
+    const r = host.frame.?.bounds(app.area).?;
+    const x = r.x + r.width - 4;
+    try app.pointer(&host, .pointer_down, x, r.y + 12);
+    try t.expect(host.handled);
+    try t.expectEqual(0, app.offset);
+    try app.pointer(&host, .pointer_move, x - 100, r.y + 12 + 78);
+    try t.expectApproxEqAbs(@as(f64, 400), app.offset, 8);
+    try app.pointer(&host, .pointer_move, x, r.y + 900);
+    try t.expectEqual(800, app.offset);
+    try app.pointer(&host, .pointer_move, x, r.y - 900);
+    try t.expectEqual(0, app.offset);
+    try app.pointer(&host, .pointer_up, x, r.y + 12);
+    try app.pointer(&host, .pointer_move, x, r.y + 90);
+    try t.expectEqual(0, app.offset);
+    // Beside it, a press is an ordinary one.
+    try app.pointer(&host, .pointer_down, r.x + 20, r.y + 12);
+    try t.expect(host.bar == null);
+}
+
+test "a menu opens where the user asks for it" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Reach = .{};
+    try app.step(&host, .none);
+    const r = host.frame.?.bounds(app.card).?;
+    try app.step(&host, .{ .menu = .{ .at = .{ r.x + 50, r.y + 20 } } });
+    try t.expect(host.handled);
+    const menu = semantics.find((try host.frame.?.snapshot()).nodes, .menu, "Card").?;
+    try t.expectEqual([2]f32{ r.x + 50, r.y + 20 }, [2]f32{ menu.bounds.x, menu.bounds.y });
+    try app.key(&host, "ArrowDown", 0);
+    try app.key(&host, "Enter", 0);
+    try t.expectEqual(1, app.asked);
+    try t.expectEqual(1, app.removed);
+    try t.expectEqual(1, host.frame.?.layers.items.len);
+    // Nobody has a menu for this.
+    try app.step(&host, .{ .menu = .{ .at = .{ 5, 100 } } });
+    try t.expect(!host.handled);
+    // By keyboard, and its shortcut without opening it.
+    const inner = semantics.find((try host.frame.?.snapshot()).nodes, .button, "Inner").?;
+    try app.step(&host, .{ .input = .{ .input = .{ .kind = .focus, .target = inner.id } } });
+    try app.key(&host, "Delete", 0);
+    try t.expectEqual(2, app.removed);
+    try app.key(&host, "F10", types.Modifiers.shift);
+    try t.expectEqual(2, host.frame.?.layers.items.len);
+    try app.key(&host, "Escape", 0);
+    try t.expectEqual(1, host.frame.?.layers.items.len);
+    try t.expectEqual(inner.id, host.viewer.core.focus_node);
+}
+
+test "shortcuts know about fields and dialogs" {
+    const M = types.Modifiers;
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Reach = .{};
+    try app.step(&host, .none);
+    try app.key(&host, "s", M.control);
+    try app.key(&host, "S", M.meta);
+    try t.expectEqual(2, app.saved);
+    try app.key(&host, "s", M.control | M.shift);
+    try app.key(&host, "s", 0);
+    try t.expectEqual(2, app.saved);
+    try app.key(&host, "n", 0);
+    try app.key(&host, "?", M.shift);
+    try t.expectEqual(11, app.letters);
+    // Letters are text in a field. Others still work there.
+    try app.step(&host, .{ .input = .{ .input = .{ .kind = .focus, .target = app.field } } });
+    try app.key(&host, "n", 0);
+    try app.key(&host, "s", M.control);
+    try t.expectEqual(11, app.letters);
+    try t.expectEqual(3, app.saved);
+    // A dialog keeps the page's from working.
+    app.open = true;
+    try app.step(&host, .none);
+    try app.key(&host, "s", M.control);
+    try app.key(&host, "b", M.control);
+    try t.expectEqual(3, app.saved);
+    try t.expectEqual(1, app.boxed);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    host.ui.arena = arena.allocator();
+    try t.expectEqualStrings("Ctrl+Shift+Z", w.keysLabel(&host.ui, "mod+shift+z"));
+    try t.expectEqualStrings("Ctrl++", w.keysLabel(&host.ui, "mod++"));
+}

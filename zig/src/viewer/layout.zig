@@ -309,6 +309,30 @@ pub fn scrollBars(node: *const RenderNode) [2]?ComputedLayout {
     return out;
 }
 
+/// Which scroll bar of an area a point is on, with a little room around it so
+/// that it is easy to hit: 0 for the one that goes down, 1 for across.
+pub fn scrollBarAt(node: *const RenderNode, x: f32, y: f32) ?u1 {
+    const r = node.computed_layout orelse return null;
+    if (x < r.x or y < r.y or x >= r.x + r.width or y >= r.y + r.height) return null;
+    const bars = scrollBars(node);
+    if (bars[0]) |b| if (x >= b.x - 4 and y >= b.y and y < b.y + b.height) return 0;
+    if (bars[1]) |b| if (y >= b.y - 4 and x >= b.x and x < b.x + b.width) return 1;
+    return null;
+}
+
+/// How far to scroll so that the bar begins at `start`, from the area's edge.
+pub fn scrollFor(node: *const RenderNode, axis: u1, start: f32) f64 {
+    const r = node.computed_layout orelse return 0;
+    const bar = scrollBars(node)[axis] orelse return 0;
+    const extent = node.extra.extent orelse types.Extent{};
+    const shown, const length, const at = if (axis == 0)
+        .{ r.height, bar.height, @as(f64, extent.y) + (node.props.scroll_top orelse 0) }
+    else
+        .{ r.width, bar.width, @as(f64, extent.x) + (node.props.scroll_left orelse 0) };
+    const part = std.math.clamp((start - 2) / @max(1, shown - 4 - length), 0, 1);
+    return @as(f64, part) * (contentSize(node)[1 - @as(usize, axis)] - shown) - at;
+}
+
 fn thumb(shown: f32, full: f32, at: f32) ?[2]f32 {
     // Rounding alone can make content a unit larger.
     if (!(full > shown + 1) or shown < 24) return null;

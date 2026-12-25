@@ -79,7 +79,7 @@ static const char *build(Panel *app) {
         app->selected = 0;
     }
     vp_tooltip(ui, app->reset, "Back to three bars");
-    static const char *const more[] = { "Fewest bars", "Most bars", "About" };
+    static const VpItem more[] = { { .label = "Fewest bars", .shortcut = "mod+1" }, { .label = "Most bars", .shortcut = "mod+2" }, { .label = "About" } };
     switch (vp_menu(ui, "more", "More", more, COUNT(more))) {
         case 0: app->bars = 1; break;
         case 1: app->bars = 12; break;
@@ -107,10 +107,15 @@ static const char *build(Panel *app) {
     VpList list = { .name = "Bars", .count = (size_t)app->bars, .row_height = 36 };
     vp_list(ui, "list", &list);
     for (size_t i = list.first; i < list.end; ++i) {
-        vp_list_row(ui, &list, i, i);
+        static const VpItem about_bar[] = { { .label = "End with this bar" }, { .label = "Remove all others", .shortcut = "Delete" } };
+        uint32_t row = vp_list_row(ui, &list, i, i);
         if (vp_clicked(ui, vp_add(ui, "pick", &(VpNode){ .kind = VP_BUTTON, .label = names[i], .flex = 1,
                 .flags = VP_TOGGLE | (app->selected == (int)i + 1 ? VP_SELECTED : 0) })))
             app->selected = app->selected == (int)i + 1 ? 0 : (int)i + 1;
+        switch (vp_context_menu(ui, row, names[i], about_bar, COUNT(about_bar))) {
+            case 0: app->bars = (int)i + 1; break;
+            case 1: app->bars = 1; break;
+        }
         vp_close(ui);
     }
     vp_list_close(ui, &list);

@@ -82,6 +82,17 @@ impl Snapshot {
         self.nodes.iter().find(|n| n.id == id)
     }
 
+    /// Whether a finger has moved far enough to scroll. Sideways only over a
+    /// table, and not when it began on something to drag.
+    fn swiped(&self, from: Point, to: Point) -> bool {
+        let (dx, dy) = ((to.x - from.x).abs(), (to.y - from.y).abs());
+        let under = |roles: &[&str]| self.nodes.iter().any(|n| {
+            let b = n.bounds;
+            roles.contains(&n.role.as_str()) && from.x >= b.x && from.x < b.x + b.width && from.y >= b.y && from.y < b.y + b.height
+        });
+        (dy > 8. && dy > dx) || (dx > 8. && under(&["grid"]) && !under(&["slider", "separator", "textbox"]))
+    }
+
     fn selected(&self) -> Option<&str> {
         let s = self.selection?;
         let item = self.item(self.focus?).filter(|n| !n.secret)?;
@@ -102,6 +113,8 @@ struct State {
 }
 
 const BLINK: Duration = Duration::from_millis(530);
+/// How long a finger rests on something to ask for its menu.
+const HOLD: Duration = Duration::from_millis(500);
 const SHIFT: u32 = 1;
 const CTRL: u32 = 2;
 const ALT: u32 = 4;
@@ -122,6 +135,7 @@ struct Surface<A> {
     caret_on: bool,
     blink: Option<Instant>,
     wake: Option<Instant>,
+    hold: Option<Instant>,
     ime: bool,
     scale: f64,
 }
@@ -262,6 +276,9 @@ impl<A: Application> Surface<A> {
             MouseInput { button: MouseButton::Left, state, .. } if self.touch.empty() => {
                 self.pointer(if state.is_pressed() { "down" } else { "up" }, self.mouse, false)?;
             }
+            MouseInput { button: MouseButton::Right, state: ElementState::Pressed, .. } if self.touch.empty() => {
+                self.send(Event { x: self.mouse.x, y: self.mouse.y, modifiers: self.modifiers, ..Event::new("menu") })?;
+            }
             MouseWheel { delta, .. } => {
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-x * 30., -y * 30.),
@@ -281,8 +298,16 @@ impl<A: Application> Surface<A> {
                         let b = n.bounds;
                         (n.surface || n.raised) && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
                     }).is_some_and(|n| n.surface);
-                match self.touch.update(t.id, t.phase, p, surface) {
+                let swiped = self.touch.start().is_some_and(|from| self.state.ui.swiped(from, p));
+                let step = self.touch.update(t.id, t.phase, p, surface, swiped);
+                let resting = self.touch.start().is_some_and(|from| (p.x - from.x).hypot(p.y - from.y) < 8.);
+                self.hold = if t.phase == TouchPhase::Started { Some(Instant::now() + HOLD) } else { self.hold }.filter(|_| resting);
+                match step {
                     contacts::Step::Pointer(kind) => self.pointer(kind, p, true)?,
+                    contacts::Step::Scroll { x, y, first } => {
+                        if first { self.send(Event::new("cancel"))?; }
+                        self.send(Event { x, y, ..Event::new("scroll") })?;
+                    }
                     contacts::Step::Transform(event) => { self.send(event)?; }
                     contacts::Step::Ignore => {}
                 }
@@ -351,7 +376,7 @@ where
             let mut s = Surface {
                 app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
                 mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
-                focused: false, caret_on: true, blink: None, wake: None, ime: false,
+                focused: false, caret_on: true, blink: None, wake: None, hold: None, ime: false,
             };
             s.publish()?;
             s.window.set_visible(true);
@@ -434,7 +459,19 @@ where
                 return;
             }
         }
-        let next = [s.blink, s.wake].into_iter().flatten().min();
+        if s.hold.is_some_and(|t| t <= Instant::now()) {
+            s.hold = None;
+            if let Some(at) = s.touch.start() {
+                let result = s.send(Event { x: at.x, y: at.y, ..Event::new("menu") });
+                if let Ok(true) = result { s.touch.take(); }
+                if let Err(e) = result {
+                    self.error = Some(e);
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+        let next = [s.blink, s.wake, s.hold].into_iter().flatten().min();
         event_loop.set_control_flow(next.map(ControlFlow::WaitUntil).unwrap_or(ControlFlow::Wait));
     }
 }

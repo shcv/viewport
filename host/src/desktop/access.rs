@@ -14,7 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) struct Item {
     pub id: u32,
     parent: Option<u32>,
-    role: String,
+    pub(super) role: String,
     name: String,
     description: Option<String>,
     pub value: Option<String>,
