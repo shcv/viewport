@@ -117,6 +117,8 @@ Tier 2:  stdout ──[text projection]──→ (available for pipes/capture)
 
 ### 3.2 Structured Data Pipelines
 
+*Superseded by §9.1 (2026-12-24): data goes directly from program to program, not through the viewer.*
+
 When a Viewport-aware shell manages a pipeline, it routes structured data between programs:
 
 ```
@@ -315,12 +317,20 @@ behavior. Anything that works in one viewer works in all of them.
 
 ### 9.1 Shell
 
-A Viewport-aware shell (nushell-inspired) needs to:
+*Direction since 2026-12-24.* Commands are now mostly run by agents, and people read what happened. So the first user of
+these ideas is an agent harness, not a person at a prompt, and compatibility with a harness is enough to be useful. This
+replaces the earlier plan of a nushell-like shell with a fallback for dumb terminals.
 
-1. Route structured data channels between pipeline stages.
-2. Manage socket connections for child processes.
-3. Use the rich protocol for its own UI.
-4. Fall back gracefully in a dumb terminal.
+- **One output, three readers.** A command gives typed results. The person sees a live view (a table to sort, a
+  diff to open), the agent gets compact text with a limit on its size, and other programs get the data. All come from the
+  same output, so what the person sees is what the agent was told.
+- **No new shell language at first.** A harness runs programs and existing shells. Ordinary output still works, as text.
+- **Typed data goes directly between programs**, not through the viewer. A viewer in the middle would add a copy, make
+  every pipeline depend on a window, and has nothing to add.
+- **Full-screen programs** run in an existing terminal library inside an element. Imitating a terminal is no goal.
+
+Open: how a program offers typed results to a harness that does not know Viewport, what the compact text leaves out and
+how an agent asks for the rest, and how a person steps in while a command runs.
 
 ### 9.2 Compatibility Layers
 

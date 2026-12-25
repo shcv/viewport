@@ -823,6 +823,12 @@ is the built-in font. See `app-framework.md` §10.
 
 ---
 
+### Shell: for agent harnesses first (adopted 2026-12-24)
+
+Agents now run most commands, so compatibility with an agent harness is enough to be useful, and terminals need not be
+imitated. Details and open questions are in `architecture.md` §9.1. Rejected: a new shell language as the first step,
+and sending piped data through the viewer.
+
 ## Resolved Decisions (from design evaluation)
 
 These were open questions that have been resolved through prototyping and discussion.
