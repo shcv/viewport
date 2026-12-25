@@ -118,7 +118,7 @@ pub const View = struct {
         const rect = node.computed_layout orelse Rect{};
         const ins = layout.inputInsets(node);
         const opts = layout.baseOptions(stack, node);
-        const multiline = node.props.multiline orelse false;
+        const multiline = node.flags().multiline;
         const value = if (editor) |ed| ed.display().text else node.props.value orelse "";
         const line_height = if (stack) |s| s.measureLine("", opts).line_height else layout.LINE_HEIGHT * layout.scaleFor(opts.size);
         const y = rect.y + if (stack == null or multiline) layout.inputTextTop(node) else @round((rect.height - line_height) / 2);
@@ -128,7 +128,7 @@ pub const View = struct {
         var start: usize = 0;
         while (parts.next()) |part| {
             const content = if (multiline) part else value;
-            const hide = (node.props.secret orelse false) and content.len > 0;
+            const hide = node.flags().secret and content.len > 0;
             const dots: ?[]const u8 = if (hide) try dotsFor(a, stack, content) else null;
             const spans = if (editor == null) &.{} else if (dots) |d| try dotSpans(a, stack, content, d, opts) else try caretSpans(a, stack, content, opts);
             const row: f32 = @floatFromInt(lines.items.len);

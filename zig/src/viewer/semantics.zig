@@ -32,11 +32,11 @@ pub const Item = struct {
     secret: bool = false,
     input_mode: ?types.InputMode = null,
     range: ?types.ValueRange = null,
-    /// An item without a parent that a modal popup keeps from the user, with
+    /// An item without a parent that a modal layer keeps from the user, with
     /// everything inside it.
     inert: bool = false,
     /// Covers what comes before it in the list, also for wheel and touch.
-    popup: bool = false,
+    raised: bool = false,
 };
 
 /// The items as JSON. Properties that are null or false are left out. "hash"
@@ -121,11 +121,17 @@ fn firstText(n: *const Node) ?[]const u8 {
 
 fn roleFor(n: *const Node) ?types.Role {
     if (n.props.role) |role| return role;
-    if (n.extra.popup) |p| return if (p.modal) .dialog else if (p.passive) .tooltip else .group;
+    if (n.flags().modal) return .dialog;
+    if (raised(n) and n.extra.place != null) return .group;
     if (n.node_type == .input) return .textbox;
     if (n.props.interactive == .clickable) return .button;
     if (n.node_type == .canvas or (n.node_type == .image and n.props.name != null)) return .img;
     return null;
+}
+
+/// In a layer that keeps input from what is below.
+fn raised(n: *const Node) bool {
+    return n.layer() != 0 and !n.flags().pass_through;
 }
 
 fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *std.ArrayList(Item)) std.mem.Allocator.Error!void {
@@ -151,14 +157,14 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
             .invalid = has(n, "invalid"),
             .checked = has(n, "checked"),
             .selected = has(n, "selected"),
-            .toggle = p.toggle orelse false,
+            .toggle = n.flags().toggle,
             .expanded = has(n, "expanded"),
             .read_only = has(n, "read-only"),
-            .multiline = (p.multiline orelse false) and !(p.secret orelse false),
-            .secret = p.secret orelse false,
+            .multiline = n.flags().multiline and !n.flags().secret,
+            .secret = n.flags().secret,
             .input_mode = p.input_mode,
             .range = n.extra.range,
-            .popup = if (n.extra.popup) |o| !o.passive else false,
+            .raised = raised(n),
         });
         parent = n.id;
         switch (role) {

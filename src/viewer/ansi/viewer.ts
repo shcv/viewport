@@ -617,7 +617,7 @@ export class AnsiViewer implements ViewerBackend {
       case 'separator':
         return 1;
       case 'input':
-        return node.props.multiline ? 3 : 1;
+        return node.props.flags?.includes('multiline') ? 3 : 1;
       case 'box': {
         if (node.props.direction === 'row') {
           return Math.max(1, ...node.children.map(c => this.estimateNodeHeight(c, width)));

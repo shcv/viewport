@@ -33,10 +33,10 @@ pub(super) struct Item {
     range: Option<Range>,
     collection: Option<Collection>,
     activatable: bool,
-    /// Kept from the user by a modal popup, with everything inside it.
+    /// Kept from the user by a modal layer, with everything inside it.
     inert: bool,
     /// Covers what comes before it.
-    pub(super) popup: bool,
+    pub(super) raised: bool,
 }
 
 #[derive(Default, Deserialize)]

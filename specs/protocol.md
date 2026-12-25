@@ -455,14 +455,14 @@ evidence for every property is in `research/property-review.org`.
 | Layout | `direction` `wrap` `justify` `align` `gap` `padding` |
 | Look | `border` `borderRadius` `background` `shadow` |
 | Change over time | `pose` `transition` `enter` `exit` (§4.5) |
-| Layer | `popup` (§4.6) |
+| Layer and place | `layer` `place` (§4.6) |
 | Size | `width` `height` `flex` `minWidth` `minHeight` `maxWidth` `maxHeight` `rules` |
 | Text | `content` `runs` `face` `size` `weight` `color` `decoration` `textAlign` `textOverflow` `minTextSize` `lineHeight` `italic` |
 | Scroll | `scrollTop` `scrollLeft` `extent` `schema` |
-| Input | `value` `placeholder` `inputMode` `multiline` `preserveFocus` `maxLength` `secret` |
+| Input | `value` `placeholder` `inputMode` `maxLength` |
 | Picture | `picture` `fit` |
-| Meaning and actions | `role` `name` `description` `action` `toggle` `collection` `range` `interactive` `tabIndex` `textAlt` `cursor` |
-| Shared | `states` `style` |
+| Meaning and actions | `role` `name` `description` `action` `collection` `range` `interactive` `tabIndex` `textAlt` `cursor` |
+| Shared | `states` `flags` (§4.7) `style` |
 
 - **`rules`**: directed size rules (`{axis, bound, source, scale, add}`); see app-framework.md.
 - **`border.width`** is one number, or one for each side as in `padding`. Zero means no line. There are no dashed or
@@ -473,7 +473,7 @@ evidence for every property is in `research/property-review.org`.
 - **`extent`** is `{width, height, x, y}`: the size of everything, and where the built part starts in it.
   `scrollTop` and `scrollLeft` count from that part, so they stay exact in a list of a billion rows.
 - **`maxLength`** counts Unicode code points and limits only what a person enters, never a value from the app.
-- **`secret`** shows dots, on one line. Viewers do not copy the text, put it in a text projection or give it to
+- **The flag `secret`** shows dots, on one line. Viewers do not copy the text, put it in a text projection or give it to
   assistive technology, but the value still travels to the viewer.
 - **`cursor`** applies to an element and what is in it. Without it, fields, buttons and sliders choose their own.
 - **`weight`** is a number from 100 to 900. A viewer without that weight uses the nearest it has.
@@ -548,31 +548,58 @@ Implemented by the viewer for embedded apps. The CPU painter and the TypeScript 
 
 An operation in a PATCH can also name a transition in a slot, `transition: @64`. That is **not implemented**.
 
-### 4.6 Popups (adopted 2026-12-24)
+### 4.6 Layers and Places (adopted 2026-12-24)
 
-`popup` shows an element in a layer of its own, over everything declared before it. The element takes no space where it
-is declared, but belongs there for keys, the Tab order and dismissal.
+What is on top and where it goes are two questions, so they are two properties.
+
+**`layer`**, 1 to 255, draws an element over everything in lower layers and outside the clips of what it is in.
+
+- **It counts within the layer it is declared in.** What opens from a dialog is over that dialog, whatever its number.
+  Of equal ones, the later is on top. Nothing else changes the order: not opacity, and not a pose.
+- **The numbers have no meaning to the viewer.** Names for them belong in the app, which turns them into numbers before
+  it sends them. What an element *is* comes from its `role` and flags.
+- **A point in a layer never reaches what is below it**, unless it has the flag `pass-through`.
+- An element with a layer and no place keeps its space in the layout, as a row does while it is dragged.
+
+**`place`** puts an element beside or over another one, instead of in the flow of its parent, where it takes no space.
 
 | Field | Meaning | Default |
 |---|---|---|
-| `side` | `below` `above` `right` `left` of the anchor, or centered in the `window` | `below` |
-| `align` | `start` `center` `end` along that side | `start` |
-| `gap` | Distance from the anchor | 4 |
-| `anchor` | An element's ID | the element it is declared in |
-| `x`, `y` | A point to open at instead, from the anchor's top left | |
-| `matchWidth` | At least as wide as the anchor | no |
-| `modal` | Only it and what is declared inside it take input | no |
-| `passive` | It takes no input itself, like a tooltip | no |
-| `backdrop` | A color over the window below it | none |
+| `side` | `below` `above` `right` `left` of the anchor, or `over` it | `below` |
+| `align` | `start` `center` `end` `fill` along that side, or from left to right for `over` | `start` |
+| `alignY` | The same from top to bottom, only for `over` | `start` |
+| `gap` | Distance from the anchor, or from its edges inwards for `over` | 0 |
+| `anchor` | An element's ID, or 0 for the window | the element it is declared in |
+| `x`, `y` | A point to use instead, from the anchor's top left | |
 
-- **It is always inside the window**, 8 units from the edge. If it needs more room than its side has, and the other
-  side has more, it goes there. If neither is enough it gets smaller, so a scroll area in it scrolls.
-- **A point inside a popup never reaches what is below it.**
-- **The app closes it.** The viewer reports a press outside it or an unused Escape, and the app stops sending it. The
-  element it opened from does not count as outside, so its own click can close it.
-- **Focus.** A modal popup gets the focus when it opens. When any popup closes that had the focus, the focus returns to
-  where it was.
-- **Viewers without layers** show the element where it is declared, so its content is never lost.
+- **With a layer, it is always inside the window**, and 8 units from the edge when beside an anchor. If it needs more
+  room than its side has, and the other side has more, it goes there. If neither is enough it gets smaller, so a scroll
+  area in it scrolls.
+- **Without a layer**, it scrolls and is cut off with its parent, like a badge on an icon.
+- A size rule can name any element that is laid out earlier, also in another layer.
+
+**Closing and focus.** The app closes a layer. The viewer reports a press outside it, or an unused Escape, and the app
+stops sending it. The anchor does not count as outside, so its own click can close it. A modal layer gets the focus when
+it opens. When a layer closes that had the focus, the focus returns to where it was.
+
+**Viewers without layers** show the element where it is declared, so its content is never lost.
+
+### 4.7 Flags (adopted 2026-12-24)
+
+`flags` holds what is true of an element, as bits in one 16-bit field. A property belongs there if it is yes or no, set by
+the app, and no by default. A patch gives all of them again.
+
+| Bit | Flag | Meaning |
+|---|---|---|
+| 0 | `modal` | Nothing below its layer takes input. Needs a layer |
+| 1 | `pass-through` | The pointer goes through it and what is in it. With a layer, it takes no other input either |
+| 2 | `toggle` | A button that stays pressed |
+| 3 | `multiline` | |
+| 4 | `secret` | A password (§4.2a) |
+| 5 | `preserve-focus` | Pressing it leaves the active input and its selection in place |
+
+A viewer ignores bits it does not know and passes them on. `italic` and `wrap` are not flags, because they belong to a
+shared look. States such as `disabled` are not either: the theme chooses colors by their names (§3.4).
 
 ---
 

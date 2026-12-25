@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
 const tree_mod = @import("../core/tree.zig");
 const layout = @import("layout.zig");
-const popups = @import("popup.zig");
+const Spot = @import("place.zig").Spot;
 const controls = @import("../source/controls.zig");
 const core_mod = @import("viewer_core.zig");
 const interaction = @import("interaction.zig");
@@ -111,9 +111,10 @@ pub const Frame = struct {
     size: Rect,
     tree: types.RenderTree,
     stack: ?*const TextStack,
+    /// From the lowest to the highest.
     layers: std.ArrayList(interaction.Layer) = .empty,
-    /// False if it is known that no element is a popup.
-    popups: bool = true,
+    /// False if it is known that no element has a layer or place.
+    lifted: bool = true,
     /// The root of the modal layer that has all input.
     scope: ?u32 = null,
     issues: std.ArrayList(@import("constraints.zig").Issue) = .empty,
@@ -131,45 +132,99 @@ pub const Frame = struct {
         if (modal) self.scope = root.id;
     }
 
-    /// Lay out a finished tree whose elements are already in the index. Then
-    /// do the same for the popups in it, each in a layer of its own.
+    /// Lay out a finished tree whose elements are already in the index, with the
+    /// elements in it that have a place or a layer of their own.
     pub fn arrange(self: *Frame, root: *types.RenderNode, rect: Rect) !void {
         const first = self.layers.items.len;
         try self.layers.append(self.arena, .{ .root = root });
-        if (self.popups) try self.lift(root, first);
         var engine = layout.LayoutEngine.init(self.arena);
         engine.setTextStack(self.stack);
+        engine.others = &self.tree.node_index;
+        var out: Taken = .{};
+        if (self.lifted) try self.take(root, first, &out);
         _ = try engine.layoutAt(root, rect);
         try self.issues.appendSlice(self.arena, engine.issues.items);
-        for (self.layers.items[first + 1 ..]) |layer| {
-            const p = layer.root.extra.popup.?;
-            const anchor = (if (p.anchor) |id| self.tree.node_index.get(id) else null) orelse layer.owner.?;
-            const at = anchor.computed_layout orelse Rect{};
-            const free = popups.area(self.size);
-            var size = try engine.sizeOf(layer.root, free.width, free.height);
-            if (p.match_width) size[0] = @min(free.width, @max(size[0], at.width));
-            _ = try engine.layoutAt(layer.root, popups.place(self.size, at, size, p));
+        // Outer ones come first, so what they are in has its size by now.
+        for (out.placed.items) |it| {
+            const place = it.node.extra.place.?;
+            const anchor = if (place.anchor == types.Place.WINDOW) null else (if (place.anchor) |id| self.tree.node_index.get(id) else null) orelse it.owner;
+            const spot: Spot = .{
+                .window = self.size,
+                .anchor = if (anchor) |n| n.computed_layout orelse Rect{} else self.size,
+                .place = place,
+                .lifted = it.node.layer() != 0,
+            };
+            const most = spot.limit();
+            _ = try engine.layoutAt(it.node, spot.rect(try engine.sizeOf(it.node, most[0], most[1])));
             try self.issues.appendSlice(self.arena, engine.issues.items);
-            if (p.modal) self.scope = layer.root.id;
         }
+        if (out.owners.items.len == 0) return;
+        // Those with a layer are roots now. The others go back where they were.
+        for (out.owners.items) |it| {
+            const children = &it.node.children;
+            children.clearRetainingCapacity();
+            for (it.children) |child| if (child.layer() == 0) children.appendAssumeCapacity(child);
+        }
+        const declared = try self.arena.dupe(interaction.Layer, self.layers.items[first..]);
+        self.layers.shrinkRetainingCapacity(first);
+        try self.stackUp(declared, first, 0, first);
+        for (self.layers.items[first..]) |layer| if (layer.root.flags().modal and layer.owner != null) {
+            self.scope = layer.root.id;
+        };
     }
 
-    /// Take the popups out of the tree, outer ones first.
-    fn lift(self: *Frame, node: *types.RenderNode, layer: usize) Allocator.Error!void {
-        var kept: usize = 0;
+    const Taken = struct {
+        placed: std.ArrayList(struct { node: *types.RenderNode, owner: *types.RenderNode }) = .empty,
+        /// The elements that these were taken from, with all their children.
+        owners: std.ArrayList(struct { node: *types.RenderNode, children: []const *types.RenderNode }) = .empty,
+    };
+
+    /// Take what has a place out of the tree, and find the layers.
+    fn take(self: *Frame, node: *types.RenderNode, layer: usize, out: *Taken) Allocator.Error!void {
         const all = node.children.items;
-        for (all) |child| {
+        var found = false;
+        var flow: usize = 0;
+        var before: usize = 0;
+        for (0..all.len) |i| {
+            const child = all[i];
+            const placed = child.extra.place != null;
+            const lifts = child.layer() != 0;
             var base = layer;
-            if (child.extra.popup != null) {
-                base = self.layers.items.len;
-                try self.layers.append(self.arena, .{ .root = child, .owner = node, .base = layer });
-            } else {
-                all[kept] = child;
-                kept += 1;
+            if ((placed or lifts) and !found) {
+                found = true;
+                try out.owners.append(self.arena, .{ .node = node, .children = try self.arena.dupe(*types.RenderNode, all) });
             }
-            try self.lift(child, base);
+            if (placed) try out.placed.append(self.arena, .{ .node = child, .owner = node }) else {
+                all[flow] = child;
+                flow += 1;
+            }
+            if (lifts) {
+                base = self.layers.items.len;
+                try self.layers.append(self.arena, .{ .root = child, .owner = node, .base = layer, .before = before });
+            } else before += 1;
+            try self.take(child, base, out);
         }
-        node.children.shrinkRetainingCapacity(kept);
+        node.children.shrinkRetainingCapacity(flow);
+    }
+
+    /// Add layer `i` of those declared, and then the ones inside it by their
+    /// number. Equal ones keep their order.
+    fn stackUp(self: *Frame, declared: []const interaction.Layer, first: usize, i: usize, base: usize) Allocator.Error!void {
+        const at = self.layers.items.len;
+        var layer = declared[i];
+        layer.base = base;
+        try self.layers.append(self.arena, layer);
+        var last: u64 = 0;
+        while (true) {
+            var next: u64 = std.math.maxInt(u64);
+            for (declared[i + 1 ..], i + 1..) |l, j| {
+                const order = @as(u64, l.root.layer()) << 32 | j;
+                if (l.base == first + i and order > last) next = @min(next, order);
+            }
+            if (next == std.math.maxInt(u64)) return;
+            last = next;
+            try self.stackUp(declared, first, @as(u32, @truncate(next)), at);
+        }
     }
 
     pub fn bounds(self: *const Frame, id: u32) ?Rect {

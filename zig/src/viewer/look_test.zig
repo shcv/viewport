@@ -157,7 +157,7 @@ test "a shadow lies under its box and reaches past it" {
 test "a password shows dots, keeps its value and stops at its limit" {
     var s = try Screen.init();
     defer s.deinit();
-    var kids = [_]VNode{.{ .id = 10, .node_type = .input, .props = .{ .value = "é b", .secret = true, .max_length = 5, .interactive = .focusable }, .children = &.{} }};
+    var kids = [_]VNode{.{ .id = 10, .node_type = .input, .props = .{ .value = "é b", .flags = .{ .secret = true }, .max_length = 5, .interactive = .focusable }, .children = &.{} }};
     const f = try s.show(200, .{ .id = 1, .node_type = .box, .props = .{}, .children = &kids });
     const r = f.router(0);
     try r.focus(10, false);

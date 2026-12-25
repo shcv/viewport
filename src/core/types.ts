@@ -222,27 +222,26 @@ export interface Transition {
 }
 
 /** See specs/protocol.md §4.6. Leave out what has its default. */
-export interface Popup {
-  /** 'below' by default. It flips if the other side has more room and it needs it. */
-  side?: 'below' | 'above' | 'right' | 'left' | 'window';
-  /** Along that side, 'start' by default. */
-  align?: 'start' | 'center' | 'end';
-  /** 4 by default. */
+export interface Place {
+  /** 'below' by default. */
+  side?: 'below' | 'above' | 'right' | 'left' | 'over';
+  /** Along that side, or from left to right for 'over'. 'start' by default. */
+  align?: 'start' | 'center' | 'end' | 'fill';
+  /** From top to bottom, only for 'over'. */
+  alignY?: 'start' | 'center' | 'end' | 'fill';
+  /** From the anchor, or from its edges inwards for 'over'. */
   gap?: number;
-  /** By default, the element it is declared in. */
+  /** An element's ID. By default the one it is declared in. 0 is the window. */
   anchor?: number;
-  /** A point to open at instead, from the top left of the anchor. */
+  /** A point to use instead, from the top left of the anchor. */
   x?: number;
   y?: number;
-  /** At least as wide as the anchor. */
-  matchWidth?: boolean;
-  /** Only it and what is declared inside it take input. */
-  modal?: boolean;
-  /** It takes no input itself, like a tooltip. */
-  passive?: boolean;
-  /** A color that covers the window below it. */
-  backdrop?: string | number;
 }
+
+/** In the order of their bits in a message, so only add to the end. */
+export const FLAGS = ['modal', 'pass-through', 'toggle', 'multiline', 'secret', 'preserve-focus'] as const;
+/** A number is the bit of a flag from a newer version. */
+export type Flag = (typeof FLAGS)[number] | number;
 
 /**
  * Union of all possible node properties. Which fields are relevant
@@ -317,23 +316,30 @@ export interface NodeProps {
    */
   extent?: { width: number; height: number; x: number; y: number };
   schema?: number; // slot ref for data schema (display hints for data rows)
+  /** Beside or over another element. Viewers without this show it where it is declared. */
+  place?: Place;
   /**
-   * Shows this element in a layer of its own. Viewers without layers show it
-   * where it is declared.
+   * 1 to 255: over everything in lower layers. Counts within the layer it is
+   * declared in. Names for these belong in the app.
    */
-  popup?: Popup;
+  layer?: number;
+  /**
+   * What is true of it. A patch gives all of them again.
+   * - modal: nothing below its layer takes input
+   * - pass-through: the pointer goes through it
+   * - toggle: a button that stays pressed
+   * - multiline
+   * - secret: a password, shown as dots
+   * - preserve-focus: pressing it leaves the active input and its selection in place
+   */
+  flags?: readonly Flag[];
 
   // Input
   value?: string;
   placeholder?: string;
-  multiline?: boolean;
   inputMode?: 'text' | 'decimal' | 'numeric' | 'tel' | 'search' | 'email' | 'url';
   /** The most characters (Unicode code points) a person can enter. */
   maxLength?: number;
-  /** A password: shown as dots. */
-  secret?: boolean;
-  /** Pressing this leaves the active input and its selection in place. */
-  preserveFocus?: boolean;
 
   // Image
   /** The name of a built-in icon, or the slot of a picture the app supplied. */
@@ -347,7 +353,6 @@ export interface NodeProps {
   description?: string;
   /** A named command, shared with menus, shortcuts and agents. */
   action?: string;
-  toggle?: boolean;
   collection?: CollectionInfo;
   range?: ValueRange;
 

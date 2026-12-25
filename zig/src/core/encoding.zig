@@ -165,12 +165,12 @@ const own_fields = [_]Entry{
     .{ .id = 12, .prop = "scroll_top" },
     .{ .id = 13, .prop = "scroll_left" },
     .{ .id = 14, .prop = "runs" },
-    .{ .id = 15, .prop = "toggle" },
+    .{ .id = 15, .prop = "flags" },
     .{ .id = 16, .prop = "placeholder" },
-    .{ .id = 17, .prop = "multiline" },
+    .{ .id = 17, .prop = "layer" },
     .{ .id = 18, .prop = "input_mode" },
-    .{ .id = 19, .prop = "preserve_focus" },
-    .{ .id = 20, .prop = "secret" },
+    .{ .id = 19, .prop = "place" },
+    .{ .id = 20, .prop = "style" },
     .{ .id = 21, .prop = "max_length" },
     .{ .id = 22, .prop = "collection" },
     .{ .id = 23, .prop = "range" },
@@ -178,8 +178,6 @@ const own_fields = [_]Entry{
     .{ .id = 25, .prop = "text_alt" },
     .{ .id = 26, .prop = "extent" },
     .{ .id = 27, .prop = "schema" },
-    .{ .id = 28, .prop = "style" },
-    .{ .id = 29, .prop = "popup" },
 };
 
 const SplitRange = @typeInfo(@FieldType(types.ValueRange, "split")).optional.child;
@@ -258,18 +256,14 @@ fn fieldsOf(comptime T: type) []const Entry {
             .{ .id = 2, .prop = "delay", .omit = true },
             .{ .id = 3, .prop = "easing", .omit = true },
         },
-        types.Popup => &[_]Entry{
+        types.Place => &[_]Entry{
             .{ .id = 1, .prop = "side", .omit = true },
             .{ .id = 2, .prop = "align", .omit = true },
-            .{ .id = 3, .prop = "gap", .omit = true },
-            .{ .id = 4, .prop = "anchor" },
-            .{ .id = 5, .prop = "x" },
-            .{ .id = 6, .prop = "y" },
-            .{ .id = 7, .prop = "match_width", .omit = true },
-            .{ .id = 8, .prop = "modal", .omit = true },
-            .{ .id = 9, .prop = "passive", .omit = true },
-            .{ .id = 10, .prop = "backdrop", .tag = "literal" },
-            .{ .id = 11, .prop = "backdrop", .tag = "slot" },
+            .{ .id = 3, .prop = "align_y", .omit = true },
+            .{ .id = 4, .prop = "gap", .omit = true },
+            .{ .id = 5, .prop = "anchor" },
+            .{ .id = 6, .prop = "x" },
+            .{ .id = 7, .prop = "y" },
         },
         types.DataMessage => &[_]Entry{
             .{ .id = 1, .prop = "schema_ref", .name = "schema" },
@@ -343,6 +337,7 @@ fn Bits(comptime T: type) ?type {
     return switch (@typeInfo(T)) {
         .bool, .@"enum" => u8,
         .int, .float => std.meta.Int(.unsigned, @bitSizeOf(T)),
+        .@"struct" => |s| s.backing_integer,
         else => null,
     };
 }

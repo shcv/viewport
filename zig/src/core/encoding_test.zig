@@ -176,6 +176,18 @@ fn from(comptime T: type, a: Allocator, v: std.json.Value) anyerror!T {
             },
             else => return error.UnknownProperty,
         },
+        types.Flags => {
+            var out: types.Flags = .{};
+            for (v.array.items) |item| if (item == .integer) {
+                out = @bitCast(@as(u16, @bitCast(out)) | @as(u16, 1) << @intCast(item.integer));
+            } else inline for (std.meta.fields(types.Flags)) |f| {
+                if (f.type != bool) continue;
+                var buf = f.name[0..].*;
+                std.mem.replaceScalar(u8, &buf, '_', '-');
+                if (std.mem.eql(u8, &buf, item.string)) @field(out, f.name) = true;
+            };
+            return out;
+        },
         types.SlotValue => return .{ .cell = try from(CellValue, a, v.object.get("value").?) },
         else => {},
     }

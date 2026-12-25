@@ -300,7 +300,7 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
     return if (v != o.value) v else null;
 }
 
-// ── Popups ─────────────────────────────────────────────────────────
+// ── Layers ─────────────────────────────────────────────────────────
 
 pub const Item = struct {
     label: []const u8,
@@ -342,7 +342,7 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
         var p = sheet_look;
         p.role = if (menu_role) .menu else .listbox;
         p.padding = .{ .uniform = 4 };
-        p.popup = .{ .match_width = true };
+        p.place = .{ .gap = 4 };
         break :sheet p;
     };
     const item_look = comptime look: {
@@ -355,8 +355,15 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
         p.background = tint(.item);
         break :look p;
     };
+    const opener = ui.parent().?.id;
     const node = ui.begin("choices", .scroll, sheet);
     defer ui.end();
+    ui.extra(node).layer = ui.host.layers.floating;
+    // At least as wide as what it opens from.
+    ui.extra(node).rules = ui.arena.dupe(types.SizeRule, &.{.{ .source = .{ .width_of = opener } }}) catch |err| none: {
+        ui.fail(err);
+        break :none null;
+    };
     node.props.name = name;
     var chosen: ?usize = null;
     const height: f64 = @max(0, ui.size(node)[1] - 8);
@@ -473,6 +480,18 @@ pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
 ///     ...
 ///     if (ui.dismissed(box)) app.renaming = false;
 pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
+    // It covers the window, but the dialog takes the input.
+    ui.group(key);
+    const cover = ui.add("dialog cover", .box, .{
+        .place = .{ .side = .over, .@"align" = .fill, .align_y = .fill, .anchor = types.Place.WINDOW },
+        .flags = .{ .pass_through = true },
+        .background = .{ .literal = "#00000066" },
+        .enter = .{ .opacity = 0 },
+        .exit = .{ .opacity = 0 },
+        .transition = sheet_look.transition,
+    });
+    ui.endGroup();
+    ui.extra(cover).layer = ui.host.layers.dialog;
     const node = ui.begin(key, .box, comptime look: {
         var p = sheet_look;
         p.role = .dialog;
@@ -480,9 +499,11 @@ pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
         p.gap = 14;
         p.border_radius = 12;
         p.enter = .{ .opacity = 0, .scale = 0.97 };
-        p.popup = .{ .side = .window, .modal = true, .backdrop = .{ .literal = "#00000066" } };
+        p.place = .{ .side = .over, .@"align" = .center, .align_y = .center, .gap = 8, .anchor = types.Place.WINDOW };
+        p.flags = .{ .modal = true };
         break :look p;
     });
+    ui.extra(node).layer = ui.host.layers.dialog;
     node.props.name = title;
     ui.look(node).width = .{ .number = width };
     _ = heading(ui, title);
@@ -513,12 +534,14 @@ pub fn tooltip(ui: *Ui, node: *Node, content: []const u8) void {
         p.role = .tooltip;
         p.padding = .{ .axis = .{ 5, 9 } };
         p.max_width = 280;
-        p.popup = .{ .side = .above, .@"align" = .center, .passive = true };
+        p.place = .{ .side = .above, .@"align" = .center, .gap = 4 };
+        p.flags = .{ .pass_through = true };
         break :look p;
     });
     defer ui.end();
     box.props.name = content;
-    ui.extra(box).popup.?.anchor = node.id;
+    ui.extra(box).place.?.anchor = node.id;
+    ui.extra(box).layer = ui.host.layers.hint;
     _ = text(ui, content);
 }
 

@@ -1272,7 +1272,7 @@ Open questions:
   on the tree (tri-consumption intact) instead of the canvas escape hatch.
   See `specs/research/input-scaling.org`.
 
-Settled 2026-12-24: selects, menus, dialogs and tooltips are app components made of the `popup` property. The viewer
+Settled 2026-12-24: selects, menus, dialogs and tooltips are app components made of the properties `layer`, `place` and `flags`. The viewer
 places the layer, isolates input and animates (protocol.md §4.5 and §4.6, app-framework.md §13).
 
 ### Layout engine selection

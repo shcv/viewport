@@ -40,7 +40,7 @@ const ENCODE_ABBREV: Record<string, string> = {
   minWidth: 'mW', minHeight: 'mH', maxWidth: 'MW', maxHeight: 'MH',
   face: 'ff', size: 'sz', weight: 'wt', color: 'cl',
   decoration: 'dc', textAlign: 'ta', italic: 'it', runs: 'rn',
-  value: 'v', placeholder: 'ph', multiline: 'ml',
+  value: 'v', placeholder: 'ph',
   extent: 'ex', scrollTop: 'sT',
   scrollLeft: 'sL', schema: 'sc', interactive: 'ia',
   tabIndex: 'ti', style: 's', transition: 'tr',

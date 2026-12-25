@@ -277,7 +277,7 @@ impl<A: Application> Surface<A> {
                 let surface = t.phase == TouchPhase::Started && self.state.ui.scope.is_none() &&
                     self.state.ui.nodes.iter().rfind(|n| {
                         let b = n.bounds;
-                        (n.surface || n.popup) && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
+                        (n.surface || n.raised) && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height
                     }).is_some_and(|n| n.surface);
                 match self.touch.update(t.id, t.phase, p, surface) {
                     contacts::Step::Pointer(kind) => self.pointer(kind, p, true)?,

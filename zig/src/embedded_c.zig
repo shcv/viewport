@@ -264,12 +264,15 @@ const App = struct {
     fn adjust(a: Allocator, n: *const c.VpNode, p: anytype) !void {
         p.action = try copy(a, n.action);
         p.description = try copy(a, n.description);
-        p.toggle = n.flags & c.VP_TOGGLE != 0;
-        p.multiline = n.flags & c.VP_MULTILINE != 0;
-        if (n.flags & c.VP_KEEP_FOCUS != 0) {
-            p.preserve_focus = true;
-            p.tab_index = -1;
-        }
+        p.flags = .{
+            .modal = n.flags & c.VP_MODAL != 0,
+            .pass_through = n.flags & c.VP_PASS_THROUGH != 0,
+            .toggle = n.flags & c.VP_TOGGLE != 0,
+            .multiline = n.flags & c.VP_MULTILINE != 0,
+            .secret = n.flags & c.VP_SECRET != 0,
+            .preserve_focus = n.flags & c.VP_KEEP_FOCUS != 0,
+        };
+        if (n.flags & c.VP_KEEP_FOCUS != 0) p.tab_index = -1;
         if (n.flags & c.VP_ACTIVATABLE != 0) {
             p.interactive = .clickable;
             if (p.role == .group) p.role = .button;
@@ -293,7 +296,6 @@ const App = struct {
             c.VP_ROLE_TOOLTIP => .tooltip,
             else => return error.InvalidRole,
         };
-        if (n.flags & c.VP_SECRET != 0) p.secret = true;
         if (n.max_length != 0) p.max_length = n.max_length;
         if (n.input_mode > c.VP_KEYS_URL) return error.InvalidInputMode;
         if (n.input_mode != 0) p.input_mode = @enumFromInt(n.input_mode);
@@ -326,22 +328,24 @@ const App = struct {
             for ([_]f32{ n.content_width, n.content_height, n.content_x, n.content_y }) |v| if (!std.math.isFinite(v) or v < 0) return error.InvalidSize;
             p.extent = .{ .width = n.content_width, .height = n.content_height, .x = n.content_x, .y = n.content_y };
         }
-        if (n.popup != null) {
-            const o = n.popup[0];
-            if (o.side > c.VP_WINDOW or o.@"align" > c.VP_END) return error.InvalidPopup;
+        if (n.layer > 255) return error.InvalidLayer;
+        if (n.layer != 0) p.layer = @intCast(n.layer);
+        if (n.place != null) {
+            const o = n.place[0];
+            if (o.side > c.VP_OVER or o.@"align" > c.VP_FILL or o.align_y > c.VP_FILL) return error.InvalidPlace;
             for ([_]f32{ o.x, o.y, o.gap }) |v| if (!std.math.isFinite(v) or @abs(v) > 1e7) return error.InvalidSize;
-            const at = o.flags & c.VP_AT_POINT != 0;
-            p.popup = .{
+            p.place = .{
                 .side = @enumFromInt(o.side),
                 .@"align" = @enumFromInt(o.@"align"),
-                .gap = o.gap + @as(f32, if (at) 0 else 4),
-                .anchor = if (o.anchor != 0) o.anchor else null,
-                .x = if (at) o.x else null,
-                .y = if (at) o.y else null,
-                .match_width = o.flags & c.VP_MATCH_WIDTH != 0,
-                .modal = o.flags & c.VP_MODAL != 0,
-                .passive = o.flags & c.VP_PASSIVE != 0,
-                .backdrop = try paintColor(a, o.backdrop),
+                .align_y = @enumFromInt(o.align_y),
+                .gap = o.gap,
+                .anchor = switch (o.anchor) {
+                    0 => null,
+                    c.VP_THE_WINDOW => vp.types.Place.WINDOW,
+                    else => |id| id,
+                },
+                .x = if (o.at_point != 0) o.x else null,
+                .y = if (o.at_point != 0) o.y else null,
             };
         }
         if (n.rule_count != 0) {
@@ -458,7 +462,7 @@ const App = struct {
     fn dress(self: *App, a: Allocator, n: *const c.VpNode, node_type: ?vp.types.NodeType, node: *vp.types.RenderNode) !void {
         if (node_type) |t| try own(a, n, t, &node.props) else try adjust(a, n, &node.props);
         node.look = try self.look(a, n, node_type, node.look);
-        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0 or n.popup != null) try rare(a, n, try node.editExtra());
+        if (n.collection != null or n.rule_count != 0 or n.content_width != 0 or n.content_height != 0 or n.place != null or n.layer != 0) try rare(a, n, try node.editExtra());
     }
 
     fn numberChildren(self: *App, children: []VNode) !void {
@@ -810,7 +814,7 @@ fn keyOf(ptr: [*c]const u8) ?[]const u8 {
 
 fn place(app: *App, key: [*c]const u8, n: ?*const c.VpNode, open: bool) u32 {
     const ui = build(app) orelse return 0;
-    if (n) |it| ui.popups = ui.popups or it.popup != null;
+    if (n) |it| ui.lifted = ui.lifted or it.place != null or it.layer != 0;
     var spec = (n orelse {
         ui.fail(error.InvalidNode);
         return 0;

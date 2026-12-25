@@ -1,4 +1,4 @@
-//! Popups, the controls made of them, and changes that take time.
+//! Layers, the controls made of them, and changes that take time.
 const std = @import("std");
 const t = std.testing;
 const types = @import("../core/types.zig");
@@ -187,10 +187,10 @@ test "a dialog keeps input to itself and what opens from it" {
     try t.expectEqualStrings("OK", try focusName(&host));
     // A list opened from it works, and Escape closes only that.
     try app.clickOn(&host, .combobox, "Kind");
-    try t.expectEqual(3, host.frame.?.layers.items.len);
+    try t.expectEqual(4, host.frame.?.layers.items.len);
     try t.expect(!(try find(&host, .listbox, "Kind")).?.inert);
     try app.key(&host, "Escape");
-    try t.expect(app.renaming and host.frame.?.layers.items.len == 2);
+    try t.expect(app.renaming and host.frame.?.layers.items.len == 3);
     try app.clickOn(&host, .combobox, "Kind");
     try app.clickOn(&host, .option, "Outer");
     try t.expect(app.renamed and app.renaming);
@@ -207,7 +207,7 @@ test "a dialog keeps input to itself and what opens from it" {
 }
 
 fn alpha(list: embedded.DrawList) f32 {
-    // The dialog's backdrop: the only black rectangle as large as the window.
+    // The dialog's cover: the only black rectangle as large as the window.
     for (list.rects[0..list.rect_count]) |r| if (r.rect[2] == 400 and r.rect[3] == 300 and r.color[0] == 0) return r.color[3];
     return 0;
 }
@@ -331,4 +331,142 @@ test "a tooltip waits, takes no input and describes its element" {
     try t.expect(f.router(0).hit(tip.bounds.x + 5, tip.bounds.y + 5) == null or f.router(0).hit(tip.bounds.x + 5, tip.bounds.y + 5).?.id != tip.id);
     f = try app.step(&host, .{ .input = .{ .input = .{ .kind = .pointer_move, .x = 390, .y = 290 } } });
     try t.expectEqual(1, f.layers.items.len);
+}
+
+const Board = struct {
+    open: bool = true,
+    menu: bool = false,
+    undone: u32 = 0,
+    page: u32 = 0,
+    lifted: ?usize = null,
+    rows: [3]u32 = @splat(0),
+    dot: u32 = 0,
+
+    fn build(b: *Board, ui: *Ui) void {
+        // First on the page, but over the dialog.
+        const note = ui.begin("note", .box, .{ .layer = 40, .place = .{ .side = .over, .@"align" = .end, .align_y = .end, .gap = 16, .anchor = types.Place.WINDOW } });
+        if (w.button(ui, "undo", .{ .label = "Undo" })) b.undone += 1;
+        _ = note;
+        ui.end();
+        if (w.button(ui, "page", .{ .label = "Page" })) b.page += 1;
+        const list = ui.begin("list", .scroll, .{ .height = .{ .number = 70 }, .gap = 10 });
+        list.props.role = .list;
+        for (0..3) |i| {
+            const row = ui.begin(i, .box, .{ .height = .{ .number = 30 }, .interactive = .clickable, .role = .listitem });
+            defer ui.end();
+            row.props.name = ([_][]const u8{ "One", "Two", "Three" })[i];
+            b.rows[i] = row.id;
+            if (b.lifted == i) {
+                ui.extra(row).layer = 10;
+                ui.look(row).pose = .{ .y = 25 };
+            }
+            const dot = ui.add("dot", .box, .{ .width = .{ .number = 10 }, .height = .{ .number = 10 }, .place = .{ .side = .over, .@"align" = .end, .gap = -4 }, .background = .{ .literal = "#00ff00" } });
+            if (i == 0) b.dot = dot.id;
+        }
+        ui.end();
+        if (!b.open) return;
+        const box = w.dialog(ui, "box", "Box", 200);
+        defer ui.end();
+        if (w.menu(ui, "more", .{ .label = "More" }, &.{.{ .label = "Item" }}) != null) b.menu = true;
+        if (ui.dismissed(box)) b.open = false;
+    }
+
+    fn step(b: *Board, host: *Host, event: ui_mod.Event) !*embedded.Frame {
+        try host.begin(.{ .width = 400, .height = 300 }, event);
+        while (try host.next()) |ui| b.build(ui);
+        return host.finish();
+    }
+
+    fn click(b: *Board, host: *Host, id: u32) !void {
+        const r = host.frame.?.bounds(id).?;
+        for ([_]types.InputKind{ .pointer_down, .pointer_up }) |kind| {
+            _ = try b.step(host, .{ .input = .{ .input = .{ .kind = kind, .x = r.x + r.width / 2, .y = r.y + r.height / 2, .buttons = if (kind == .pointer_down) 1 else 0 } } });
+        }
+    }
+};
+
+test "layers stack by number within the one they are declared in" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var b: Board = .{};
+    var f = try b.step(&host, .none);
+    const more = (try find(&host, .button, "More")).?;
+    try b.click(&host, more.id);
+    f = &host.frame.?;
+    // The page, the dialog's cover, the dialog, its menu, and the note.
+    try t.expectEqual(5, f.layers.items.len);
+    try t.expectEqualSlices(u8, &.{ 0, 30, 30, 20, 40 }, &.{ f.layers.items[0].root.layer(), f.layers.items[1].root.layer(), f.layers.items[2].root.layer(), f.layers.items[3].root.layer(), f.layers.items[4].root.layer() });
+    try t.expectEqual(2, f.layers.items[3].base);
+    try t.expectEqual(0, f.layers.items[4].base);
+    // The note is over the dialog, so it still works. The page does not.
+    const undo = (try find(&host, .button, "Undo")).?;
+    try t.expectEqual(@as(f32, 384), undo.bounds.x + undo.bounds.width);
+    try t.expectEqual(@as(f32, 284), undo.bounds.y + undo.bounds.height);
+    try b.click(&host, (try find(&host, .button, "More")).?.id);
+    b.open = true;
+    _ = try b.step(&host, .none);
+    try t.expect(!(try find(&host, .button, "Undo")).?.inert);
+    // Escape goes to the dialog, although the note is higher.
+    _ = try b.step(&host, .{ .input = .{ .input = .{ .kind = .key, .key_name = "Escape" } } });
+    try t.expect(!b.open);
+    b.open = true;
+    _ = try b.step(&host, .none);
+    try b.click(&host, undo.id);
+    try t.expectEqual(1, b.undone);
+    b.open = true;
+    _ = try b.step(&host, .none);
+    try b.click(&host, (try find(&host, .button, "Page")).?.id);
+    try t.expectEqual(0, b.page);
+}
+
+test "a lifted row keeps its space, and a badge its corner" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var b: Board = .{ .open = false };
+    var f = try b.step(&host, .none);
+    const rest = [_]types.ComputedLayout{ f.bounds(b.rows[0]).?, f.bounds(b.rows[1]).?, f.bounds(b.rows[2]).? };
+    const dot = f.bounds(b.dot).?;
+    try t.expectEqual(rest[0].x + rest[0].width + 4, dot.x + dot.width);
+    try t.expectEqual(rest[0].y - 4, dot.y);
+    // Each is drawn once, and cut off by the list: the last row is out of view.
+    const count = struct {
+        fn count(list: embedded.DrawList) usize {
+            var n: usize = 0;
+            for (list.rects[0..list.rect_count]) |r| if (r.rect[2] == 10 and r.rect[3] == 10 and r.color[1] == 1) {
+                n += 1;
+            };
+            return n;
+        }
+    }.count;
+    try t.expectEqual(2, count(try f.drawList(1)));
+
+    b.lifted = 1;
+    f = try b.step(&host, .none);
+    try t.expectEqual(3, f.layers.items.len);
+    try t.expectEqual(b.rows[1], f.layers.items[1].root.id);
+    for (rest, b.rows) |want, id| try t.expectEqual(want, f.bounds(id).?);
+    try t.expectEqual(2, count(try f.drawList(1)));
+    // It keeps its turn too.
+    for ([_][]const u8{ "Page", "One", "Two", "Three", "Undo" }) |name| {
+        _ = try b.step(&host, .{ .input = .{ .input = .{ .kind = .key, .key_name = "Tab" } } });
+        try t.expectEqualStrings(name, try focusName(&host));
+    }
+}
+
+test "a size rule can name an element in another layer" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    try host.begin(.{ .width = 400, .height = 300 }, .none);
+    var ids: [2]u32 = undefined;
+    while (try host.next()) |ui| {
+        const wide = ui.begin("wide", .box, .{ .width = .{ .number = 170 }, .height = .{ .number = 20 } });
+        const sheet = ui.add("sheet", .box, .{ .layer = 1, .place = .{ .@"align" = .end, .gap = 3 }, .height = .{ .number = 40 } });
+        ui.extra(sheet).rules = &.{.{ .source = .{ .width_of = wide.id }, .scale = 0.5 }};
+        ids = .{ wide.id, sheet.id };
+        ui.end();
+    }
+    const f = try host.finish();
+    try t.expectEqual(0, f.issues.items.len);
+    const wide = f.bounds(ids[0]).?;
+    try t.expectEqual(types.ComputedLayout{ .x = wide.x + 85, .y = wide.y + 23, .width = 85, .height = 40 }, f.bounds(ids[1]).?);
 }

@@ -22,7 +22,7 @@ function autoId(): number {
 /** What any element can say about itself. */
 type Meaning = Pick<
   NodeProps,
-  'role' | 'name' | 'description' | 'action' | 'toggle' | 'collection' | 'range' | 'cursor' | 'preserveFocus'
+  'role' | 'name' | 'description' | 'action' | 'collection' | 'range' | 'cursor' | 'flags' | 'layer' | 'place'
 >;
 
 type BoxProps = Meaning & Pick<
@@ -49,7 +49,7 @@ type ScrollProps = BoxProps & Pick<
 
 type InputFieldProps = Meaning & Pick<
   NodeProps,
-  'value' | 'placeholder' | 'multiline' | 'inputMode' | 'maxLength' | 'secret' | 'states' | 'width' | 'style'
+  'value' | 'placeholder' | 'inputMode' | 'maxLength' | 'flags' | 'states' | 'width' | 'style'
 >;
 
 /** Create a box layout node. */

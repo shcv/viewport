@@ -290,7 +290,7 @@ describe('secret fields', () => {
     const root: VNode = {
       id: 1,
       type: 'input',
-      props: { value: 'høter2', secret: true, multiline: true },
+      props: { value: 'høter2', flags: ['secret', 'multiline'] },
     };
     const tree = createRenderTree();
     setTreeRoot(tree, root);

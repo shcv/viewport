@@ -471,7 +471,7 @@ fn estimateNodeHeight(node: *const RenderNode, width: i32) i32 {
             break :blk @max(1, lines);
         },
         .separator => 1,
-        .input => if (node.props.multiline orelse false) 3 else 1,
+        .input => if (node.flags().multiline) 3 else 1,
         .box => blk: {
             if ((node.look.direction orelse .column) == .row) {
                 var m: i32 = 1;

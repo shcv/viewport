@@ -70,7 +70,6 @@ pub const Picture = struct {
     glyphs: std.ArrayList(scene.GlyphPrimitive) = .empty,
     clip: scene.ClipRect = .FULL,
     box: types.ComputedLayout = .{},
-    backdrop: ?scene.Color = null,
 
     fn deinit(self: *Picture, a: Allocator) void {
         self.rects.deinit(a);
@@ -86,6 +85,8 @@ const Track = struct {
     how: types.Transition,
     next: types.Transition = .{},
     seen: u64,
+    /// When it was drawn, among all that were drawn in any frame.
+    order: u64 = 0,
     /// Set if it has an exit pose.
     exit: ?Pose = null,
     picture: Picture = .{},
@@ -115,6 +116,7 @@ pub const Animator = struct {
     /// Something will look different a moment from now.
     busy: bool = false,
     frame: u64 = 0,
+    drawn: u64 = 0,
 
     pub fn deinit(self: *Animator) void {
         for (self.tracks.values()) |*t| t.picture.deinit(self.allocator);
@@ -150,6 +152,8 @@ pub const Animator = struct {
         t.next = how;
         if (self.still) t.from = @select(f32, movement, t.to, t.from);
         t.seen = self.frame;
+        self.drawn += 1;
+        t.order = self.drawn;
         t.exit = look.exit;
         t.inside = inside;
         if (t.progress(now) < 1) self.busy = true;
@@ -201,14 +205,16 @@ pub const Animator = struct {
 
     pub const Leaving = struct { pose: Pose, picture: *const Picture };
 
-    /// The elements that are gone but still leaving. Call after `sweep`.
-    pub fn leaving(self: *const Animator, i: *usize) ?Leaving {
+    /// The elements that are gone but still leaving, in the order they were
+    /// drawn. Call after `sweep`, with zero in `last` for the first.
+    pub fn leaving(self: *const Animator, last: *u64) ?Leaving {
         const now = self.now orelse return null;
-        while (i.* < self.tracks.count()) {
-            const t = &self.tracks.values()[i.*];
-            i.* += 1;
-            if (t.gone) return .{ .pose = Shown.from(t.at(now)).pose, .picture = &t.picture };
+        var found: ?*const Track = null;
+        for (self.tracks.values()) |*t| {
+            if (t.gone and t.order > last.* and (found == null or t.order < found.?.order)) found = t;
         }
-        return null;
+        const t = found orelse return null;
+        last.* = t.order;
+        return .{ .pose = Shown.from(t.at(now)).pose, .picture = &t.picture };
     }
 };

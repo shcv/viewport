@@ -27,7 +27,7 @@ import type {
   SlotValue,
   VNode,
 } from '../core/types.js';
-import { MessageType, SESSION_NONE } from '../core/types.js';
+import { FLAGS, MessageType, SESSION_NONE } from '../core/types.js';
 import { encodeHeader, decodeHeader, HEADER_SIZE } from '../core/wire.js';
 import { resolveBudgets } from '../vendor/isoform/errors.js';
 import { TaggedReader, TaggedWriter } from '../vendor/isoform/tagged.js';
@@ -140,6 +140,23 @@ const SCALARS: Record<number, Codec> = {
   11: number(8, (v, n) => v.setFloat64(0, n, true), (v) => v.getFloat64(0, true), () => true),
   0: { write: (v) => v as Uint8Array, read: (b) => b.slice() },
   12: { write: (v) => utf8.encode(v as string), read: (b) => text.decode(b) },
+};
+
+/** Names as bits. A bit without a name stays a number. */
+const FLAG_BITS: Codec = {
+  write(value) {
+    let bits = 0;
+    for (const flag of value as (string | number)[]) {
+      const bit = typeof flag === 'number' ? flag : (FLAGS as readonly string[]).indexOf(flag);
+      if (!within(0, 15)(bit)) throw new Error(`no such flag: ${flag}`);
+      bits |= 1 << bit;
+    }
+    return Uint8Array.of(bits & 0xff, bits >> 8);
+  },
+  read(b) {
+    const bits = b[0] | (b[1] << 8);
+    return Array.from({ length: 16 }, (_, i) => i).filter((i) => bits & (1 << i)).map((i) => FLAGS[i] ?? i);
+  },
 };
 
 /** Bytes being written, for lists of many small items. */
@@ -269,7 +286,8 @@ class Messages {
           const rule = schema.profile.fields.find((r) => r.message === m.name && r.field_id === f.id);
           const { kind } = f;
           let codec: Codec;
-          if (kind.type === 'message') codec = this.message(kind.message);
+          if (f.name === 'flags') codec = FLAG_BITS;
+          else if (kind.type === 'message') codec = this.message(kind.message);
           else if (kind.type === 'list') codec = this.list(kind.element, f, rule && this.names(schema.profile.enums[rule.enum].variants));
           else if (rule) codec = this.names(schema.profile.enums[rule.enum].variants);
           else codec = SCALARS[f.bind_type ?? 0];

@@ -200,7 +200,7 @@ export class LayoutEngine {
         h = SEPARATOR_HEIGHT;
         break;
       case 'input': {
-        const lines = node.props.multiline ? 3 : 1;
+        const lines = node.props.flags?.includes('multiline') ? 3 : 1;
         const label = shownValue(node.props) || node.props.placeholder || '';
         w = Math.max(
           textWidth(label, scaleFor(node.props.size)) + 2 * (INPUT_PAD_X + INPUT_BORDER),

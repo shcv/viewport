@@ -53,7 +53,7 @@ src/
     constraints.zig          Size rules between elements: dependency graph, loop detection
     embedded.zig             Viewer for apps that own their window and GPU (no platform code)
     interaction.zig          Router: hit testing, layers, focus, Tab order, keys, drags
-    popup.zig                Where a popup goes
+    place.zig                Where an element with a `place` goes
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry
     look_test.zig            Whole-frame tests of layout, look and input properties
     paragraph.zig            Wrapping, clipping, "…" and shrinking for labels

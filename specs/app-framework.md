@@ -146,7 +146,7 @@ Each item is a recommendation. They are to be decided one at a time.
 - **App-drawn areas.** Two kinds: a *surface*, which the embedded app renders with the GPU, and a retained
   *vector scene*, which can also cross the wire. The application's demo uses the surface. Its core's planned
   list of shapes and text could later feed a vector scene, but should not wait for one.
-- **Layers.** Popups attach to a node and sit in a separate layer. General absolute positioning stays out.
+- **Layers.** An element can have a layer and a place beside another one (§13). General absolute positioning stays out.
 - **Browser text entry.** A hidden text field mirrors the text near the caret, as GPUI does.
 
 ## 10. Fonts and text (adopted 2026-12-23)
@@ -331,23 +331,27 @@ move the others; and one struct per kind of element, because any kind can have m
 **Not done:** keeping layout for unchanged subtrees between frames. Wait for a real screen that needs it.
 
 **State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field, list,
-select, menu, dialog, tooltip), `zig/src/viewer/popup.zig` (placement), `zig/src/viewer/gpu/animator.zig`,
+select, menu, dialog, tooltip), `zig/src/viewer/place.zig` (placement), `zig/src/viewer/gpu/animator.zig`,
 `include/viewport.h` (C). `examples/c` uses it, with a control of its own.
 
-**Popups and time (adopted 2026-12-24).** The properties are in protocol.md §4.5 and §4.6. In components:
+**Layers and time (adopted 2026-12-24).** The properties are in protocol.md §4.5 to §4.7. In components:
 
 ```zig
 if (ui.clicked(button)) open = !open;
 if (open) {
-    const menu = ui.begin("menu", .box, .{ .popup = .{}, .enter = .{ .opacity = 0 }, .exit = .{ .opacity = 0 } });
+    const menu = ui.begin("menu", .box, .{ .layer = 20, .place = .{}, .enter = .{ .opacity = 0 }, .exit = .{ .opacity = 0 } });
     defer ui.end();
     // Anything.
     if (ui.dismissed(menu)) open = false;
 }
 ```
 
-- *A popup is a property, not a control.* Menus, selects, dialogs and tooltips are ordinary components in `widgets.zig`,
-  which an app can copy and change.
+- *Menus, selects, dialogs and tooltips are ordinary components* in `widgets.zig`, which an app can copy and change. A
+  dialog's dark cover is another element, as large as the window, just below it.
+- *Names for layers are the app's own.* In C and Zig an enum does that when compiling. Our controls take theirs from
+  `Host.layers`; the defaults (10, 20, 30, 40, 50) leave room between them.
+- *Escape goes to the highest layer that asks* whether it was dismissed. So a message on top of a dialog does not stop
+  Escape from closing the dialog.
 - *The host gives the time* with each event and sends a "frame" event when the last frame asked for one (`wake` in the
   state: zero for the next refresh, or a number of milliseconds). Nothing in the library has a timer, so an idle window
   does nothing, and tests choose the time.
@@ -355,8 +359,11 @@ if (open) {
   `ui.animate` and `ui.wake` build again, for sizes and delays.
 - *An element that leaves is a picture.* The viewer keeps what it drew last. The app has no closing state to manage.
 
-Rejected: free absolute positioning, because popups need rules for the edge of the window, not coordinates; popups as
-separate trees placed by the app (`vp_ui_overlay`, still there for the older interface), because the owner, focus and
+Rejected: one `popup` property for order, position, input and backdrop together (built first, then split the same day),
+because a dragged row, a badge or a message each need only some of them; numbers for the whole window, as with
+`z-index`, because then a menu in a dialog and a dialog from a menu cannot both be right; layer names in messages,
+because the viewer needs only the order; free absolute positioning, because a menu needs rules for the edge of the
+window, not coordinates; separate trees placed by the app (`vp_ui_overlay`, still there for the older interface), because the owner, focus and
 Escape were then the app's work; animation objects that the app starts and stops, because they can disagree with the
 data; and drawing a fading group to a texture first. Each shape fades by itself, so overlapping shapes in a fading
 element show through each other for a moment.
@@ -365,5 +372,6 @@ Limits: desktop windows do not know the user's reduced-motion setting, only brow
 element that changes its place in the layout jumps.
 
 **Not done, in order:**
-1. Primitives: right-click, images and app-supplied icons. Shortcuts inside components, dragging a scroll bar (they only show the position so far), and scrolling by touch on the desktop.
+1. Primitives: right-click, images and app-supplied icons. Shortcuts inside components, dragging a scroll bar (they
+   only show the position so far), and scrolling by touch on the desktop.
 4. A markup layer in the style of QML, producing the same calls.

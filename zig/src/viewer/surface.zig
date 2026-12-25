@@ -69,11 +69,10 @@ pub const Surface = struct {
             },
             .action = o.action,
             .interactive = if (interactive) .clickable else null,
-            .toggle = o.toggle,
+            .flags = .{ .toggle = o.toggle, .pass_through = !o.hit_test },
             .states = o.states,
             .tab_index = o.tab_index,
         });
-        child.pointer_passthrough = !o.hit_test;
         child.computed_layout = .{ .x = self.bounds.x + x0, .y = self.bounds.y + y0, .width = x1 - x0, .height = y1 - y0 };
         try self.tree.node_index.putNoClobber(id, child);
         errdefer _ = self.tree.node_index.remove(id);

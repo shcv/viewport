@@ -74,9 +74,9 @@ const Input = struct {
     scroll: [2]f32 = .{ 0, 0 },
     /// Everything under the pointer, for `scrolled`.
     under: []const u32 = &.{},
-    /// Popups that the pointer was pressed away from.
+    /// Layers that the pointer was pressed away from.
     away: []const u32 = &.{},
-    /// The popup that Escape closes.
+    /// The layer that Escape closes.
     top: ?u32 = null,
 };
 
@@ -92,8 +92,10 @@ pub const Ui = struct {
     pending: std.ArrayList(*Node) = .empty,
     input: Input = .{},
     used: bool = false,
-    /// Some element may be a popup.
-    popups: bool = false,
+    /// Some element may have a layer or place.
+    lifted: bool = false,
+    /// What asked whether it was `dismissed`.
+    closers: std.ArrayList(u32) = .empty,
     unkeyed: u32 = UNKEYED,
     /// The first problem. Building goes on with a spare element, so components
     /// need no error handling, and `Host.next` reports it.
@@ -144,7 +146,7 @@ pub const Ui = struct {
 
     /// The same for its rare properties.
     pub fn extra(ui: *Ui, node: *Node) *types.Extra {
-        ui.popups = true;
+        ui.lifted = true;
         return node.editExtra() catch |err| {
             ui.fail(err);
             ui.spare_extra = .{};
@@ -179,7 +181,7 @@ pub const Ui = struct {
     /// The same, but leave it open for more elements.
     pub fn beginWith(ui: *Ui, key: anytype, tree: types.VNode) *Node {
         const node = ui.beginFrom(key, tree.node_type, template(.{}));
-        ui.popups = ui.popups or tree.props.popup != null;
+        ui.lifted = ui.lifted or tree.props.place != null or tree.props.layer != null;
         node.merge(&tree.props) catch |err| ui.fail(err);
         for (tree.children) |child| _ = ui.put(null, child);
         return node;
@@ -240,20 +242,22 @@ pub const Ui = struct {
         return ui.take(true);
     }
 
-    /// The user wants this popup closed: they pressed somewhere else, or Escape
-    /// while no control inside used it. Stop building it then.
+    /// The user wants this layer closed: they pressed somewhere else, or Escape
+    /// while nothing used it. Stop building it then. Ask each time it is built:
+    /// Escape goes to the highest layer that asks.
     ///
     ///     if (ui.clicked(button)) open = !open;
     ///     if (open) {
-    ///         const menu = ui.begin("menu", .box, .{ .popup = .{} });
+    ///         const menu = ui.begin("menu", .box, .{ .layer = 20, .place = .{} });
     ///         defer ui.end();
     ///         ...
     ///         if (ui.dismissed(menu)) open = false;
     ///     }
-    pub fn dismissed(ui: *Ui, popup: *const Node) bool {
-        if (std.mem.indexOfScalar(u32, ui.input.away, popup.id) != null) return ui.take(true);
+    pub fn dismissed(ui: *Ui, layer: *const Node) bool {
+        ui.closers.append(ui.arena, layer.id) catch |err| ui.fail(err);
+        if (std.mem.indexOfScalar(u32, ui.input.away, layer.id) != null) return ui.take(true);
         const name = ui.input.key orelse return false;
-        if (ui.input.top != popup.id or !std.ascii.eqlIgnoreCase(name, "Escape")) return false;
+        if (ui.input.top != layer.id or !std.ascii.eqlIgnoreCase(name, "Escape")) return false;
         ui.input.key = null;
         return ui.take(true);
     }
@@ -272,7 +276,7 @@ pub const Ui = struct {
         return if (ui.pressed(node, name)) name else null;
     }
 
-    /// The focus is on this element or inside it, not counting popups.
+    /// The focus is on this element or inside it, not counting other layers.
     pub fn holdsFocus(ui: *const Ui, node: *const Node) bool {
         return interaction.inScope(node, ui.host.viewer.core.focus_node orelse return false);
     }
@@ -421,7 +425,7 @@ pub const Ui = struct {
         } else ui.unkeyed += 1;
         const node = try ui.arena.create(Node);
         node.* = .{ .id = id, .node_type = kind, .props = from.own, .look = from.look, .extra = from.extra, .children = .empty, .computed_layout = null, .allocator = ui.arena };
-        if (from.extra.popup != null) ui.popups = true;
+        if (from.extra.place != null or from.extra.layer != null) ui.lifted = true;
         try ui.index.put(id, node);
         try ui.pending.append(ui.arena, node);
         return node;
@@ -470,6 +474,20 @@ fn kindOf(comptime T: type) *const anyopaque {
     }.name);
 }
 
+/// The layers that the controls in widgets.zig use, and two for apps. Change
+/// `Host.layers` to put others between them, or in another order.
+pub const Layers = struct {
+    /// What is being dragged, or stays in view.
+    raised: u8 = 10,
+    /// Menus and lists that open.
+    floating: u8 = 20,
+    dialog: u8 = 30,
+    /// Messages that a dialog should not hide.
+    notice: u8 = 40,
+    /// Tooltips.
+    hint: u8 = 50,
+};
+
 pub const Host = struct {
     allocator: Allocator,
     viewer: embedded.Viewer,
@@ -486,7 +504,11 @@ pub const Host = struct {
     /// The build now on screen.
     shown: u64 = 0,
     focus_after: ?u32 = null,
-    /// The popups on screen, and what had the focus when each opened.
+    /// The layers that a dialog, a menu and so on belong in.
+    layers: Layers = .{},
+    /// What asked for `Ui.dismissed` in the frame on screen.
+    closers: []const u32 = &.{},
+    /// The layers on screen that take input, and what had the focus when each opened.
     opened: std.ArrayList(struct { id: u32, before: ?u32 }) = .empty,
     /// Sizes that components asked for.
     sizes: std.AutoHashMapUnmanaged(u32, struct { value: [2]f32, pass: u64 = 0 }) = .empty,
@@ -565,8 +587,8 @@ pub const Host = struct {
                     else => {},
                 };
                 const router = f.router(0);
-                in.top = router.top();
-                if (in.top != null and e == .input and (e.input.kind == .pointer_down or e.input.kind == .click)) {
+                in.top = router.top(self.closers);
+                if (self.closers.len > 0 and e == .input and (e.input.kind == .pointer_down or e.input.kind == .click)) {
                     const point: ?[2]f32 = if (e.input.target == null) .{ e.input.x orelse -1, e.input.y orelse -1 } else null;
                     const at = if (point) |p| router.layerAt(p[0], p[1]) else router.layerOf(e.input.target.?);
                     var ids: std.ArrayList(u32) = .empty;
@@ -640,7 +662,7 @@ pub const Host = struct {
         var f = self.viewer.begin(self.ui.arena, self.view.stack, self.view.width, self.view.height);
         f.tree.root = self.ui.root;
         f.tree.node_index = self.ui.index;
-        f.popups = self.ui.popups;
+        f.lifted = self.ui.lifted;
         try f.arrange(self.ui.root, f.size);
         var same = true;
         var it = self.sizes.iterator();
@@ -657,6 +679,7 @@ pub const Host = struct {
         if (!same and !final) return false;
         self.current +%= 1;
         self.frame = f;
+        self.closers = self.ui.closers.items;
         self.shown = self.pass;
         return true;
     }
@@ -670,7 +693,7 @@ pub const Host = struct {
         const router = f.router(0);
         const core = &self.viewer.core;
         const before = core.focus_node;
-        // Closing a popup that had the focus gives it back.
+        // Closing a layer that had the focus gives it back.
         var restore: ?u32 = null;
         var i = self.opened.items.len;
         while (i > 0) {
@@ -687,13 +710,12 @@ pub const Host = struct {
         try router.reconcile();
         if (restore) |id| if (f.tree.node_index.contains(id)) try router.focus(id, core.modality == .keyboard);
         for (f.layers.items) |layer| {
-            const popup = layer.root.extra.popup orelse continue;
-            if (popup.passive) continue;
+            if (layer.owner == null or layer.root.flags().pass_through) continue;
             for (self.opened.items) |old| {
                 if (old.id == layer.root.id) break;
             } else {
                 try self.opened.append(self.allocator, .{ .id = layer.root.id, .before = restore orelse before });
-                if (popup.modal) try router.enter(layer.root.id);
+                if (layer.root.flags().modal) try router.enter(layer.root.id);
             }
         }
         // The element may have been built only in the first of two runs.
@@ -753,8 +775,7 @@ fn beneath(a: Allocator, maybe: ?*Node, x: f32, y: f32, out: *std.ArrayList(u32)
     for (node.children.items) |child| try beneath(a, child, x, y, out);
 }
 
-/// The element and everything it is in. A popup is in the element it was
-/// declared in.
+/// The element and everything it is in, also in other layers.
 fn around(a: Allocator, f: *const embedded.Frame, id: u32, out: *std.ArrayList(u32)) !void {
     var at = id;
     var i = f.router(0).layerOf(id) orelse return;

@@ -21,7 +21,7 @@ const stars: [1024]u8 = @splat('*');
 /// password.
 pub fn shownValue(node: *const types.RenderNode) ?[]const u8 {
     const value = node.props.value orelse return null;
-    if (!(node.props.secret orelse false)) return value;
+    if (!node.flags().secret) return value;
     return stars[0..@min(stars.len, std.unicode.utf8CountCodepoints(value) catch value.len)];
 }
 

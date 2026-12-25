@@ -29,7 +29,7 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
   const host = new ViewportHost(stage, {
     send, fail,
     // The last of these is on top.
-    gesture: p => snapshot?.ui.nodes.findLast(({ surface, popup, bounds: r }) => (surface || popup) &&
+    gesture: p => snapshot?.ui.nodes.findLast(({ surface, raised, bounds: r }) => (surface || raised) &&
       p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height)?.surface ? "surface" : "panel",
     wheel: () => {},
     scroll: y => send("scroll", { y }),

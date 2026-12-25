@@ -359,7 +359,7 @@ function estimateContentSize(node: RenderNode, isMainRow: boolean, parentW: numb
     case 'separator':
       return isMainRow ? parentW : 2;
     case 'input':
-      return isMainRow ? Math.min(200, parentW) : (node.props.multiline ? 60 : 24);
+      return isMainRow ? Math.min(200, parentW) : (node.props.flags?.includes('multiline') ? 60 : 24);
     case 'box':
     case 'scroll':
       // Container with no explicit size: take proportional share

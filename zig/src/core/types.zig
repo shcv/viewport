@@ -207,29 +207,51 @@ pub const Fit = enum { contain, cover, fill };
 /// in very long lists. Zero sizes are measured instead.
 pub const Extent = struct { width: f32 = 0, height: f32 = 0, x: f32 = 0, y: f32 = 0 };
 
-/// Shows an element in a layer of its own, over everything declared before it.
-/// It takes no space where it is declared, but keeps its place there for state,
-/// keys and the Tab order. viewer/popup.zig decides where it goes.
-pub const Popup = struct {
-    /// Which side of the anchor it opens on. It moves to the opposite side if
-    /// that has more room and it needs it. `window` centers it in the window.
-    side: enum { below, above, right, left, window } = .below,
-    /// Along that side.
-    @"align": enum { start, center, end } = .start,
-    gap: f32 = 4,
+/// Puts an element beside or over another one, instead of in the flow of its
+/// parent, where it takes no space. It keeps its place there for keys, state
+/// and the Tab order. One with a `layer` always stays inside the window.
+/// viewer/place.zig decides.
+pub const Place = struct {
+    /// Which side of the anchor, or over it. One with a layer moves to the
+    /// opposite side if that has more room and it needs it.
+    side: enum { below, above, right, left, over } = .below,
+    /// Along that side, or from left to right when over it. `fill` takes the
+    /// anchor's size.
+    @"align": Line = .start,
+    /// From top to bottom, only when over it.
+    align_y: Line = .start,
+    /// The distance from the anchor, or from its edges inwards when over it.
+    gap: f32 = 0,
     /// By default, the element it is declared in.
     anchor: ?u32 = null,
-    /// A point to open at instead, from the top left of the anchor.
+    /// A point to use instead, from the top left of the anchor.
     x: ?f32 = null,
     y: ?f32 = null,
-    /// At least as wide as the anchor.
-    match_width: bool = false,
-    /// Only it and what is declared inside it take input.
+
+    pub const Line = enum { start, center, end, fill };
+
+    /// The window as an anchor. No element has this ID.
+    pub const WINDOW: u32 = 0;
+};
+
+/// Yes or no, set by the app, and no by default. These travel as bits, so
+/// their order must stay as it is.
+pub const Flags = packed struct(u16) {
+    /// Nothing below its layer takes input.
     modal: bool = false,
-    /// It takes no input itself, like a tooltip.
-    passive: bool = false,
-    /// Covers the window below it.
-    backdrop: ?ColorRef = null,
+    /// The pointer goes through it and what is in it. With a layer, it takes
+    /// no other input either.
+    pass_through: bool = false,
+    /// A button that stays pressed.
+    toggle: bool = false,
+    multiline: bool = false,
+    /// A password. Shown as dots, never copied or read out.
+    secret: bool = false,
+    /// Pressing it leaves the active editor and its selection in place, as
+    /// formatting buttons need.
+    preserve_focus: bool = false,
+    /// From a newer version.
+    rest: u10 = 0,
 };
 
 /// How an element is drawn, with everything inside it, compared to where layout
@@ -483,27 +505,25 @@ pub const NodeProps = struct {
     extent: ?Extent = null,
     /// The slot of a data schema. Rows sent for it belong to this area's text.
     schema: ?u32 = null,
-    popup: ?Popup = null,
+    place: ?Place = null,
+    /// Draws it over everything in lower layers, outside the clips of what it
+    /// is in. Counts within the layer it is declared in, so what opens from a
+    /// dialog is over it. Zero is no layer of its own. The names are the app's.
+    layer: ?u8 = null,
+    flags: ?Flags = null,
 
     // Input
     input_mode: ?InputMode = null,
-    /// Accessories such as formatting buttons leave the active editor
-    /// and its selection in place during pointer activation.
-    preserve_focus: ?bool = null,
     value: ?[]const u8 = null,
     placeholder: ?[]const u8 = null,
-    multiline: ?bool = null,
     /// The most characters (Unicode code points) a person can enter.
     max_length: ?u32 = null,
-    /// A password. Shown as dots, never copied or read out.
-    secret: ?bool = null,
 
     // Image
     picture: ?Picture = null,
     fit: ?Fit = null,
 
     // Accessibility and actions
-    toggle: ?bool = null,
     role: ?Role = null,
     collection: ?CollectionInfo = null,
     range: ?ValueRange = null,
@@ -554,13 +574,12 @@ pub const Look = Part(&.{
 pub const Own = Part(&.{
     "content",     "name",   "value",     "placeholder", "description",    "action",
     "states",      "role",   "picture",   "interactive", "tab_index",      "scroll_top",
-    "scroll_left", "toggle", "multiline", "input_mode",  "preserve_focus", "secret",
-    "max_length",
+    "scroll_left", "input_mode", "max_length", "flags",
 });
 
 /// What few elements have. Takes space only in those that do.
 pub const Extra = Part(&.{
-    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "popup", "unknown_props",
+    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "place", "layer", "unknown_props",
 });
 
 pub const no_look: Look = .{};
@@ -649,9 +668,6 @@ pub const RenderNode = struct {
     edited_value: ?[]u8 = null,
     /// Ephemeral surface stroke. Never serialized or included in layout.
     stroke_axis: ?[2]f32 = null,
-    /// The app uses precise hit testing for this surface object. Keyboard,
-    /// automation and assistive technology can still address it by ID.
-    pointer_passthrough: bool = false,
     /// Sizes found during the current layout, for the last few questions.
     measured: [4]Measured = @splat(.{}),
     allocator: Allocator,
@@ -669,6 +685,14 @@ pub const RenderNode = struct {
         if (sets(Look, &props)) (try node.editLook()).* = part(Look, &props);
         if (sets(Extra, &props)) (try node.editExtra()).* = part(Extra, &props);
         return node;
+    }
+
+    pub fn flags(self: *const RenderNode) Flags {
+        return self.props.flags orelse .{};
+    }
+
+    pub fn layer(self: *const RenderNode) u8 {
+        return self.extra.layer orelse 0;
     }
 
     /// Its look, to change for this element alone.

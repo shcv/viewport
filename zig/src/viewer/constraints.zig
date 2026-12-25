@@ -138,16 +138,17 @@ pub const Plan = struct {
 
     /// Null when no element has rules. `arena` owns everything in the plan.
     pub fn build(arena: Allocator, root: *const RenderNode) Allocator.Error!?Plan {
-        return buildAxis(arena, root, .width);
+        return buildAxis(arena, root, .width, null);
     }
 
-    pub fn buildAxis(arena: Allocator, root: *const RenderNode, axis: Axis) Allocator.Error!?Plan {
+    /// `others` has the elements that are laid out already, in other layers.
+    pub fn buildAxis(arena: Allocator, root: *const RenderNode, axis: Axis, others: ?*const Others) Allocator.Error!?Plan {
         if (!hasRules(root, axis)) return null;
         var nodes: std.ArrayList(*const RenderNode) = .empty;
         try collect(arena, root, &nodes);
         var index: std.AutoHashMapUnmanaged(u32, usize) = .empty;
         for (nodes.items, 0..) |n, i| try index.put(arena, n.id, i);
-        var walk: Walk = .{ .axis = axis, .arena = arena, .nodes = nodes.items, .index = &index, .state = try arena.alloc(State, nodes.items.len * 2) };
+        var walk: Walk = .{ .axis = axis, .arena = arena, .nodes = nodes.items, .index = &index, .others = others, .state = try arena.alloc(State, nodes.items.len * 2) };
         @memset(walk.state, .new);
         for (0..walk.state.len) |cell| _ = try walk.visit(cell);
         return .{
@@ -192,6 +193,19 @@ pub fn sourceCell(index: *const std.AutoHashMapUnmanaged(u32, usize), source: Si
     };
 }
 
+pub const Others = std.AutoHashMap(u32, *RenderNode);
+
+/// The size of a source that needs no solving.
+pub fn known(others: ?*const Others, source: SizeRule.Source) ?f32 {
+    const id = switch (source) {
+        .units => |v| return v,
+        .natural_of => return null,
+        .width_of, .height_of => |id| id,
+    };
+    const box = ((others orelse return null).get(id) orelse return null).computed_layout orelse return null;
+    return if (source == .width_of) box.width else box.height;
+}
+
 const State = enum { new, open, done };
 
 /// Depth-first search. Reaching an open cell again closes a loop.
@@ -200,6 +214,7 @@ const Walk = struct {
     arena: Allocator,
     nodes: []const *const RenderNode,
     index: *const std.AutoHashMapUnmanaged(u32, usize),
+    others: ?*const Others,
     state: []State,
     stack: std.ArrayList(Step) = .empty,
     order: std.ArrayList(usize) = .empty,
@@ -245,6 +260,7 @@ const Walk = struct {
                 }
                 if (rule.source == .units) continue;
                 const source = sourceCell(self.index, rule.source) orelse {
+                    if (known(self.others, rule.source) != null) continue;
                     try self.dropped.put(self.arena, dropKey(n, r), {});
                     try self.issues.append(self.arena, .{ .axis = self.axis, .kind = .missing_element, .node = node.id, .rule = r });
                     continue;

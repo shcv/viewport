@@ -92,7 +92,9 @@ enum VpFlags {
     VP_PRECISE_HIT = 1u << 17, VP_ITALIC = 1u << 18,
     VP_WRAP_ROW = 1u << 19, /* VP_ROW: continue on more lines */
     VP_SECRET = 1u << 20,   /* VP_FIELD: a password, shown as dots */
-    VP_BASELINE = 1u << 21  /* VP_ROW: align the children's first lines of text */
+    VP_BASELINE = 1u << 21, /* VP_ROW: align the children's first lines of text */
+    VP_MODAL = 1u << 22,    /* With a layer: nothing below it takes input. */
+    VP_PASS_THROUGH = 1u << 23 /* The pointer goes through it, as with a tooltip. */
 };
 /* Collection roles are independent of presentation. A VP_ROW container
  * can be a VP_ROLE_ROW and a VP_TEXT or VP_BUTTON can be its header.
@@ -136,24 +138,32 @@ enum VpCursor {
     VP_CURSOR_NESW_RESIZE, VP_CURSOR_NOT_ALLOWED, VP_CURSOR_WAIT, VP_CURSOR_NONE
 };
 
-/* Shows an element over everything declared before it. It takes no space where
- * it is declared, but belongs there for keys, state and the Tab order. It is
- * always inside the window: it flips to the side with more room, and gets
- * smaller if it must. */
-enum VpSide { VP_BELOW, VP_ABOVE, VP_RIGHT, VP_LEFT, VP_WINDOW /* its center */ };
-enum VpAlign { VP_START, VP_MIDDLE, VP_END };
-enum VpPopupFlags {
-    VP_MODAL = 1u << 0,       /* Only it and what is inside it take input. */
-    VP_PASSIVE = 1u << 1,     /* It takes no input itself, like a tooltip. */
-    VP_MATCH_WIDTH = 1u << 2, /* At least as wide as the anchor. */
-    VP_AT_POINT = 1u << 3     /* Open at x, y from the top left of the anchor. */
+/* Puts an element beside another one or over it, instead of among its siblings,
+ * where it takes no space. It still belongs there for keys, state and the Tab
+ * order. One with a layer always stays inside the window: it flips to the side
+ * with more room, and gets smaller if it must. */
+enum VpSide { VP_BELOW, VP_ABOVE, VP_RIGHT, VP_LEFT, VP_OVER };
+enum VpAlign { VP_START, VP_MIDDLE, VP_END, VP_FILL /* as large as the anchor */ };
+#define VP_THE_WINDOW 0xffffffffu
+typedef struct VpPlace {
+    uint32_t side;
+    uint32_t align;    /* Along that side, or left to right with VP_OVER. */
+    uint32_t align_y;  /* Top to bottom, only with VP_OVER. */
+    uint32_t anchor;   /* An ID, zero for the element it is in, or VP_THE_WINDOW. */
+    float gap;         /* From the anchor, or from its edges inwards. */
+    uint32_t at_point; /* Use x, y from the top left of the anchor instead. */
+    float x, y;
+} VpPlace;
+
+/* The layers of the ready-made controls. Higher numbers go on top. They are
+ * your own to choose, from 1 to 255: these leave room between them. */
+enum VpLayers {
+    VP_LAYER_RAISED = 10,   /* What is being dragged, or stays in view */
+    VP_LAYER_FLOATING = 20, /* Menus and lists that open */
+    VP_LAYER_DIALOG = 30,
+    VP_LAYER_NOTICE = 40,   /* Messages that a dialog should not hide */
+    VP_LAYER_HINT = 50      /* Tooltips */
 };
-typedef struct VpPopup {
-    uint32_t side, align, flags;
-    uint32_t anchor; /* An element's ID. Zero is the one it is declared in. */
-    float x, y, gap; /* The gap is added to the usual 4 units. */
-    const char *backdrop; /* A color that covers the window below it. */
-} VpPopup;
 
 /* How an element is drawn with everything in it, compared to its place in the
  * layout. All zero changes nothing. */
@@ -216,7 +226,11 @@ typedef struct VpNode {
     /* VP_SCROLL whose app builds only the part on screen: the full size,
      * and where that part starts. scroll_top and scroll_left count from there. */
     float content_width, content_height, content_x, content_y;
-    const VpPopup *popup;
+    /* Draws it over everything in lower layers, outside the clips of what it
+     * is in. Counts within the layer it is declared in, so what opens from a
+     * dialog is over it. Zero is no layer of its own. */
+    uint32_t layer;
+    const VpPlace *place;
     const VpMotion *motion;
 } VpNode;
 
@@ -261,7 +275,7 @@ const char *vp_ui_error(const VpUi *ui);
 
 /* The viewport is in logical units. scale = physical / logical pixels.
  * Rebuild from current app data after consuming the preceding event.
- * For popup layers call overlay after layout, before frame. */
+ * For separate trees on top call overlay after layout, before frame. */
 int32_t vp_ui_layout(VpUi *ui, const VpNode *nodes, size_t count,
                      float width, float height, float scale, uint32_t dark);
 int32_t vp_ui_overlay(VpUi *ui, const VpNode *nodes, size_t count, VpRect bounds, uint32_t modal);
@@ -326,8 +340,8 @@ int32_t vp_adjusted(VpUi *ui, uint32_t id, float *value);
 int32_t vp_pressed(VpUi *ui, uint32_t id, const char *key);
 void vp_focus(VpUi *ui, uint32_t id);
 int32_t vp_hovered(VpUi *ui, uint32_t id);
-/* The user pressed outside this popup, or Escape: stop building it. Ask after
- * building what is in it. */
+/* The user pressed outside this layer, or Escape: stop building it. Ask after
+ * building what is in it, every time. Escape goes to the highest that asks. */
 int32_t vp_dismissed(VpUi *ui, uint32_t id);
 /* Run again after this many milliseconds, if nothing else happens first. */
 void vp_wake(VpUi *ui, double after);

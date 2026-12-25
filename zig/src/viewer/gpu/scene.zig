@@ -19,7 +19,7 @@
 // order, minus the primitive kinds Viewport doesn't have yet). That's only
 // safe because Viewport's layout is flex-only — siblings never overlap —
 // so "all rects, then all glyphs, in tree order" paints identically to
-// interleaving them per node the way `paintNode` does. Popups can overlap
+// interleaving them per node the way `paintNode` does. Layers can overlap
 // the rest, so each has a `Layer`, as has each element that is leaving.
 //
 // Clipping matches `Framebuffer`'s clip-rect stack (`raster.zig`) exactly:
@@ -234,8 +234,6 @@ const Builder = struct {
     embedded: bool = false,
     /// The window. Elements entirely outside it are not drawn.
     window: ClipRect = .FULL,
-    /// The window's own box, for backdrops.
-    screen: ComputedLayout = .{ .width = 1e6, .height = 1e6 },
     animator: ?*Animator = null,
     /// The nearest open element that is drawn again after it is gone.
     inside: ?u32 = null,
@@ -255,24 +253,13 @@ const Builder = struct {
         return @typeInfo(@typeInfo(@TypeOf(function)).@"fn".return_type.?).error_union.error_set;
     }
 
-    fn backdrop(self: *Builder, color: ?Color, opacity: f32) !void {
-        var c = color orelse return;
-        c.a *= opacity;
-        const s = self.screen;
-        try self.scene.pushRect(.{ .x = s.x, .y = s.y, .w = s.width, .h = s.height, .color = c, .clip = .FULL });
-    }
-
     fn colorOf(self: *Builder, ref: ?types.ColorRef, states: []const []const u8) ?Color {
         return .from(self.ctx.resolveColorRef(ref orelse return null, states) orelse return null);
     }
 
     fn build(self: *Builder, node: *RenderNode, clip: ClipRect) Error!void {
         const look = node.look;
-        const cover = if (node.extra.popup) |p| self.colorOf(p.backdrop, &.{}) else null;
-        if (look.pose == null and look.transition == null and look.enter == null and look.exit == null) {
-            try self.backdrop(cover, 1);
-            return self.draw(node, clip, null);
-        }
+        if (look.pose == null and look.transition == null and look.enter == null and look.exit == null) return self.draw(node, clip, null);
         const states = self.ctx.statesFor(node);
         const target: animator_mod.Shown = .{
             .pose = look.pose orelse .{},
@@ -282,7 +269,6 @@ const Builder = struct {
         const shown = if (self.animator) |a| try a.show(node.id, look, target, self.inside) else target;
         const kept = if (self.animator) |a| a.keep(node.id) else null;
         const pose = animator_mod.finite(shown.pose);
-        try self.backdrop(cover, pose.opacity);
         if (kept == null and std.meta.eql(pose, types.Pose{})) return self.draw(node, clip, &shown);
 
         const box = node.computed_layout orelse return;
@@ -304,7 +290,6 @@ const Builder = struct {
             try picture.glyphs.appendSlice(a, layer.glyphs.items[g..]);
             picture.clip = clip;
             picture.box = box;
-            picture.backdrop = cover;
         };
         move(layer, r, g, .init(pose, box, clip));
     }
@@ -322,10 +307,9 @@ const Builder = struct {
     /// Draw the elements that are gone but still leaving, over the others.
     fn leave(self: *Builder) !void {
         const a = self.animator orelse return;
-        var i: usize = 0;
-        while (a.leaving(&i)) |it| {
+        var last: u64 = 0;
+        while (a.leaving(&last)) |it| {
             try self.scene.layers.append(self.scene.allocator, .{});
-            try self.backdrop(it.picture.backdrop, it.pose.opacity);
             const layer = try self.scene.lastLayer();
             const r = layer.rects.items.len;
             try layer.rects.appendSlice(self.scene.allocator, it.picture.rects.items);
@@ -689,10 +673,7 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
     errdefer scene.deinit();
 
     var builder = Builder{ .ctx = ctx, .atlas = atlas, .scene = &scene, .text_stack = text_stack, .scale = scale, .embedded = window != null };
-    if (window) |w| {
-        builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
-        builder.screen = w;
-    }
+    if (window) |w| builder.window = ClipRect.FULL.intersect(w.x, w.y, w.width, w.height);
     if (motion) |m| {
         builder.animator = m.animator;
         m.animator.begin();

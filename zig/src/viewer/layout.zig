@@ -343,6 +343,8 @@ pub const LayoutEngine = struct {
     /// Width ranges from `rules`, for the elements that have any.
     ranges: Ranges = .empty,
     height_ranges: Ranges = .empty,
+    /// Elements that size rules can name besides those being laid out.
+    others: ?*const constraints.Others = null,
     /// Problems with `rules` in the last layout. Valid until the next.
     issues: std.ArrayList(constraints.Issue) = .empty,
     /// Off only in the test which checks that this changes nothing.
@@ -398,8 +400,8 @@ pub const LayoutEngine = struct {
         // width, but no edge runs from height back to width.
         forget(root);
         const a = self.arena.allocator();
-        const widths = try constraints.Plan.buildAxis(a, root, .width);
-        const heights = try constraints.Plan.buildAxis(a, root, .height);
+        const widths = try constraints.Plan.buildAxis(a, root, .width, self.others);
+        const heights = try constraints.Plan.buildAxis(a, root, .height, self.others);
         if (widths) |plan| {
             try self.solve(&plan);
             forget(root);
@@ -475,10 +477,7 @@ pub const LayoutEngine = struct {
             for (constraints.allRules(node), 0..) |rule, r| {
                 if (!axis.has(rule)) continue;
                 if (plan.isDropped(n, r)) continue;
-                const source = switch (rule.source) {
-                    .units => |u| u,
-                    else => values[constraints.sourceCell(&plan.index, rule.source).?],
-                };
+                const source = if (constraints.sourceCell(&plan.index, rule.source)) |from| values[from] else constraints.known(self.others, rule.source).?;
                 const target = source * rule.scale + rule.add;
                 if (!std.math.isFinite(target)) {
                     try self.issues.append(arena, .{ .axis = axis, .kind = .invalid_rule, .node = node.id, .rule = r });
@@ -604,7 +603,7 @@ pub const LayoutEngine = struct {
             },
             .input => {
                 const ins = inputInsets(node);
-                const lines: f32 = if (node.props.multiline orelse false) 3 else 1;
+                const lines: f32 = if (node.flags().multiline) 3 else 1;
                 const label = text_runs.shownValue(node) orelse (node.props.placeholder orelse "");
                 if (self.text_stack) |stack| {
                     const m = stack.measureLine(label, baseOptions(stack, node));
@@ -760,7 +759,7 @@ pub const LayoutEngine = struct {
             .text => return text,
             .input => {
                 const m = metrics orelse return inputTextTop(node) + text;
-                return text + if (node.props.multiline orelse false) inputTextTop(node) else @round((h - m.line_height) / 2);
+                return text + if (node.flags().multiline) inputTextTop(node) else @round((h - m.line_height) / 2);
             },
             .box, .scroll => {
                 const kids = node.children.items;

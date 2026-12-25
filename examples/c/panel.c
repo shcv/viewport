@@ -303,8 +303,8 @@ static const char *find(const VpFrame *frame, const char *text) {
     return NULL;
 }
 
-/* An app's own popup, in time, down to pixels. */
-static int check_popups(const VpTextTable *table) {
+/* An app's own layers, in time, down to pixels. */
+static int check_layers(const VpTextTable *table) {
     VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
     VpDevice *device = vp_device_new(400, 300, VP_AUTO);
     uint8_t *pixels = (uint8_t *)malloc(400 * 300 * 4);
@@ -334,7 +334,7 @@ static int check_popups(const VpTextTable *table) {
             material = vp_select(ui, "material", "Material", materials, 3, material);
             if (!open) continue;
             card = vp_open(ui, "card", &(VpNode){.kind = VP_COLUMN, .label = "Card", .width = 120, .height = 60, .background = "#ff0000",
-                .popup = &(VpPopup){.side = VP_RIGHT, .anchor = button},
+                .layer = VP_LAYER_FLOATING, .place = &(VpPlace){.side = VP_RIGHT, .anchor = button, .gap = 4},
                 .motion = &(VpMotion){.enter = {.fade = 1}, .exit = {.fade = 1}, .duration = 100}});
             vp_close(ui);
             if (vp_dismissed(ui, card)) open = 0;
@@ -353,10 +353,24 @@ static int check_popups(const VpTextTable *table) {
         CHECK((find(&frame, "\"wake\":null") != NULL) == still);
         if (open) {
             CHECK(!vp_ui_bounds(ui, card, &box) && box.width == 120 && box.height == 60);
-            CHECK(find(&frame, "\"popup\":true"));
+            CHECK(find(&frame, "\"raised\":true"));
         }
     }
     CHECK(material == 1);
+    /* A note in the corner of the window, over a modal box. */
+    CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 400, 300, 1, 0));
+    uint32_t note = 0, box_id = 0;
+    while (vp_next(ui) > 0) {
+        note = vp_add(ui, "note", &(VpNode){.kind = VP_BUTTON, .label = "Undo", .width = 80, .layer = VP_LAYER_NOTICE,
+            .place = &(VpPlace){.side = VP_OVER, .align = VP_END, .align_y = VP_END, .gap = 10, .anchor = VP_THE_WINDOW}});
+        button = vp_add(ui, "open", &(VpNode){.kind = VP_BUTTON, .label = "Open"});
+        box_id = vp_add(ui, "box", &(VpNode){.kind = VP_COLUMN, .label = "Box", .height = 50, .flags = VP_MODAL, .layer = VP_LAYER_DIALOG,
+            .place = &(VpPlace){.side = VP_OVER, .align = VP_FILL, .align_y = VP_MIDDLE, .gap = 20, .anchor = VP_THE_WINDOW}});
+    }
+    VpFrame last;
+    CHECK(!vp_ui_frame(ui, &last));
+    CHECK(!vp_ui_bounds(ui, note, &box) && box.x == 310 && box.y == 258);
+    CHECK(!vp_ui_bounds(ui, box_id, &box) && box.x == 20 && box.y == 125 && box.width == 360 && box.height == 50);
     free(pixels);
     vp_device_free(device);
     vp_ui_free(ui);
@@ -424,7 +438,7 @@ static int check_panel(Panel *app) {
     CHECK(!vp_device_resize(device, 320, 200));
     CHECK(vp_device_resize(device, 0, 0) < 0);
     vp_device_free(device);
-    puts("PASS  C components, popups, animation, layout, text, input, modal layer, GPU draw and RGBA readback");
+    puts("PASS  C components, layers, animation, layout, text, input, modal layer, GPU draw and RGBA readback");
     return 0;
 }
 
@@ -443,7 +457,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
         if (!status) status = check_looks(&table);
-        if (!status) status = check_popups(&table);
+        if (!status) status = check_layers(&table);
         if (!status) status = check_panel(app);
     } else {
         VpWindow options = {.title = "Viewport C example", .width = 640, .height = 400};
