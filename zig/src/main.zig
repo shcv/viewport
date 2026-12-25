@@ -50,6 +50,11 @@ pub const ui = @import("source/ui.zig");
 pub const widgets = @import("source/widgets.zig");
 pub const forms = @import("source/forms.zig");
 pub const table = @import("source/table.zig");
+/// An app and its viewer in two processes (specs/remote.md).
+pub const remote = @import("source/remote.zig");
+pub const remote_viewer = @import("viewer/remote.zig");
+pub const remote_app = @import("source/remote_app.zig");
+pub const transport = @import("core/transport.zig");
 pub const Path = @import("source/path.zig").Path;
 pub const Dropdown = @import("source/dropdown.zig").Dropdown;
 pub const Dialog = @import("source/dialog.zig").Dialog;
@@ -164,6 +169,8 @@ test {
     _ = widgets;
     _ = @import("source/ui_test.zig");
     _ = @import("viewer/look_test.zig");
+    _ = transport;
+    _ = @import("source/remote_test.zig");
     _ = Dropdown;
     _ = Dialog;
     _ = gpu_scene;

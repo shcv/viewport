@@ -124,6 +124,8 @@ pub const Layer = struct {
     base: usize = 0,
     /// How many of its owner's children come before it.
     before: usize = 0,
+    /// Its place among them as declared, to put the tree back together.
+    at: usize = 0,
 };
 
 fn earlier(_: void, x: *Node, y: *Node) bool {

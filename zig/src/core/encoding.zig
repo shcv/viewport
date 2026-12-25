@@ -17,6 +17,8 @@ const types = @import("types.zig");
 const wire = @import("wire.zig");
 const CellValue = @import("expr.zig").CellValue;
 const CompoundEntry = @import("expr.zig").CompoundEntry;
+const RawField = @import("expr.zig").RawField;
+const clone = @import("props.zig").clone;
 const Allocator = std.mem.Allocator;
 const NodeProps = types.NodeProps;
 const DataValue = types.DataValue;
@@ -503,7 +505,24 @@ fn putValue(w: *Writer, value: anytype, depth: u32) EncodeError!void {
             try w.endItem();
             try w.endList();
         },
-        .raw => return error.UnsupportedValue,
+        // What a viewer writes to a cell: a map of plain values.
+        .raw => |x| {
+            try w.beginList(7, .varint);
+            for (x.fields) |f| {
+                try w.beginItem(.varint);
+                try w.fieldBlob(1, .varint, f.key);
+                try w.beginBlob(2, .varint);
+                switch (f.value) {
+                    .null_val => {},
+                    .boolean => |b| try w.fieldFixed(1, &.{@intFromBool(b)}),
+                    .number => |n| try putNumber(w, n),
+                    .string => |s| try w.fieldBlob(5, .varint, s),
+                }
+                try w.endBlob();
+                try w.endItem();
+            }
+            try w.endList();
+        },
     }
 }
 
@@ -857,17 +876,50 @@ fn readValue(comptime T: type, a: Allocator, bytes: []const u8, depth: u32) Deco
         return .{ .expr = .{ .op = op.string, .args = args.items } };
     }
     if (field.id != 7) return error.UnsupportedValue;
-    // {states: {...}}, the only map that a cell can hold.
-    var outer: Items = .{ .bytes = field.payload };
-    const states = try readEntry(try outer.next() orelse return error.UnsupportedValue);
-    if (!std.mem.eql(u8, states.key, "states") or try outer.next() != null) return error.UnsupportedValue;
-    var inner = try Reader.init(states.value, budgets);
-    const map = try inner.next() orelse return error.UnsupportedValue;
-    if (map.id != 7 or try inner.next() != null) return error.UnsupportedValue;
-    if (map.hint != .len_varint) return error.WrongForm;
+    var pairs: std.ArrayList(Pair) = .empty;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var it: Items = .{ .bytes = field.payload };
+    while (try it.next()) |item| {
+        const entry = try readEntry(item);
+        if ((try names.getOrPut(a, entry.key)).found_existing) return error.WrongForm;
+        try pairs.append(a, entry);
+    }
+    // {states: {...}} is a compound value. Any other map of plain values is
+    // what a viewer wrote to a cell.
+    if (pairs.items.len == 1 and std.mem.eql(u8, pairs.items[0].key, "states")) {
+        var inner = try Reader.init(pairs.items[0].value, budgets);
+        const map = try inner.next();
+        if (map != null and map.?.id == 7) {
+            if (try inner.next() != null) return error.UnsupportedValue;
+            if (map.?.hint != .len_varint) return error.WrongForm;
+            return readStates(a, map.?.payload, depth);
+        }
+    }
+    const fields = try a.alloc(RawField, pairs.items.len);
+    for (fields, pairs.items) |*to, pair| to.* = .{ .key = pair.key, .value = switch (try readScalar(a, pair.value, depth + 1)) {
+        .number => |n| .{ .number = n },
+        .string => |s| .{ .string = s },
+        .boolean => |b| .{ .boolean = b },
+        .none => .null_val,
+    } };
+    return .{ .raw = .{ .fields = fields } };
+}
+
+fn readScalar(a: Allocator, bytes: []const u8, depth: u32) DecodeError!union(enum) { number: f64, string: []const u8, boolean: bool, none } {
+    var r = try Reader.init(bytes, budgets);
+    if (try r.next() == null) return .none;
+    return switch (try readValue(CellValue, a, bytes, depth)) {
+        .number => |n| .{ .number = n },
+        .string => |s| .{ .string = s },
+        .boolean => |b| .{ .boolean = b },
+        else => error.UnsupportedValue,
+    };
+}
+
+fn readStates(a: Allocator, bytes: []const u8, depth: u32) DecodeError!CellValue {
     var entries: std.ArrayList(CompoundEntry) = .empty;
     var names: std.StringHashMapUnmanaged(void) = .empty;
-    var it: Items = .{ .bytes = map.payload };
+    var it: Items = .{ .bytes = bytes };
     while (try it.next()) |item| {
         const entry = try readEntry(item);
         if ((try names.getOrPut(a, entry.key)).found_existing) return error.WrongForm;
@@ -876,7 +928,9 @@ fn readValue(comptime T: type, a: Allocator, bytes: []const u8, depth: u32) Deco
     return .{ .compound = .{ .entries = entries.items } };
 }
 
-fn readEntry(bytes: []const u8) DecodeError!struct { key: []const u8, value: []const u8 } {
+const Pair = struct { key: []const u8, value: []const u8 };
+
+fn readEntry(bytes: []const u8) DecodeError!Pair {
     var r = try Reader.init(bytes, budgets);
     const key = try r.next() orelse return error.Missing;
     const value = try r.next() orelse return error.Missing;
@@ -890,6 +944,12 @@ pub const Frame = struct { header: types.FrameHeader, message: WireMessage };
 /// What one side of a connection receives. Keeps the looks received.
 pub const Decoder = struct {
     looks: std.ArrayList(*const NodeProps) = .empty,
+    /// Where to copy looks, for a connection that frees each message's memory
+    /// when done with it. Set `looks` to empty before freeing this at a tree.
+    keep: ?Allocator = null,
+    /// The most elements one message may hold. Each takes far more memory
+    /// here than on the wire.
+    max_elements: usize = std.math.maxInt(usize),
     /// An update could not be read, so looks may be missing until the next tree.
     needs_tree: bool = false,
 
@@ -950,10 +1010,11 @@ pub const Decoder = struct {
                 1 => {
                     var it: Items = .{ .bytes = field.payload };
                     while (try it.next()) |bytes| {
-                        const look = try a.create(NodeProps);
+                        const look = try (self.keep orelse a).create(NodeProps);
                         look.* = .{};
                         try readNodeProps(a, &look_fields, 0, bytes, look);
-                        try self.looks.append(a, look);
+                        if (self.keep) |k| look.* = try clone(k, look.*);
+                        try self.looks.append(self.keep orelse a, look);
                     }
                 },
                 2 => out.ids.bytes = field.payload,
@@ -965,6 +1026,7 @@ pub const Decoder = struct {
                 else => {},
             }
         }
+        if (out.node_types.len > self.max_elements) return error.TooDeep;
         out.looks = self.looks.items;
         return out;
     }

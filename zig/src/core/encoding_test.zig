@@ -464,3 +464,41 @@ test "damaged messages are errors" {
     }
     try t.expect(refused > 20_000);
 }
+
+test "a viewer's cell values travel as maps, as the protocol's UPDATE has them" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fields = [_]@import("expr.zig").RawField{
+        .{ .key = "target", .value = .null_val },
+        .{ .key = "x", .value = .{ .number = 2.5 } },
+        .{ .key = "key", .value = .{ .string = "Enter" } },
+        .{ .key = "states", .value = .{ .boolean = true } },
+        .{ .key = "seq", .value = .{ .number = 7 } },
+    };
+    const msg: Message = .{ .update = .{ .updates = &.{.{ .slot = 130, .value = .{ .raw = .{ .fields = &fields } }, .seq = 7 }} } };
+    var encoder: Encoder = .init(t.allocator);
+    defer encoder.deinit();
+    var decoder: Decoder = .{};
+    const back = try decoder.decode(a, .update, try encoder.encode(a, msg));
+    try t.expectEqualDeep(msg, back);
+}
+
+test "a decoder can keep its looks apart from the messages" {
+    var looks = std.heap.ArenaAllocator.init(t.allocator);
+    defer looks.deinit();
+    var message = std.heap.ArenaAllocator.init(t.allocator);
+    var encoder: Encoder = .init(t.allocator);
+    defer encoder.deinit();
+    var decoder: Decoder = .{ .keep = looks.allocator() };
+    var kids = [_]VNode{.{ .id = 2, .node_type = .text, .props = .{ .face = "mono", .content = "a" }, .children = &.{} }};
+    const root: VNode = .{ .id = 1, .node_type = .box, .props = .{}, .children = &kids };
+    const tree = try message.allocator().dupe(u8, try encoder.encode(message.allocator(), .{ .tree = .{ .root = root } }));
+    _ = try decoder.decode(message.allocator(), .tree, tree);
+    message.deinit();
+    try t.expectEqualStrings("mono", decoder.looks.items[0].face.?);
+    decoder.max_elements = 1;
+    var next = std.heap.ArenaAllocator.init(t.allocator);
+    defer next.deinit();
+    try t.expectError(error.TooDeep, decoder.decode(next.allocator(), .tree, try encoder.encode(next.allocator(), .{ .tree = .{ .root = root } })));
+}
