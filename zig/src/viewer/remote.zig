@@ -21,6 +21,7 @@ const interaction = @import("interaction.zig");
 const core_mod = @import("viewer_core.zig");
 const TextStack = @import("text_stack.zig").TextStack;
 const remote = @import("../source/remote.zig");
+const Timer = @import("../core/platform.zig").Timer;
 const Node = types.RenderNode;
 
 /// Far more than a component app has on screen at once.
@@ -60,6 +61,10 @@ pub const Screen = struct {
     listening: bool = false,
     failed: ?anyerror = null,
     seq: u64 = 0,
+    /// Time spent so far, for profiling.
+    decode_ns: u64 = 0,
+    apply_ns: u64 = 0,
+    layout_ns: u64 = 0,
 
     const Asked = struct {
         history: [16][2]f32 = undefined,
@@ -127,11 +132,15 @@ pub const Screen = struct {
             _ = self.looks.reset(.retain_capacity);
             self.decoder.looks = .empty;
         }
+        const timer: Timer = .start();
         self.decoder.keep = self.looks.allocator();
         var message: std.heap.ArenaAllocator = .init(self.gpa);
         defer message.deinit();
         const msg = try self.decoder.decode(message.allocator(), header.msg_type, payload);
         if (self.decoder.looks.items.len > MAX_LOOKS) return error.TooLarge;
+        const decoded = timer.read();
+        self.decode_ns += decoded;
+        defer self.apply_ns += timer.read() - decoded;
         self.bind();
         switch (msg) {
             .tree => |m| {
@@ -207,6 +216,8 @@ pub const Screen = struct {
             self.frame = null;
             return;
         };
+        const timer: Timer = .start();
+        defer self.layout_ns += timer.read();
         self.bind();
         self.frame = null;
         _ = self.shown.reset(.retain_capacity);

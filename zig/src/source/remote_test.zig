@@ -374,6 +374,69 @@ test "scrolling while answers are on their way loses nothing" {
     try t.expectEqual(@as(f32, 6 * 48), there);
 }
 
+/// A field whose app takes only digits.
+const Digits = struct {
+    text: [16]u8 = undefined,
+    len: usize = 0,
+
+    fn build(ctx: *anyopaque, ui: *ui_mod.Ui) void {
+        const self: *Digits = @ptrCast(@alignCast(ctx));
+        if (w.field(ui, "n", .{ .name = "Number", .value = self.text[0..self.len] })) |v| {
+            for (v) |c| if (!std.ascii.isDigit(c)) return;
+            self.len = @min(v.len, self.text.len);
+            @memcpy(self.text[0..self.len], v[0..self.len]);
+        }
+    }
+};
+
+fn typed(link: *Link) []const u8 {
+    return link.screen.viewer.core.editor.?.current.text;
+}
+
+fn press(link: *Link, role: types.Role, name: []const u8) !void {
+    const item = semantics.find((try link.screen.snapshot()).nodes, role, name).?;
+    const x, const y = .{ item.bounds.x + 4, item.bounds.y + 4 };
+    _ = try link.screen.input(.{ .input = .{ .kind = .pointer_down, .x = x, .y = y, .buttons = 1 } });
+    _ = try link.screen.input(.{ .input = .{ .kind = .pointer_up, .x = x, .y = y } });
+    try link.answer();
+}
+
+test "typing while answers are on their way loses nothing" {
+    var app = try App.init(t.allocator, 10);
+    defer app.deinit(t.allocator);
+    const link = try Link.create(&app, App.build);
+    defer link.destroy();
+    try press(link, .textbox, "Name");
+    var held: [4][]u8 = undefined;
+    for (&held, [_][]const u8{ "a", "b", "c", "d" }) |*bytes, c| {
+        _ = try link.screen.input(.{ .text = .{ .value = c } });
+        try link.screen.flush(&link.viewer_bytes);
+        bytes.* = try link.viewer_bytes.toOwnedSlice(t.allocator);
+    }
+    // The app answers them one at a time, and each answer arrives at once.
+    for (held) |bytes| {
+        defer t.allocator.free(bytes);
+        const f = wire.decodeFrame(bytes).?;
+        try link.session.receive(f.header, f.payload);
+        try link.deliver();
+        try t.expectEqualStrings("abcd", typed(link));
+    }
+    try t.expectEqualStrings("abcd", app.name.get());
+}
+
+test "what the app does not take, the viewer does not keep" {
+    var app: Digits = .{};
+    const link = try Link.create(&app, Digits.build);
+    defer link.destroy();
+    try press(link, .textbox, "Number");
+    for ([_][]const u8{ "1", "x", "2" }) |c| {
+        _ = try link.screen.input(.{ .text = .{ .value = c } });
+        try link.answer();
+    }
+    try t.expectEqualStrings("12", app.text[0..app.len]);
+    try t.expectEqualStrings("12", typed(link));
+}
+
 // ── Any change ─────────────────────────────────────────────────────
 
 /// An app that shows whatever the random numbers say: elements that come,

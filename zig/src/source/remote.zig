@@ -13,6 +13,7 @@ const CellValue = @import("../core/expr.zig").CellValue;
 const RawObject = @import("../core/expr.zig").RawObject;
 const embedded = @import("../viewer/embedded.zig");
 const controls = @import("controls.zig");
+const Timer = @import("../core/platform.zig").Timer;
 const ui_mod = @import("ui.zig");
 const Host = ui_mod.Host;
 const UNKEYED = ui_mod.UNKEYED;
@@ -55,6 +56,9 @@ pub const Sender = struct {
     /// What the last `frame` did.
     ops: usize = 0,
     sent_tree: bool = false,
+    /// Time spent so far, for profiling.
+    diff_ns: u64 = 0,
+    encode_ns: u64 = 0,
 
     pub fn init(gpa: Allocator) Sender {
         return .{ .gpa = gpa, .arenas = .{ .init(gpa), .init(gpa) }, .encoder = .init(gpa) };
@@ -93,6 +97,7 @@ pub const Sender = struct {
 
     /// Append the message that brings the viewer to this frame, if it needs one.
     pub fn frame(self: *Sender, f: *const embedded.Frame, out: *std.ArrayList(u8)) !void {
+        const timer: Timer = .start();
         const next = self.current +% 1;
         _ = self.arenas[next].reset(.retain_capacity);
         const a = self.arenas[next].allocator();
@@ -125,7 +130,10 @@ pub const Sender = struct {
             self.ops = ops.items.len;
             if (ops.items.len > 0) msg = .{ .patch = .{ .ops = ops.items } };
         }
+        const compared = timer.read();
+        self.diff_ns += compared;
         if (msg) |it| try self.write(m, it, out);
+        self.encode_ns += timer.read() - compared;
 
         self.current = next;
         self.root = root;
@@ -401,6 +409,8 @@ pub const Session = struct {
     out: std.ArrayList(u8) = .empty,
     buttons: u32 = 0,
     modifiers: u32 = 0,
+    /// Time spent building frames, for profiling.
+    build_ns: u64 = 0,
 
     pub fn init(gpa: Allocator, host: *Host, view: ui_mod.View, ctx: *anyopaque, build: *const fn (*anyopaque, *ui_mod.Ui) void) Session {
         return .{ .gpa = gpa, .host = host, .view = view, .ctx = ctx, .build = build, .sender = .init(gpa) };
@@ -430,10 +440,12 @@ pub const Session = struct {
 
     /// Build a frame after an event, and write what changed.
     pub fn step(self: *Session, event: ui_mod.Event, clicks: ?u32) !void {
+        const timer: Timer = .start();
         try self.host.begin(self.view, event);
         if (clicks) |n| self.host.clicks = n;
         while (try self.host.next()) |ui| self.build(self.ctx, ui);
         const f = try self.host.finish();
+        self.build_ns += timer.read();
         try self.sender.frame(f, &self.out);
     }
 

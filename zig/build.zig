@@ -189,4 +189,20 @@ pub fn build(b: *std.Build) void {
     const remote_step = b.step("remote-demo", "Run an app and a viewer in two processes");
     remote_step.dependOn(&remote_cmd.step);
     remote_step.dependOn(&b.addInstallArtifact(remote_exe, .{}).step);
+
+    const bench_exe = b.addExecutable(.{
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
+        .name = "viewport-remote-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/viewer/remote_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "viewport", .module = viewport_mod },
+            },
+        }),
+    });
+    const bench_step = b.step("remote-bench", "Measure an app and viewer apart (use -Doptimize=ReleaseFast)");
+    bench_step.dependOn(&b.addRunArtifact(bench_exe).step);
 }
