@@ -1,9 +1,6 @@
 //! App-side collection primitives. Keep keys, sorting, filtering and data in
-//! the app. A frame pays for the visible VNodes and their constraint edges.
+//! the app. A frame pays for the rows on screen.
 const std = @import("std");
-const types = @import("../core/types.zig");
-const VNode = types.VNode;
-const Rule = types.SizeRule;
 const Allocator = std.mem.Allocator;
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -65,62 +62,7 @@ pub const Window = struct {
         self.offset = std.math.clamp(self.offset, low, top);
         self.scroll(0);
     }
-
-    /// Return a new index only for navigation keys. The caller owns the
-    /// active key so that sorting and filtering needn't change identity.
-    pub fn navigate(self: *Window, current: u32, key: []const u8) ?u32 {
-        if (self.count == 0) return null;
-        const page = @max(1, self.index(@floor(self.height / self.pitch)));
-        const last = self.count - 1;
-        const at = @min(current, last);
-        const next = if (eq(key, "Home")) 0 else if (eq(key, "End")) last else if (eq(key, "ArrowUp")) at -| 1 else if (eq(key, "ArrowDown")) @min(last, at + 1) else if (eq(key, "PageUp")) at -| page else if (eq(key, "PageDown")) @min(last, at +| page) else return null;
-        self.reveal(next);
-        return next;
-    }
 };
-
-pub const Track = union(enum) {
-    fixed: f32,
-    fraction: f32,
-    /// Widest intrinsic cell among the supplied rows (including headers).
-    fit,
-};
-
-/// Share tracks across ordinary rows including a separately pinned header.
-/// Use the same horizontal insets for every row. Fit columns add 2n-1 edges
-/// instead of duplicating n intrinsic references in each of n cells.
-/// Only modifies layout. The caller chooses roles and retains all styling.
-pub fn grid(arena: Allocator, rows: []VNode, tracks: []const Track, gap: f32) !void {
-    if (!std.math.isFinite(gap) or gap < 0) return error.InvalidGap;
-    for (rows) |r| if (r.children.len != tracks.len) return error.WrongColumnCount;
-    for (tracks) |track| switch (track) {
-        .fixed, .fraction => |v| if (!std.math.isFinite(v) or v <= 0) return error.InvalidTrack,
-        .fit => {},
-    };
-    if (rows.len == 0) return;
-    for (rows) |*row| {
-        row.props.direction = .row;
-        row.props.gap = gap;
-    }
-    for (tracks, 0..) |track, col| {
-        const refs = if (track == .fit) try arena.alloc(Rule, rows.len) else null;
-        for (rows, 0..) |row, i| {
-            const cell = &row.children[col];
-            const p = &cell.props;
-            p.width = null;
-            p.flex = null;
-            p.rules = null;
-            switch (track) {
-                .fixed => |width| p.width = .{ .number = width },
-                .fraction => |weight| p.flex = weight,
-                .fit => {
-                    refs.?[i] = .{ .source = .{ .natural_of = cell.id } };
-                    p.rules = if (i == 0) refs.? else try arena.dupe(Rule, &.{.{ .bound = .equal, .source = .{ .width_of = rows[0].children[col].id } }});
-                },
-            }
-        }
-    }
-}
 
 /// Preorder outline. The app owns the expansion bits alongside stable keys,
 /// so selection survives collapse, insertions and reorderings.
@@ -188,14 +130,18 @@ test "virtualization keeps fractional offsets and small frame sizes in large lis
     try std.testing.expectEqual(999_999_973, slice.first);
     try std.testing.expectEqual(12, slice.end - slice.first);
     try std.testing.expectEqual(55.25, slice.scroll_top);
-    try std.testing.expectEqual(@as(?u32, 999_999_999), w.navigate(0, "End"));
+    w.reveal(999_999_999);
     try std.testing.expectEqual(w.limit(), w.offset);
-    try std.testing.expectEqual(@as(?u32, 999_999_992), w.navigate(w.count - 1, "PageUp"));
+    w.reveal(999_999_993);
+    try std.testing.expectEqual(w.limit(), w.offset);
+    w.reveal(0);
+    try std.testing.expectEqual(0, w.offset);
     w.configure(3, 32, 200);
     try std.testing.expectEqual(0, w.offset);
     try std.testing.expectEqual(3, w.visible(8).end);
     w.configure(0, 0, 0);
-    try std.testing.expectEqual(null, w.navigate(0, "Home"));
+    w.reveal(0);
+    try std.testing.expectEqual(0, w.visible(2).end);
 }
 
 test "outline retains child expansion across ancestor toggles" {

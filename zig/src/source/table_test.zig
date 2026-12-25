@@ -18,6 +18,9 @@ const App = struct {
     selected: [64]bool = @splat(false),
     current: ?usize = null,
     follow: bool = false,
+    search: bool = false,
+    query: [8]u8 = undefined,
+    query_len: usize = 0,
     multiple: bool = false,
     menu: []const w.Item = &.{},
     command: ?usize = null,
@@ -35,11 +38,16 @@ const App = struct {
 
     fn build(app: *App, ui: *Ui) void {
         ui.look(ui.parent().?).height = .{ .number = app.height };
-        const g = table.begin(ui, "table", .{ .name = "Parts", .columns = &app.columns, .count = app.order.len, .row_height = 25, .sort = app.sort, .multiple = app.multiple, .current = if (app.follow) app.current else null, .empty = "Nothing here", .menu = app.menu });
+        const field = if (app.search) w.fieldNode(ui, "find", .{ .name = "Find", .value = app.query[0..app.query_len] }) else null;
+        if (field) |f| if (ui.edited(f)) |now| {
+            app.query_len = @min(now.len, app.query.len);
+            @memcpy(app.query[0..app.query_len], now[0..app.query_len]);
+        };
+        const g = table.begin(ui, "table", .{ .name = "Parts", .columns = &app.columns, .count = app.order.len, .row_height = 25, .sort = app.sort, .multiple = app.multiple, .current = if (app.follow) app.current else null, .empty = "Nothing here", .menu = app.menu, .search = field });
         app.built = g.end - g.first;
         for (g.first..g.end) |i| {
             const r = &app.rows[app.order[i]];
-            g.row(r.id, i, r.id < 64 and app.selected[r.id]);
+            _ = g.row(r.id, i, r.id < 64 and app.selected[r.id]);
             for (g.shown) |c| switch (c) {
                 0 => if (g.edit(c, r.name[0..r.len])) |now| {
                     r.len = @intCast(@min(now.len, r.name.len));
@@ -402,4 +410,33 @@ test "changing the width of columns" {
     const before = (try active(host)).bounds.width;
     try app.keyWith(host, "ArrowRight", types.Modifiers.shift);
     try t.expectEqual(before + 8, (try active(host)).bounds.width);
+}
+
+test "a search field moves the table and names its current row" {
+    var all: Test = try .init(100);
+    defer all.deinit();
+    const app = &all.app;
+    const host = &all.host;
+    app.search = true;
+    app.follow = true;
+    try app.step(host, .none);
+    try app.step(host, try host.read(.{ .kind = "focus", .target = (try find(host, .textbox, "Find")).id }));
+    const field = host.viewer.core.focus_node.?;
+    try app.key(host, "ArrowDown");
+    const first = app.current.?;
+    try app.key(host, "ArrowDown");
+    try t.expectEqual(first + 1, app.current.?);
+    try app.key(host, "PageDown");
+    try t.expect(app.current.? > first + 4);
+    // Typing still goes to the field, which kept the focus.
+    try app.step(host, .{ .input = .{ .text = .{ .value = "a" } } });
+    try t.expectEqual(field, host.viewer.core.focus_node.?);
+    try t.expectEqualStrings("a", host.viewer.core.editor.?.current.text);
+    try app.step(host, .none);
+    const info = (try find(host, .textbox, "Find")).collection.?;
+    try t.expectEqual((try active(host)).id, info.active);
+    try t.expectEqual((try find(host, .grid, "Parts")).id, info.controls);
+    try app.key(host, "Enter");
+    // This table is edited in place, so Enter goes into the cell.
+    try t.expect(app.opened == null and host.viewer.core.focus_node.? != field);
 }

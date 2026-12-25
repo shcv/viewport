@@ -10,7 +10,7 @@
 //!     const t = table.begin(ui, "walls", .{ .name = "Walls", .columns = &columns, .count = order.len, .sort = app.sort });
 //!     for (t.first..t.end) |i| {
 //!         const wall = &walls[order[i]];
-//!         t.row(wall.id, i, wall.id == app.selected);
+//!         _ = t.row(wall.id, i, wall.id == app.selected);
 //!         for (t.shown) |c| switch (c) {
 //!             0 => t.text(c, wall.name),
 //!             1 => if (t.number(c, .{ .name = "Height", .value = wall.height, .format = .feet_inches })) |v| setHeight(wall, v),
@@ -89,6 +89,9 @@ pub const Options = struct {
     /// What can be done with the selected rows, for the right button and the
     /// menu key. A row that is not selected becomes so first.
     menu: []const widgets.Item = &.{},
+    /// A text field that finds rows. Up, Down, Page Up, Page Down and Enter in
+    /// it are for the table. Build it before the table.
+    search: ?*Node = null,
 };
 
 /// The rows that the user selected.
@@ -183,14 +186,15 @@ pub const Table = struct {
     // ── Rows and cells ────────────────────────────────────────────────
 
     /// Open a row. The key is its own ID, so that it keeps its state when the
-    /// order changes.
-    pub fn row(t: *Table, key: u64, index: usize, selected: bool) void {
+    /// order changes. Give it a `props.name` if one cell says what it is about.
+    pub fn row(t: *Table, key: u64, index: usize, selected: bool) *Node {
         const node = t.ui.begin(key, .box, .{ .role = .row, .interactive = .clickable, .tab_index = -1, .flags = .{ .preserve_focus = true } });
         node.look = t.row_look;
         node.props.states = states(.{ .selected = selected });
         t.ui.extra(node).collection = .{ .row = std.math.lossyCast(u32, index + 2) };
         t.at = .{ .row = index, .key = key };
         t.row_keys.append(t.ui.arena, key) catch |err| t.ui.fail(err);
+        return node;
     }
 
     pub fn endRow(t: *Table) void {
@@ -342,7 +346,9 @@ pub const Table = struct {
             t.click(i);
             break;
         };
-        if (ui.focused(t.node)) t.keys() else if (ui.holdsFocus(t.node) and ui.pressed(t.node, "Escape")) {
+        if (ui.focused(t.node)) t.keys(t.node) else if (t.searching()) |field| {
+            if (ui.submitted(field)) t.enter(false) else t.keys(field);
+        } else if (ui.holdsFocus(t.node) and ui.pressed(t.node, "Escape")) {
             s.edit = null;
             ui.focus(t.node);
         }
@@ -363,6 +369,7 @@ pub const Table = struct {
         if (before[0] != w.offset or before[1] != s.x) ui.refresh();
         if (t.active) |a| if (t.view[1] > 0) {
             ui.extra(t.node).collection.?.active = a.id;
+            if (t.o.search) |field| ui.extra(field).collection = .{ .active = a.id, .controls = t.node.id };
         };
         return t.did;
     }
@@ -456,10 +463,14 @@ pub const Table = struct {
         t.did.pick = .{ .first = index, .last = index, .at = index, .toggle = t.o.multiple and toggle };
     }
 
-    fn keys(t: *Table) void {
+    fn searching(t: *const Table) ?*Node {
+        const field = t.o.search orelse return null;
+        return if (t.ui.focused(field)) field else null;
+    }
+
+    fn keys(t: *Table, n: *const Node) void {
         const ui = t.ui;
         const s = t.s;
-        const n = t.node;
         const held = ui.modifiers();
         const ctrl = held & (Mod.control | Mod.meta) != 0;
         const shift = held & Mod.shift != 0;
@@ -485,6 +496,7 @@ pub const Table = struct {
 
         if (ui.pressed(n, "ArrowUp")) {
             if (s.row == 0 or count == 0) {
+                if (n != t.node) return;
                 s.head = true;
                 s.show = true;
                 return ui.refresh();
@@ -514,6 +526,7 @@ pub const Table = struct {
                 return ui.refresh();
             }
         }
+        if (n != t.node) return;
         if (ui.pressed(n, "Enter") or ui.pressed(n, "F2")) return if (s.head) t.sortBy(s.column) else t.enter(false);
         if (ui.pressed(n, " ")) return if (s.head) t.sortBy(s.column) else if (count > 0) t.move(s.row, shift, true);
         if (s.head or !t.editable) return;

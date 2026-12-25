@@ -82,7 +82,7 @@ pub const App = struct {
         const t = table.begin(ui, "parts", .{ .name = "Parts", .columns = &columns, .count = self.order.len, .sort = self.sort });
         for (t.first..t.end) |i| {
             const id = self.order[i];
-            t.row(id, i, self.selected == id);
+            _ = t.row(id, i, self.selected == id);
             for (t.shown) |c| switch (c) {
                 0 => t.text(c, std.fmt.allocPrint(ui.arena, "Part {d}", .{id}) catch ""),
                 1 => t.text(c, std.fmt.allocPrint(ui.arena, "{d:.2}", .{price(id)}) catch ""),

@@ -33,6 +33,12 @@ const primary_look = look: {
     p.border = .{ .width = .{ .uniform = 1 }, .color = tint(.primary) };
     break :look p;
 };
+const flat_look = look: {
+    var p = button_look;
+    p.background = tint(.item);
+    p.border = null;
+    break :look p;
+};
 const check_look = look: {
     var p = pressable;
     p.role = .checkbox;
@@ -101,7 +107,7 @@ fn caption(ui: *Ui, content: []const u8, comptime color: types.ColorRef, on: []c
     p.states = on;
 }
 
-fn icon(ui: *Ui, kind: types.Icon, comptime size: f32, comptime color: types.ColorRef, on: []const []const u8) void {
+pub fn icon(ui: *Ui, kind: types.Icon, comptime size: f32, comptime color: types.ColorRef, on: []const []const u8) void {
     const p = &ui.add(null, .image, .{ .width = .{ .number = size }, .height = .{ .number = size }, .color = color }).props;
     p.picture = .{ .icon = kind };
     p.states = on;
@@ -142,6 +148,10 @@ pub const Button = struct {
     icon_only: bool = false,
     primary: bool = false,
     selected: bool = false,
+    /// It stays on until pressed again. Screen readers then say which it is.
+    toggle: bool = false,
+    /// Without a border, for toolbars. When selected it stands out more.
+    flat: bool = false,
     disabled: bool = false,
     action: ?[]const u8 = null,
     description: ?[]const u8 = null,
@@ -155,7 +165,8 @@ pub fn button(ui: *Ui, key: anytype, o: Button) bool {
     const node = buttonNode(ui, key, o);
     const keys = o.shortcut orelse return ui.clicked(node);
     if (node.props.description == null) node.props.description = keysLabel(ui, keys);
-    return ui.clicked(node) or (!o.disabled and ui.shortcut(keys));
+    // Nothing else gets the keys of a disabled one, such as a browser's own Save.
+    return ui.clicked(node) or (ui.shortcut(keys) and !o.disabled);
 }
 
 /// "mod+shift+z" as "Ctrl+Shift+Z", to show in menus and hints.
@@ -179,6 +190,8 @@ pub fn buttonNode(ui: *Ui, key: anytype, o: Button) *Node {
 fn openButton(ui: *Ui, key: anytype, o: Button) *Node {
     return if (o.primary)
         buttonFrom(ui, key, o, primary_look, tint(.primary_text))
+    else if (o.flat)
+        buttonFrom(ui, key, o, flat_look, tint(.item_text))
     else
         buttonFrom(ui, key, o, button_look, tint(.button_text));
 }
@@ -197,6 +210,7 @@ fn buttonFrom(ui: *Ui, key: anytype, o: Button, comptime look: Props, comptime c
     node.props.states = on;
     node.props.action = o.action;
     node.props.description = o.description;
+    if (o.toggle) node.props.flags = .{ .toggle = true };
     if (o.icon) |kind| icon(ui, kind, 18, color, on);
     if (o.drawing) |d| {
         const drawn = ui.add(null, .box, .{ .width = .{ .number = 18 }, .height = .{ .number = 18 }, .border = .{ .width = .{ .uniform = 1.65 }, .color = color } });
@@ -561,9 +575,9 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
         ui.look(node).min_width = 160;
     } else ui.extra(node).rules = // At least as wide as what it opens from.
         ui.arena.dupe(types.SizeRule, &.{.{ .source = .{ .width_of = opener } }}) catch |err| none: {
-        ui.fail(err);
-        break :none null;
-    };
+            ui.fail(err);
+            break :none null;
+        };
     node.props.name = name;
     var chosen: ?usize = null;
     const height: f64 = @max(0, ui.size(node)[1] - 8);
@@ -745,6 +759,41 @@ pub fn slider(ui: *Ui, key: anytype, o: Slider) ?f32 {
     return if (o.disabled) null else ui.adjusted(node);
 }
 
+pub const Splitter = struct {
+    /// What it divides.
+    name: []const u8,
+    /// Of the space, for the part before it.
+    percent: f32,
+    min: f32 = 20,
+    max: f32 = 80,
+    /// The parts are above each other.
+    stacked: bool = false,
+};
+
+/// A divider that can be dragged, between two parts of the row or column that
+/// is open. Returns the new percentage. Use it, and what is left of 100, as
+/// the `flex` of the parts. The arrow keys move it, and Enter centers it.
+pub fn splitter(ui: *Ui, key: anytype, o: Splitter) ?f32 {
+    const node = ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .justify = .center, .role = .separator, .interactive = .focusable, .background = tint(.button), .border = .{ .width = .{ .uniform = 1 }, .color = tint(.field_border) } });
+    defer ui.end();
+    const track = ui.levels[ui.depth - 2].node;
+    var range: types.ValueRange = .{ .value = o.percent, .min = o.min, .max = o.max, .split = .{ .track = track.id, .stacked = o.stacked } };
+    if (!range.valid() or range.min < 0 or range.max > 100) {
+        ui.fail(error.InvalidRange);
+        return null;
+    }
+    range.value = range.snap(range.value);
+    ui.extra(node).range = range;
+    node.props.name = o.name;
+    node.props.value = std.fmt.allocPrint(ui.arena, "{d:.0}%", .{range.value}) catch "";
+    const grip = ui.add(null, .box, .{ .background = .token(Token.text_secondary), .border_radius = 2 });
+    const look = ui.look(node);
+    if (o.stacked) look.height = .{ .number = 12 } else look.width = .{ .number = 12 };
+    ui.look(grip).width = .{ .number = if (o.stacked) 32 else 3 };
+    ui.look(grip).height = .{ .number = if (o.stacked) 3 else 32 };
+    return ui.adjusted(node);
+}
+
 /// A part of the page that scrolls when it does not fit, and to what gets the
 /// focus in it. Close it with `end`.
 pub const Area = struct {
@@ -785,7 +834,7 @@ pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
 }
 
 fn byKeys(ui: *Ui, items: []const Item) ?usize {
-    for (items, 0..) |item, i| if (item.shortcut) |keys| if (!item.disabled and ui.shortcut(keys)) return i;
+    for (items, 0..) |item, i| if (item.shortcut) |keys| if (ui.shortcut(keys)) return if (item.disabled) null else i;
     return null;
 }
 

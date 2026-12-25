@@ -691,7 +691,7 @@ export fn vp_ui_frame(app: *App, out: *Presentation) i32 {
 }
 
 fn translate(app: *App, e: *const c.VpEvent) !vp.ui.Event {
-    return app.host.read(.{ .kind = try slice(e.kind), .text = try slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b });
+    return app.host.read(.{ .kind = try slice(e.kind), .text = try slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom });
 }
 
 fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
@@ -699,7 +699,7 @@ fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
     return switch (try translate(app, e)) {
         .none, .frame => .{ .handled = std.mem.eql(u8, try slice(e.kind), "blink") },
         .input => |ev| try f.router(0).dispatch(ev),
-        .scroll, .menu => .{},
+        .scroll, .menu, .pinch => .{},
         .action => error.UnknownEvent,
     };
 }
@@ -888,6 +888,19 @@ export fn vp_hovered(app: *App, id: u32) i32 {
 export fn vp_dismissed(app: *App, id: u32) i32 {
     const ui, const node = nodeOf(app, id) orelse return 0;
     return @intFromBool(ui.dismissed(node));
+}
+
+export fn vp_wheel(app: *App, id: u32, by: *[2]f32) i32 {
+    const ui = build(app) orelse return 0;
+    by.* = ui.wheel(ui.index.get(id) orelse return 0) orelse return 0;
+    return 1;
+}
+
+export fn vp_pinched(app: *App, id: u32, out: *c.VpPinch) i32 {
+    const ui = build(app) orelse return 0;
+    const p = ui.pinched(ui.index.get(id) orelse return 0) orelse return 0;
+    out.* = .{ .x = p.at[0], .y = p.at[1], .dx = p.by[0], .dy = p.by[1], .zoom = p.zoom };
+    return 1;
 }
 
 export fn vp_wake(app: *App, after: f64) void {
@@ -1219,7 +1232,7 @@ export fn vp_table(app: *App, key: [*c]const u8, out: *c.VpTable) void {
 }
 
 export fn vp_table_row(table: *const c.VpTable, key: u64, index: usize, selected: u32) void {
-    (tableOf(table) orelse return).row(key, index, selected != 0);
+    _ = (tableOf(table) orelse return).row(key, index, selected != 0);
 }
 
 export fn vp_table_row_end(table: *const c.VpTable) void {

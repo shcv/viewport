@@ -54,9 +54,15 @@ pub const Event = union(enum) {
     /// The user asks for a menu about what is at this point, or about an
     /// element. See `Ui.menuAsked`.
     menu: struct { at: [2]f32, target: ?u32 = null },
+    /// Two fingers moved and spread, or a wheel turned with Control held.
+    pinch: Pinch,
     /// Run a control by its action name, for a menu, shortcut or agent.
     action: []const u8,
 };
+
+/// Where the middle of the fingers is, how far it moved, and the ratio of the
+/// distance between them to what it was.
+pub const Pinch = struct { at: [2]f32, by: [2]f32, zoom: f32 };
 
 /// An event as windows and pages send it. See `Host.read`. Lengths are in
 /// layout units, and what `a` and `b` are depends on the kind.
@@ -70,6 +76,10 @@ pub const Message = struct {
     modifiers: u32 = 0,
     a: u32 = 0,
     b: u32 = 0,
+    /// Only for a gesture.
+    dx: f32 = 0,
+    dy: f32 = 0,
+    zoom: f32 = 1,
 
     pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, gesture, inactive, action, frame };
 };
@@ -102,6 +112,11 @@ const Input = struct {
     under: []const u32 = &.{},
     /// Where the user asks for a menu, and what is there.
     menu: ?struct { at: [2]f32, path: []const u32 } = null,
+    /// The key is held down, and this is not the first time.
+    repeat: bool = false,
+    /// Something was asked for by name, and no element has that action.
+    asked: ?[]const u8 = null,
+    pinch: ?struct { now: Pinch, path: []const u32 } = null,
     /// What the pointer drags, and how far it has moved since it was pressed.
     drag: ?struct { id: u32, by: [2]f32 } = null,
     /// Layers that the pointer was pressed away from.
@@ -221,6 +236,15 @@ pub const Ui = struct {
         ui.forget(ui.pending.pop().?);
     }
 
+    /// The element that was added or closed last. For components that return a
+    /// value, such as `widgets.select`, to change their look or focus them.
+    pub fn last(ui: *Ui) *Node {
+        return ui.pending.getLastOrNull() orelse {
+            ui.fail(error.NoElement);
+            return ui.root;
+        };
+    }
+
     fn forget(ui: *Ui, node: *const Node) void {
         _ = ui.index.remove(node.id);
         for (node.children.items) |child| ui.forget(child);
@@ -305,12 +329,12 @@ pub const Ui = struct {
     pub fn shortcut(ui: *Ui, keys: []const u8) bool {
         const now = ui.input.key orelse return false;
         const M = types.Modifiers;
-        const held = ui.input.modifiers;
+        const down = ui.input.modifiers;
         var mod = false;
         var shift = false;
         var alt = false;
         var rest = keys;
-        while (std.mem.indexOfScalar(u8, rest[0..@max(rest.len, 1) - 1], '+')) |i| {
+        while (std.mem.indexOfScalar(u8, rest[0 .. @max(rest.len, 1) - 1], '+')) |i| {
             const part = rest[0..i];
             if (std.ascii.eqlIgnoreCase(part, "mod")) mod = true else if (std.ascii.eqlIgnoreCase(part, "shift")) shift = true else if (std.ascii.eqlIgnoreCase(part, "alt")) alt = true else {
                 ui.fail(error.InvalidShortcut);
@@ -321,7 +345,7 @@ pub const Ui = struct {
         if (!std.ascii.eqlIgnoreCase(now, rest)) return false;
         // Shift is how some keyboards make "?" at all.
         const sign = rest.len == 1 and !std.ascii.isAlphanumeric(rest[0]) and rest[0] != ' ';
-        if (mod != (held & (M.control | M.meta) != 0) or alt != (held & M.alt != 0) or (!sign and shift != (held & M.shift != 0))) return false;
+        if (mod != (down & (M.control | M.meta) != 0) or alt != (down & M.alt != 0) or (!sign and shift != (down & M.shift != 0))) return false;
         if (!mod and !alt and rest.len == 1 and ui.host.viewer.core.editor != null) return false;
         if (ui.host.frame.?.scope) |id| for (ui.levels[0..@min(ui.depth, MAX_DEPTH)]) |level| {
             if (level.node.id == id) break;
@@ -361,6 +385,31 @@ pub const Ui = struct {
         return if (ui.take(drag.id == node.id)) drag.by else null;
     }
 
+    /// The pointer is still held down on this element. A drag is over once it
+    /// is not. If `dragged` says nothing then, it was cancelled.
+    pub fn held(ui: *const Ui, node: *const Node) bool {
+        return ui.host.viewer.core.pressed_node == node.id;
+    }
+
+    /// Take no more from this press, such as when Escape cancels a drag.
+    pub fn release(ui: *Ui) void {
+        ui.host.viewer.core.cancelPress();
+        ui.used = true;
+    }
+
+    /// The key that was pressed is held down, and this is not the first time.
+    pub fn repeated(ui: *const Ui) bool {
+        return ui.input.repeat;
+    }
+
+    /// An agent or a script asked for this action by name. Elements with that
+    /// `action` are clicked, so this is for what has no element now. Like
+    /// `shortcut`, it is not for the window behind a dialog.
+    pub fn asked(ui: *Ui) ?[]const u8 {
+        const name = ui.input.asked orelse return null;
+        return if (ui.host.frame.?.scope == null) name else null;
+    }
+
     /// Where the pointer is, from the top left of a keyed element as it is on
     /// screen. Null if it is not over it.
     pub fn pointerIn(ui: *const Ui, node: *const Node) ?[2]f32 {
@@ -391,6 +440,28 @@ pub const Ui = struct {
         offset.* = to;
         ui.input.scroll[axis] = 0;
         return ui.take(true);
+    }
+
+    /// How far the wheel turned over this element, across and down. For areas
+    /// that zoom or move by themselves. Lists and pages use `scrolled`.
+    pub fn wheel(ui: *Ui, node: *const Node) ?[2]f32 {
+        const by = ui.input.scroll;
+        if ((by[0] == 0 and by[1] == 0) or std.mem.indexOfScalar(u32, ui.input.under, node.id) == null) return null;
+        ui.input.scroll = .{ 0, 0 };
+        _ = ui.take(true);
+        return by;
+    }
+
+    /// The user pinches this element. `at` is from its top left.
+    pub fn pinched(ui: *Ui, node: *const Node) ?Pinch {
+        const pinch = ui.input.pinch orelse return null;
+        if (std.mem.indexOfScalar(u32, pinch.path, node.id) == null) return null;
+        const r = ui.host.frame.?.bounds(node.id) orelse return null;
+        ui.input.pinch = null;
+        _ = ui.take(true);
+        var now = pinch.now;
+        now.at = .{ now.at[0] - r.x, now.at[1] - r.y };
+        return now;
     }
 
     /// The user wants this layer closed: they pressed somewhere else, or Escape
@@ -504,6 +575,7 @@ pub const Ui = struct {
     /// Move the keyboard focus once this frame is laid out. All text in an
     /// input is then selected.
     pub fn focus(ui: *Ui, node: *const Node) void {
+        ui.host.blur_after = false;
         ui.host.focus_after = node.id;
         ui.host.select_after = true;
     }
@@ -512,6 +584,30 @@ pub const Ui = struct {
     pub fn focusEnd(ui: *Ui, node: *const Node) void {
         ui.host.focus_after = node.id;
         ui.host.select_after = false;
+    }
+
+    /// Take the keyboard focus from everything, such as after Enter in the only
+    /// field, or to close the keyboard of a phone.
+    pub fn blur(ui: *Ui) void {
+        ui.host.focus_after = null;
+        ui.host.blur_after = true;
+    }
+
+    /// Type this into the field that has the focus, as a key would. For keys on
+    /// screen: give them `flags.preserve_focus`. The field reports the edit
+    /// when it is built next.
+    pub fn insert(ui: *Ui, content: []const u8) void {
+        const f = if (ui.host.frame) |*f| f else return;
+        const result = f.router(0).dispatch(.{ .text = .{ .value = content } }) catch |err| return ui.fail(err);
+        ui.host.follow = .{ .result = .{ .handled = result.handled, .edited = result.edited } };
+        if (result.edited) |id| ui.host.follow.?.value = f.tree.node_index.get(id).?.props.value orelse "";
+        ui.used = true;
+    }
+
+    /// Select everything in the field that has the focus.
+    pub fn selectAll(ui: *Ui) void {
+        if (ui.host.viewer.core.editor) |*ed| ed.selectAll();
+        ui.used = true;
     }
 
     /// The width of a line of text, in the font of the interface.
@@ -713,6 +809,9 @@ pub const Host = struct {
     shown: u64 = 0,
     focus_after: ?u32 = null,
     select_after: bool = true,
+    blur_after: bool = false,
+    /// What the next build gets as its event. See `Ui.insert`.
+    follow: ?Input = null,
     /// Where the pointer was pressed, and on what.
     grabbed: struct { id: ?u32 = null, at: [2]f32 = .{ 0, 0 } } = .{},
     clicks: u32 = 0,
@@ -768,7 +867,11 @@ pub const Host = struct {
         if (!std.math.isFinite(m.x) or !std.math.isFinite(m.y)) return error.InvalidPoint;
         const selection: @import("../viewer/editor.zig").Selection = .{ .anchor = m.a, .caret = m.b };
         const ev: interaction.Event = switch (kind) {
-            .layout, .gesture => return .none,
+            .layout => return .none,
+            .gesture => {
+                for ([_]f32{ m.dx, m.dy, m.zoom }) |v| if (!std.math.isFinite(v)) return error.InvalidPoint;
+                return .{ .pinch = .{ .at = .{ m.x, m.y }, .by = .{ m.dx, m.dy }, .zoom = if (m.zoom > 0) m.zoom else 1 } };
+            },
             .frame => return .frame,
             .scroll => return .{ .scroll = .{ m.x, m.y } },
             .menu => return .{ .menu = .{ .at = .{ m.x, m.y }, .target = target } },
@@ -828,10 +931,14 @@ pub const Host = struct {
     pub fn begin(self: *Host, view: View, event: Event) !void {
         const same = view.width == self.view.width and view.height == self.view.height and view.stack == self.view.stack;
         self.phase = .idle;
+        // A phone's keyboard takes half the window once a field has the focus.
+        if (view.width != self.view.width or view.height != self.view.height) self.seen = null;
         self.view = view;
         self.viewer.animator.now = view.time;
         self.viewer.animator.still = view.still;
         self.focus_after = null;
+        self.blur_after = false;
+        self.follow = null;
         self.handled = false;
         self.replayed = event == .frame and self.frame != null and same and (self.due == null or (view.time orelse 0) < self.due.?);
         if (self.replayed) return;
@@ -852,6 +959,11 @@ pub const Host = struct {
                 var under: std.ArrayList(u32) = .empty;
                 if (f.router(0).layerAt(x, y)) |i| try beneath(f.arena, f.layers.items[i].root, x, y, &under);
                 in.under = under.items;
+            },
+            .pinch => |now| {
+                var path: std.ArrayList(u32) = .empty;
+                if (f.router(0).layerAt(now.at[0], now.at[1])) |i| try beneath(f.arena, f.layers.items[i].root, now.at[0], now.at[1], &path);
+                in.pinch = .{ .now = now, .path = path.items };
             },
             .menu => |m| {
                 const router = f.router(0);
@@ -883,7 +995,7 @@ pub const Host = struct {
                         in.result = .{ .handled = true, .activated = n.id };
                         break;
                     }
-                }
+                } else in.asked = name;
             },
             .input => |e| {
                 if (e == .input) switch (e.input.kind) {
@@ -923,6 +1035,7 @@ pub const Host = struct {
                 };
                 if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
                     in.key = e.input.key_name;
+                    in.repeat = e.input.phase == .repeat;
                     var path: std.ArrayList(u32) = .empty;
                     if (core.focus_node) |id| try around(f.arena, f, id, &path);
                     in.path = path.items;
@@ -1014,7 +1127,8 @@ pub const Host = struct {
         // and that another size.
         if (phase == .settle) self.settled += 1;
         if (!rebuild and try self.show(self.settled >= 3)) return null;
-        ui.input = .{};
+        ui.input = self.follow orelse .{};
+        self.follow = null;
         return try self.start(if (rebuild) .again else .settle);
     }
 
@@ -1121,6 +1235,8 @@ pub const Host = struct {
                 if (layer.root.flags().modal) try router.enter(layer.root.id);
             }
         }
+        if (self.blur_after and self.focus_after == null) try router.focus(null, false);
+        self.blur_after = false;
         // The element may have been built only in the first of two runs.
         if (self.focus_after) |id| if (f.tree.node_index.contains(id)) {
             self.focus_after = null;

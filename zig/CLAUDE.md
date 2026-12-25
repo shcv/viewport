@@ -29,18 +29,19 @@ src/
     slot_table.zig           SlotTable: DAG cells, compound states, themes, overrides
     encoding.zig             Every message in Isoform's tagged form: field tables, Encoder, Decoder
     encoding_test.zig        Tables against ../specs/schema, bytes against ../tests/golden/payloads.json
+    transport.zig            Unix sockets, with bounded queues
     props.zig                Deep copy of element properties, derived from the types
     golden.zig               Golden-vector conformance tests (reads ../tests/golden/)
   source/                   Source-side local state
-    controls.zig             Standard controls built from basic elements, styled through slots
-    dropdown.zig, dialog.zig Popup controls, placed in their own layer
-    collection.zig           Virtualized lists, shared columns, outlines
-    actions.zig              Named commands shared by keys, buttons and agents
+    controls.zig             Colors of the standard controls; older builders, only for C trees given whole
+    collection.zig           Virtualized lists, outlines
     navigation.zig           Pan and zoom for app-drawn areas
     ui.zig                   Component core: elements by key, events, state, passes
     widgets.zig              Standard controls, built only from ui.zig's public parts
     table.zig                Tables: columns, cells, editing, selection
     forms.zig                Forms: labels, problems, pages; color choice; confirm
+    remote.zig               App side of a connection: sends frames of `ui.zig` (../specs/remote.md, prototype)
+    remote_app.zig           The app that its demo, tests and benchmark share
     path.zig                 Outlines for `shape`: lines, curves, arcs, SVG paths
     source.zig               SourceState: pending + published state, deep-copy
                               ownership, flush()/commit()/discard() two-step
@@ -57,6 +58,7 @@ src/
     example.zig              Smoke test / usage example
     constraints.zig          Size rules between elements: dependency graph, loop detection
     embedded.zig             Viewer for apps that own their window and GPU (no platform code)
+    remote.zig               Viewer side of a connection; remote_demo, remote_bench and remote_test use it
     interaction.zig          Router: hit testing, layers, focus, Tab order, keys, drags
     place.zig                Where an element with a `place` goes
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry

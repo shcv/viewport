@@ -326,10 +326,8 @@ test "embedded controls share IDs, hit testing and semantics through modal overl
         try c.combo(30, .{ .name = "Finish", .value = "Wood", .expanded = true }),
     };
     try f.layoutRoot(.{ .id = 1, .node_type = .box, .props = .{}, .children = &kids });
-    var d = @import("../source/dropdown.zig").Dropdown{ .id = 40, .name = "Finish", .labels = &.{ "Wood", "Brick" } };
-    d.open();
-    const box = d.place(f.bounds(30).?, 360, 200, 150);
-    try f.overlay(try d.list(c), box, true);
+    var options = [_]types.VNode{ try c.listItem(41, .{ .label = "Wood" }), try c.listItem(43, .{ .label = "Brick" }) };
+    try f.overlay(.{ .id = 40, .node_type = .box, .props = .{ .role = .listbox, .name = "Finish" }, .children = &options }, .{ .x = 0, .y = 100, .width = 150, .height = 72 }, true);
     try f.router(0).tab(false);
     const state = try f.snapshot();
     try t.expectEqual(@as(?u32, 41), state.focus);

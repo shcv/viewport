@@ -386,6 +386,11 @@ int32_t vp_pressed(VpUi *ui, uint32_t id, const char *key);
 int32_t vp_shortcut(VpUi *ui, const char *keys);
 void vp_focus(VpUi *ui, uint32_t id);
 int32_t vp_hovered(VpUi *ui, uint32_t id);
+/* For areas that move or zoom by themselves: how far the wheel turned over it,
+ * across and down, or how two fingers moved. x and y are from its top left. */
+typedef struct VpPinch { float x, y, dx, dy, zoom; } VpPinch;
+int32_t vp_wheel(VpUi *ui, uint32_t id, float by[2]);
+int32_t vp_pinched(VpUi *ui, uint32_t id, VpPinch *pinch);
 /* The user pressed outside this layer, or Escape: stop building it. Ask after
  * building what is in it, every time. Escape goes to the highest that asks. */
 int32_t vp_dismissed(VpUi *ui, uint32_t id);

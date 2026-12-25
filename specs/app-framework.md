@@ -43,8 +43,8 @@ In order. State on 2026-12-23, evening. All of it is for embedded apps: none of 
 | 3 | App-drawn area | Lines, boxes, text and named objects work from C. The app's own GPU drawing works only from Rust |
 | 4 | Modifier keys, touch, pen, pointer capture, cursors | Done, including pinch and pan |
 | 5 | Text editing: caret, selection, clipboard, undo, IME, phone keyboards | Works on desktop and in browsers. Not tried on a real phone |
-| 6 | Layers: menus, dropdowns, tooltips, dialogs, focus trapping | Dropdowns and modal dialogs. No menus or tooltips |
-| 7 | Named actions, shared by keys, menus, buttons and agents | Done for Zig apps (`source/actions.zig`). In C, controls carry an action name and the app does the rest |
+| 6 | Layers: menus, dropdowns, tooltips, dialogs, focus trapping | Done: menus, choices, tooltips, dialogs, notices (`source/widgets.zig`) |
+| 7 | Named actions, shared by keys, menus, buttons and agents | Done. An element carries its action name and its keys. `ui.asked` gives the app names that have no element |
 | 8 | Browser host | Done: `host/web/viewport.js`, `runtime/` |
 | 9 | Accessibility: AccessKit on desktop, semantic HTML in browsers | Written. No screen reader has been tried |
 | 10 | Grid layout, tables, trees and virtualized lists | Building blocks in `source/collection.zig` |
@@ -480,4 +480,8 @@ Limits: desktop windows do not know the user's reduced-motion setting, only brow
 app uses `ui.animate`.
 
 **Not done, in order:**
-2. A markup layer in the style of QML, producing the same calls.
+1. A window for agents and shells, or a markup layer in the style of QML that produces the same calls. The owner has
+   not chosen which comes first.
+2. The open decisions in `remote.md`. Until then the remote parts are a prototype.
+3. The older `controls.zig` builders. Zig apps no longer use them (2026-12-25), but `vp_ui_layout` in C still does,
+   for trees that are given whole.

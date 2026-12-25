@@ -307,21 +307,6 @@ pub const Controls = struct {
         } };
     }
 
-    /// Build an entire split pane. The parent, divider and grip reserve
-    /// id through id+2. Keep stable IDs on the two panes themselves.
-    pub fn split(self: Controls, id: u32, first: VNode, second: VNode, o: Split) !VNode {
-        const children = try self.arena.alloc(VNode, 3);
-        children[0] = first;
-        children[1] = try self.splitter(id + 1, id, o);
-        children[2] = second;
-        const percent = children[1].props.range.?.value;
-        for ([_]usize{ 0, 2 }, [_]f32{ percent, 100 - percent }) |i, value| {
-            children[i].props.flex = value;
-            if (o.stacked) children[i].props.height = if (value == 0) .{ .number = 0 } else null else children[i].props.width = if (value == 0) .{ .number = 0 } else null;
-        }
-        return .{ .id = id, .node_type = .box, .children = children, .props = .{ .direction = if (o.stacked) .column else .row, .flex = 1 } };
-    }
-
     pub const Combo = struct {
         name: []const u8,
         value: []const u8,

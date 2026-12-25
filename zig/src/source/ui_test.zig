@@ -570,3 +570,132 @@ test "shortcuts know about fields and dialogs" {
     try t.expectEqualStrings("Ctrl+Shift+Z", w.keysLabel(&host.ui, "mod+shift+z"));
     try t.expectEqualStrings("Ctrl++", w.keysLabel(&host.ui, "mod++"));
 }
+
+test "areas get the wheel and pinches, and keys on screen type into the field" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var buffer: [32]u8 = undefined;
+    var text: []const u8 = "";
+    var zoom: f32 = 1;
+    var turned: f32 = 0;
+    var share: f32 = 50;
+    var focus: u32 = 0;
+    const steps = [_]ui_mod.Message{
+        .{ .kind = "layout" },
+        .{ .kind = "move", .x = 200, .y = 200 },
+        .{ .kind = "scroll", .y = 30 },
+        .{ .kind = "gesture", .x = 200, .y = 200, .zoom = 2 },
+        .{ .kind = "down", .x = 20, .y = 10 },
+        .{ .kind = "text", .text = "8" },
+        .{ .kind = "action", .text = "feet" },
+        .{ .kind = "action", .text = "all" },
+        .{ .kind = "text", .text = "9" },
+        .{ .kind = "key", .text = "Enter" },
+    };
+    for (steps, 0..) |step, i| {
+        try host.begin(.{ .width = 300, .height = 300 }, try host.read(step));
+        while (try host.next()) |ui| {
+            const field = w.fieldNode(ui, "field", .{ .name = "Height", .value = text });
+            if (ui.edited(field)) |s| {
+                @memcpy(buffer[0..s.len], s);
+                text = buffer[0..s.len];
+            }
+            if (ui.submitted(field)) ui.blur();
+            focus = field.id;
+            const key = w.buttonNode(ui, "feet", .{ .label = "Feet", .action = "feet" });
+            if (ui.clicked(key)) ui.insert("' ");
+            if (w.button(ui, "all", .{ .label = "All", .action = "all" })) ui.selectAll();
+            _ = ui.begin("parts", .box, .{ .direction = .row, .flex = 1 });
+            defer ui.end();
+            ui.look(ui.add("one", .box, .{})).flex = share;
+            if (w.splitter(ui, "between", .{ .name = "Parts", .percent = share })) |v| share = v;
+            const area = ui.add("map", .canvas, .{});
+            ui.look(area).flex = 100 - share;
+            if (ui.wheel(area)) |by| turned += by[1];
+            if (ui.pinched(area)) |p| zoom *= p.zoom;
+        }
+        _ = try host.finish();
+        const now = host.viewer.core.focus_node;
+        if (i == 2) try t.expectEqual(30, turned);
+        if (i == 3) try t.expectEqual(2, zoom);
+        if (i == 6) try t.expectEqualStrings("8' ", text);
+        if (i == 8) try t.expectEqualStrings("9", text);
+        if (i > 3 and i < 9) try t.expectEqual(focus, now);
+        if (i == 9) try t.expectEqual(null, now);
+    }
+}
+
+test "what has the focus stays in view when the window shrinks" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var field: u32 = 0;
+    for ([_]f32{ 600, 600, 200 }, 0..) |height, i| {
+        try host.begin(.{ .width = 300, .height = height }, if (i == 1) try host.read(.{ .kind = "focus", .target = field }) else .none);
+        while (try host.next()) |ui| {
+            const area = w.area(ui, "area", 8);
+            for (0..12) |n| {
+                const node = w.fieldNode(ui, n, .{ .name = "Field" });
+                if (n == 10) field = node.id;
+            }
+            area.end();
+        }
+        const f = try host.finish();
+        const r = f.bounds(field).?;
+        try t.expect(r.y >= 0 and r.y + r.height <= height);
+    }
+}
+
+test "actions without an element, keys held down, and drags the app ends" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var asked: u32 = 0;
+    var repeats: u32 = 0;
+    var held = false;
+    var open = false;
+    var stop = false;
+    var saves: u32 = 0;
+    const steps = [_]ui_mod.Message{
+        .{ .kind = "layout" },
+        .{ .kind = "action", .text = "hidden" },
+        .{ .kind = "down", .x = 20, .y = 100 },
+        .{ .kind = "move", .x = 40, .y = 100 },
+        .{ .kind = "move", .x = 60, .y = 100 },
+        .{ .kind = "up", .x = 60, .y = 100 },
+        .{ .kind = "key", .text = "s", .modifiers = types.Modifiers.control },
+        .{ .kind = "repeat", .text = "x" },
+        .{ .kind = "layout" },
+        .{ .kind = "action", .text = "hidden" }, // Behind the dialog.
+    };
+    for (steps, 0..) |step, i| {
+        stop = i == 4;
+        open = i >= 8;
+        try host.begin(.{ .width = 300, .height = 300 }, try host.read(step));
+        while (try host.next()) |ui| {
+            if (ui.asked()) |name| {
+                try t.expectEqualStrings("hidden", name);
+                asked += 1;
+            }
+            if (ui.repeated()) repeats += 1;
+            if (w.button(ui, "save", .{ .label = "Save", .shortcut = "mod+s", .disabled = true })) saves += 1;
+            // The disabled button has these keys, so this must not get them.
+            if (ui.shortcut("mod+s")) saves += 1;
+            const area = ui.add("area", .canvas, .{ .flex = 1 });
+            if (stop) ui.release();
+            held = ui.held(area);
+            if (open) {
+                _ = w.dialog(ui, "ask", "Sure?", 200);
+                ui.end();
+            }
+        }
+        _ = try host.finish();
+        switch (i) {
+            1 => try t.expectEqual(1, asked),
+            2, 3 => try t.expect(held),
+            4, 5 => try t.expect(!held),
+            else => {},
+        }
+    }
+    try t.expectEqual(1, asked);
+    try t.expectEqual(0, saves);
+    try t.expectEqual(1, repeats);
+}
