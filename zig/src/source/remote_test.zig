@@ -523,6 +523,11 @@ const Random = struct {
             if (r.uintLessThan(u8, 8) == 0) ui.extra(node).layer = 1 + r.uintLessThan(u8, 3);
             if (r.uintLessThan(u8, 8) == 0) ui.extra(node).place = .{ .side = .below, .gap = 2 };
             if (r.uintLessThan(u8, 10) == 0) ui.extra(node).collection = .{ .row = 1 + r.uintLessThan(u32, 4) };
+            if (r.uintLessThan(u8, 8) == 0) {
+                var path = ui.outline();
+                path.svg(([_][]const u8{ "M2 2L22 22", "M4 12C4 4 20 4 20 12Z" })[r.uintLessThan(usize, 2)]);
+                ui.shape(node, &path, .{ 24, 24 });
+            }
             // A reference to an element without a key.
             if (r.uintLessThan(u8, 10) == 0) {
                 const other = ui.add(null, .box, .{ .width = .{ .number = 30 } });
