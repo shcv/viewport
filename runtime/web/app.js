@@ -67,10 +67,11 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
       try { send("frame"); } catch (e) { fail(e); }
     }, snapshot.wake);
   }
-  function send(kind, { text = "", target = 0, x = 0, y = 0, modifiers = 0, a = 0, b = 0, dx = 0, dy = 0, zoom = 0 } = {}) {
+  function send(kind, { text = "", target = 0, x = 0, y = 0, modifiers = 0, a = 0, b = 0, dx = 0, dy = 0, zoom = 0, trail } = {}) {
     if (closed) return false;
+    if (trail && snapshot.trail) app.trail(trail());
     const handled = app.dispatch(kind, text, target, x, y, modifiers, a, b, dx, dy, zoom);
-    render();
+    if (!app.same()) render();
     return handled;
   }
   function resize() {

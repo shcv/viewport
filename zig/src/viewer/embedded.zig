@@ -313,6 +313,7 @@ pub const Frame = struct {
         if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScale;
         const a = self.arena;
         const atlas = &self.viewer.atlas;
+        self.viewer.effects.follows = false;
         const roots = try a.alloc(?*types.RenderNode, self.layers.items.len);
         const owners = try a.alloc(?*types.RenderNode, roots.len);
         const clips = try a.alloc(?Rect, roots.len);
@@ -375,6 +376,7 @@ pub const Frame = struct {
         // Precise enough for an hour, then it starts again.
         const seconds: f32 = if (animator.still) 0 else @floatCast(@mod(animator.now orelse 0, 3600_000) / 1000);
         if (!animator.still and animator.now != null and v.effects.uses(p.slot, "time")) animator.busy = true;
+        if (v.effects.uses(p.slot, "pointer")) v.effects.follows = true;
         const pointer = effects.Effects.pointer(v.core.pointer);
         const next: effects.Paint = .{
             .box = instances.scaleBox(p.box.x, p.box.y, p.box.width, p.box.height, scale),

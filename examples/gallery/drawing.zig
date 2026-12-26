@@ -39,6 +39,11 @@ pub const Drawing = struct {
     /// The next change belongs to the last step.
     joined: bool = false,
     canvas: u32 = 0,
+    /// Drawing by hand, on the page.
+    pen: bool = false,
+    ink: [4000]struct { at: [2]f32, first: bool } = undefined,
+    inked: usize = 0,
+    inking: bool = false,
 
     const Drag = struct {
         from: [2]f32,
@@ -91,6 +96,12 @@ pub const Drawing = struct {
             });
         }
 
+        /// From the screen to the page.
+        fn back(f: Fit, p: [2]f32) [2]f32 {
+            const q = f.navigation.unproject(f.area, p);
+            return .{ (q[0] - f.area.width / 2) / f.scale + PAGE[0] / 2, (q[1] - f.area.height / 2) / f.scale + PAGE[1] / 2 };
+        }
+
         fn rect(f: Fit, b: *const Block) Rect {
             const corner = f.point(b.x, b.y);
             const by = f.scale * f.navigation.zoom;
@@ -113,6 +124,8 @@ pub const Drawing = struct {
         if (w.button(ui, "in", .{ .label = "Zoom in", .icon = .plus, .icon_only = true })) d.zoom(ui, 1.25);
         if (w.button(ui, "fit", .{ .label = "Fit", .icon = .fit, .icon_only = true })) d.navigation.reset();
         if (w.checkbox(ui, "grid", .{ .label = "Grid", .checked = d.grid })) d.grid = !d.grid;
+        if (w.checkbox(ui, "pen", .{ .label = "Pen", .checked = d.pen })) d.pen = !d.pen;
+        if (d.inked > 0 and w.button(ui, "clear", .{ .label = "Clear" })) d.inked = 0;
         ui.end();
 
         const parts = ui.begin("parts", .box, .{ .flex = 1 });
@@ -166,7 +179,16 @@ pub const Drawing = struct {
     fn input(d: *Drawing, ui: *Ui, node: *const Node) void {
         const box = boundsOf(ui, node.id) orelse return;
         const p = [2]f32{ ui.host.pointer[0] - box.x, ui.host.pointer[1] - box.y };
-        const by = ui.dragged(node);
+        if (d.pen) {
+            const f = d.fit(box);
+            for (ui.stroke(node, .{}), 0..) |to, i| if (d.inked < d.ink.len) {
+                d.ink[d.inked] = .{ .at = f.back(to.at), .first = i == 0 and !d.inking };
+                d.inked += 1;
+                d.inking = true;
+            };
+            if (!ui.held(node)) d.inking = false;
+        }
+        const by = if (d.pen) null else ui.dragged(node);
         if (d.drag) |*drag| {
             if (by) |to| d.dragTo(box, drag, to);
             if (ui.pressed(node, "Escape")) {
@@ -262,6 +284,10 @@ pub const Drawing = struct {
             const on = i == d.selected;
             try area.draw(.box, r, .{ .background = .{ .literal = b.color }, .border_radius = 6, .border = .{ .width = .{ .uniform = if (on) 3 else 1 }, .color = if (on) .token(Token.focus_ring) else .token(Token.border) } });
             try area.draw(.text, .{ .x = r.x + 10, .y = r.y + 8, .width = @max(0, r.width - 20), .height = 20 }, .{ .content = b.name.get(), .color = .{ .literal = "#ffffff" }, .text_overflow = .ellipsis });
+        }
+        for (d.ink[0..d.inked], 0..) |p, i| {
+            const from = if (p.first) p.at else d.ink[i - 1].at;
+            try area.line(f.point(from[0], from[1]), f.point(p.at[0], p.at[1]), 3 * by, .token(Token.accent));
         }
         for (&d.blocks, 0..) |*b, i| {
             const about = try std.fmt.allocPrint(frame.arena, "{d:.0} from the left, {d:.0} from the top", .{ b.x, b.y });

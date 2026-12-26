@@ -728,6 +728,8 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, al
             } else chosen = number_of;
         }
         if (!stacked and ui.hovered(option)) {
+            // One that opened under the pointer waits for it to move.
+            if (s.rest != i) _ = ui.pointerIn(option);
             const now = ui.time() orelse REST;
             if (pointed and s.rest != i) {
                 s.rest = i;

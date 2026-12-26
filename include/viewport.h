@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 7u
+#define VP_ABI_VERSION 8u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -96,6 +96,9 @@ typedef struct VpFrame {
      * changes when anything else in it does. */
     VpBytes state;
     VpBytes data; /* What to write to the files that "requests" in the state asks to save. */
+    /* 1: the event changed nothing, and the rest of this is empty. Keep what
+     * the last frame had. Only for vp_begin. */
+    uint32_t same;
 } VpFrame;
 
 enum VpKind {
@@ -314,6 +317,8 @@ enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
  * a/b are anchor/caret in UTF-8 bytes for select/replace, click count
  * and pointer type for pointer events, or preedit caret (UINT32_MAX
  * means end) and unused. For blink, a indicates caret visibility.
+ * For move, data may have the points since the last one, each as three floats:
+ * x, y and how many milliseconds ago. Send them while the state says "trail".
  * For adjust, x is the new value. For scroll, x/y are deltas. Zero target requests hit testing. */
 typedef struct VpEvent {
     VpBytes kind, text;
@@ -469,7 +474,22 @@ int32_t vp_theme_color(VpUi *ui, const char *name, const char *light, const char
  * or the number of the line that is wrong, and then changes nothing. */
 int32_t vp_set_keys(VpUi *ui, const char *text);
 void vp_focus(VpUi *ui, uint32_t id);
+/* Moving the pointer runs the app only for what the last frame asked here.
+ * Otherwise vp_next returns 0 right away and the last frame is drawn again.
+ * Colors for VP_LOOK_HOVER and effects need no question.
+ *
+ * vp_hovered: runs when this changes. */
 int32_t vp_hovered(VpUi *ui, uint32_t id);
+/* Where the pointer is, from its top left. 0 if it is not over it. Runs for
+ * each frame in which it moved there. */
+int32_t vp_pointer_in(VpUi *ui, uint32_t id, float at[2]);
+/* How far it moved since it was pressed on this. Runs for each such frame. */
+int32_t vp_dragged(VpUi *ui, uint32_t id, float by[2]);
+/* Every point since the last frame while held down on this, for drawing by
+ * hand: how many there are. They last until the next frame is built. At most
+ * rate points a second, or all that the device reports if it is zero. */
+typedef struct VpPoint { float x, y; double time; } VpPoint;
+size_t vp_stroke(VpUi *ui, uint32_t id, float rate, const VpPoint **points);
 /* For areas that move or zoom by themselves: how far the wheel turned over it,
  * across and down, or how two fingers moved. x and y are from its top left. */
 typedef struct VpPinch { float x, y, dx, dy, zoom; } VpPinch;

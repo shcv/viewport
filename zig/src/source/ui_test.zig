@@ -773,6 +773,7 @@ test "actions without an element, keys held down, and drags the app ends" {
             // The disabled button has these keys, so this must not get them.
             if (ui.shortcut("mod+s")) saves += 1;
             const area = ui.add("area", .canvas, .{ .flex = 1 });
+            _ = ui.dragged(area);
             if (stop) ui.release();
             held = ui.held(area);
             if (open) {
@@ -928,4 +929,104 @@ test "an app's colors go below the user's, and by day and night" {
     try v.setDark(false);
     try v.setColors(.{});
     try t.expectEqualStrings(plain, try now(v, arena.allocator(), accent));
+}
+
+/// Rows that only look different under the pointer, one that asks, and areas
+/// to drag, to draw on and to point at.
+const Motion = struct {
+    builds: u32 = 0,
+    inside: bool = false,
+    at: ?[2]f32 = null,
+    by: ?[2]f32 = null,
+    rate: f32 = 0,
+    line: std.ArrayList(ui_mod.Trail.Point) = .empty,
+
+    fn step(m: *Motion, host: *Host, time: f64, message: ui_mod.Message) !u32 {
+        const before = m.builds;
+        try host.begin(.{ .width = 300, .height = 500, .time = time }, try host.read(message));
+        while (try host.next()) |ui| {
+            m.builds += 1;
+            _ = w.button(ui, "plain", .{ .label = "Plain" });
+            for ([_][]const u8{ "asks", "drag", "draw", "point" }) |key| {
+                const n = ui.add(key, .canvas, .{ .height = .{ .number = 100 }, .interactive = .focusable });
+                switch (key[1]) {
+                    's' => m.inside = ui.hovered(n),
+                    'o' => m.at = ui.pointerIn(n),
+                    else => if (key[2] == 'a' and key[3] == 'g') {
+                        if (ui.dragged(n)) |by| m.by = by;
+                    } else for (ui.stroke(n, .{ .rate = m.rate })) |p| try m.line.append(t.allocator, p),
+                }
+            }
+        }
+        const f = try host.finish();
+        if (!host.same) _ = try f.drawList(1);
+        return m.builds - before;
+    }
+};
+
+test "motion runs the app only for what it asked" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var m: Motion = .{};
+    defer m.line.deinit(t.allocator);
+    _ = try m.step(&host, 1, .{ .kind = "layout" });
+    const root = host.frame.?.tree.root.?;
+    const top = root.children.items[1].computed_layout.?.y;
+    const button = root.children.items[0].computed_layout.?;
+    // Another color, but nothing for the app.
+    try t.expectEqual(0, try m.step(&host, 2, .{ .kind = "move", .x = button.x + 5, .y = button.y + 5 }));
+    try t.expect(host.replayed and !host.same and host.viewer.core.hover_node == root.children.items[0].id);
+    // Nothing at all, once the color has changed.
+    try t.expectEqual(0, try m.step(&host, 500, .{ .kind = "frame" }));
+    try t.expectEqual(0, try m.step(&host, 501, .{ .kind = "move", .x = button.x + 7, .y = button.y + 5 }));
+    try t.expect(host.same);
+    // Going in and out, and not in between.
+    try t.expect(try m.step(&host, 604, .{ .kind = "move", .x = 20, .y = top + 50 }) > 0);
+    try t.expect(m.inside and !host.same);
+    try t.expectEqual(0, try m.step(&host, 605, .{ .kind = "move", .x = 30, .y = top + 50 }));
+    try t.expect(try m.step(&host, 606, .{ .kind = "move", .x = 30, .y = top + 150 }) > 0);
+    try t.expect(!m.inside);
+    // Every step over the one that asks where, and once when it leaves.
+    for ([_]f32{ 20, 30, -5 }, [_]?f32{ 20, 30, null }) |x, want| {
+        try t.expect(try m.step(&host, 607, .{ .kind = "move", .x = x, .y = top + 350 }) > 0);
+        try t.expectEqual(want, if (m.at) |p| p[0] else null);
+    }
+    // A drag, also outside.
+    _ = try m.step(&host, 608, .{ .kind = "down", .x = 20, .y = top + 150 });
+    try t.expect(try m.step(&host, 609, .{ .kind = "move", .x = 90, .y = 5 }) > 0);
+    try t.expectEqual(70, m.by.?[0]);
+    _ = try m.step(&host, 610, .{ .kind = "up", .x = 90, .y = 5 });
+    // A press on what does not follow it.
+    _ = try m.step(&host, 611, .{ .kind = "down", .x = 20, .y = top + 50 });
+    try t.expectEqual(0, try m.step(&host, 612, .{ .kind = "move", .x = 22, .y = top + 50 }));
+    _ = try m.step(&host, 613, .{ .kind = "up", .x = 22, .y = top + 50 });
+}
+
+test "a stroke has the points between frames, as many as asked for" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var m: Motion = .{};
+    defer m.line.deinit(t.allocator);
+    const points = [_][3]f32{ .{ 1, 1, 6 }, .{ 2, 2, 4 }, .{ 3, 3, 2 }, .{ 4, 4, 0 } };
+    for ([_]f32{ 0, 250 }, [_]usize{ 5, 4 }) |rate, count| {
+        m.rate = rate;
+        m.line.clearRetainingCapacity();
+        _ = try m.step(&host, 90, .{ .kind = "layout" });
+        const y = host.frame.?.tree.root.?.children.items[3].computed_layout.?.y;
+        try t.expect(!host.trailing());
+        _ = try m.step(&host, 100, .{ .kind = "down", .x = 10, .y = y + 10 });
+        try t.expect(host.trailing());
+        try t.expectEqual(1, m.line.items.len);
+        try t.expectEqual([2]f32{ 10, 10 }, m.line.items[0].at);
+        _ = try m.step(&host, 110, .{ .kind = "move", .x = 4, .y = 4, .data = std.mem.sliceAsBytes(&points) });
+        // Too soon for the slower rate, but the end is never lost.
+        const soon = try m.step(&host, 111, .{ .kind = "move", .x = 5, .y = y + 5 });
+        try t.expectEqual(rate == 0, soon > 0);
+        _ = try m.step(&host, 112, .{ .kind = "up", .x = 5, .y = y + 5 });
+        try t.expect(!host.trailing());
+        try t.expectEqual(count + 1 - @as(usize, if (rate == 0) 0 else 1), m.line.items.len);
+        try t.expectEqual([2]f32{ 5, 5 }, m.line.items[m.line.items.len - 1].at);
+        for (m.line.items[1..], m.line.items[0 .. m.line.items.len - 1]) |p, q| try t.expect(p.time > q.time);
+    }
+    try t.expectError(error.InvalidPoint, host.read(.{ .kind = "move", .data = "abc" }));
 }

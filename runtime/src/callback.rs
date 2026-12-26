@@ -63,6 +63,7 @@ pub struct Frame {
     scene: DrawList,
     state: Bytes,
     data: Bytes,
+    same: u32,
 }
 
 pub(crate) type Callback = unsafe extern "C" fn(*mut c_void, *const View, *const Input, *mut Frame) -> i32;
@@ -75,6 +76,8 @@ pub(crate) struct CApp {
     pub(crate) state: String,
     /// What to write to files, for the requests in the state.
     pub(crate) data: Vec<u8>,
+    /// The last event changed nothing.
+    pub(crate) same: bool,
     /// The user prefers less motion.
     pub(crate) less_motion: bool,
     /// "mod" in shortcuts is Command.
@@ -89,7 +92,7 @@ impl CApp {
         let (w,h) = gfx.size;
         if !scale.is_finite() || scale <= 0. { return Err("invalid display scale".into()); }
         let view = View { width: w as f32 / scale, height: h as f32 / scale, scale };
-        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new(), data: Vec::new(), less_motion: false, command_key: cfg!(target_os = "macos") };
+        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new(), data: Vec::new(), same: false, less_motion: false, command_key: cfg!(target_os = "macos") };
         app.device.painter = painter;
         app.event(Event::new("layout"))?;
         Ok(app)
@@ -116,6 +119,8 @@ impl CApp {
         let handled = unsafe { (self.callback)(self.user, &self.view, &input, frame.as_mut_ptr()) };
         if handled < 0 { return Err(format!("application rejected {} ({handled})", e.kind)); }
         let frame = unsafe { frame.assume_init() };
+        self.same = frame.same != 0;
+        if self.same { return Ok(handled != 0); }
         if frame.state.ptr.is_null() || frame.state.len == 0 { return Err("missing frame state".into()); }
         let state = unsafe { std::slice::from_raw_parts(frame.state.ptr, frame.state.len) };
         self.state.clear();

@@ -33,6 +33,8 @@ impl Drop for Client {
 #[wasm_bindgen]
 pub struct BrowserApp {
     app: CApp,
+    /// For the next "move".
+    trail: Vec<u8>,
     _client: Client,
     _table: Box<Table>,
     _text: Box<Context>,
@@ -59,13 +61,16 @@ impl BrowserApp {
         let update = client.update.ok_or("missing application callback")?;
         // SAFETY: all borrowed resources are owned by the returned wrapper.
         let app = unsafe { CApp::start(gfx, scale, update, client.user, painter) }?;
-        Ok(Self { app, _client: client, _table: table, _text: text })
+        Ok(Self { app, trail: Vec::new(), _client: client, _table: table, _text: text })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch(&mut self, kind: &str, text: &str, target: u32, x: f32, y: f32, modifiers: u32, a: u32, b: u32, dx: f32, dy: f32, zoom: f32) -> Result<bool,String> {
-        self.app.event(Event { kind, text, target, x, y, modifiers, a, b, dx, dy, zoom, data: &[] })
+        self.app.event(Event { kind, text, target, x, y, modifiers, a, b, dx, dy, zoom, data: &std::mem::take(&mut self.trail) })
     }
+    /// The points of the next "move". See "trail" in viewport.h.
+    pub fn trail(&mut self, points: &[f32]) { self.trail = points.iter().flat_map(|v| v.to_le_bytes()).collect(); }
+    pub fn same(&self) -> bool { self.app.same }
     /// The answer to a request. See "file" in viewport.h.
     pub fn file(&mut self, id: u32, status: u32, more: u32, text: &str, data: &[u8]) -> Result<bool,String> {
         self.app.event(Event { text, target: id, a: status, b: more, data, ..Event::new("file") })

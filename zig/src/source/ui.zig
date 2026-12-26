@@ -95,7 +95,9 @@ pub const Message = struct {
     /// Only for a file: its contents. `target` is the ID of the request, `a`
     /// is 0 for a file, 1 if the user canceled and 2 if it failed, and `b` is
     /// 1 if more files follow. `text` is the place, or what went wrong. A
-    /// place without a "/" is only a name.
+    /// place without a "/" is only a name. For "move" while the state says
+    /// "trail": the points since the last one, each as three 32-bit floats, x,
+    /// y and how many milliseconds ago.
     data: []const u8 = "",
 
     pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, gesture, inactive, action, frame, file, close };
@@ -115,6 +117,37 @@ const Entry = struct {
 pub const Flaw = struct { id: u32, message: []const u8 };
 
 const Level = struct { node: *Node, scope: u64, first: usize };
+
+/// What a build asked of the pointer. Other motion does not run the app.
+const Interest = struct {
+    id: u32,
+    what: What,
+    const What = enum { hover, drag, motion };
+};
+
+const Stroke = struct { id: u32, every: f64 };
+
+/// The points since the last build, while something with a `stroke` is held.
+pub const Trail = struct {
+    /// `time` is in milliseconds, as in `View`.
+    pub const Point = extern struct { at: [2]f32, time: f64 };
+
+    points: std.ArrayList(Point) = .empty,
+    /// When the last point was kept, and one after it that came too soon.
+    last: f64 = 0,
+    spare: ?Point = null,
+
+    fn add(self: *Trail, a: Allocator, p: Point, every: f64) !void {
+        // Half a millisecond for the clock of a device of the same rate.
+        if (every > 0 and p.time - self.last < every - 0.5) {
+            self.spare = p;
+            return;
+        }
+        self.spare = null;
+        self.last = p.time;
+        try self.points.append(a, p);
+    }
+};
 
 /// What the event did, in terms of the frame that was on screen.
 const Input = struct {
@@ -163,6 +196,8 @@ pub const Ui = struct {
     lifted: bool = false,
     /// What asked whether it was `dismissed`.
     closers: std.ArrayList(u32) = .empty,
+    interests: std.ArrayList(Interest) = .empty,
+    strokes: std.ArrayList(Stroke) = .empty,
     unkeyed: u32 = UNKEYED,
     /// What components reported so far. See `flaw`.
     flaws: std.ArrayList(Flaw) = .empty,
@@ -494,8 +529,38 @@ pub const Ui = struct {
     /// element. Keep what is dragged as it was then, and add this to it.
     /// Its first call is with zeros.
     pub fn dragged(ui: *Ui, node: *const Node) ?[2]f32 {
+        ui.listen(node, .drag);
         const drag = ui.input.drag orelse return null;
         return if (ui.take(drag.id == node.id)) drag.by else null;
+    }
+
+    /// Where the pointer went while held down on this element, since the last
+    /// build, from its top left. For drawing by hand: `dragged` has only the
+    /// last point. Starts with where it was pressed. Empty while nothing moved.
+    pub fn stroke(ui: *Ui, node: *const Node, o: struct {
+        /// The most points in a second. Zero takes all that the device reports.
+        rate: f32 = 0,
+    }) []const Trail.Point {
+        const host = ui.host;
+        const every: f64 = if (o.rate > 0) 1000 / @as(f64, o.rate) else 0;
+        ui.strokes.append(ui.arena, .{ .id = node.id, .every = every }) catch |err| ui.fail(err);
+        const trail = &host.trail;
+        if (trail.points.items.len == 0 or host.grabbed.id != node.id) return &.{};
+        const box = (if (host.frame) |*f| f.bounds(node.id) else null) orelse return &.{};
+        const out = ui.arena.alloc(Trail.Point, trail.points.items.len) catch |err| {
+            ui.fail(err);
+            return &.{};
+        };
+        for (out, trail.points.items) |*to, p| to.* = .{ .at = .{ p.at[0] - box.x, p.at[1] - box.y }, .time = p.time };
+        trail.points.clearRetainingCapacity();
+        _ = ui.take(true);
+        return out;
+    }
+
+    /// Build again when this may have changed. Without it, moving the pointer
+    /// draws the last frame again.
+    fn listen(ui: *Ui, node: *const Node, what: Interest.What) void {
+        ui.interests.append(ui.arena, .{ .id = node.id, .what = what }) catch |err| ui.fail(err);
     }
 
     /// The pointer is still held down on this element. A drag is over once it
@@ -524,8 +589,10 @@ pub const Ui = struct {
     }
 
     /// Where the pointer is, from the top left of a keyed element as it is on
-    /// screen. Null if it is not over it.
-    pub fn pointerIn(ui: *const Ui, node: *const Node) ?[2]f32 {
+    /// screen. Null if it is not over it. After asking, each frame in which the
+    /// pointer moved over it is built again.
+    pub fn pointerIn(ui: *Ui, node: *const Node) ?[2]f32 {
+        ui.listen(node, .motion);
         const f = if (ui.host.frame) |*f| f else return null;
         const r = f.bounds(node.id) orelse return null;
         const x = ui.host.pointer[0] - r.x;
@@ -608,8 +675,10 @@ pub const Ui = struct {
     }
 
     /// The pointer is over this element, and not over something inside it that
-    /// takes input itself.
-    pub fn hovered(ui: *const Ui, node: *const Node) bool {
+    /// takes input itself. After asking, the app is built again when this
+    /// changes. Colors for "hover" need no question: the viewer sets them.
+    pub fn hovered(ui: *Ui, node: *const Node) bool {
+        ui.listen(node, .hover);
         return ui.host.viewer.core.hover_node == node.id;
     }
 
@@ -993,6 +1062,14 @@ pub const Host = struct {
     /// The frame on screen is drawn again as it is, so do not add to what is
     /// on its surfaces.
     replayed: bool = false,
+    /// Nothing at all changed. What was last drawn and said about it holds.
+    same: bool = false,
+    /// What the frame on screen asked of the pointer, in its memory.
+    interests: []const Interest = &.{},
+    strokes: []const Stroke = &.{},
+    trail: Trail = .{},
+    /// The points in between of the event last read.
+    between: std.ArrayList([3]f32) = .empty,
     ui: Ui = undefined,
     view: View = .{ .width = 0, .height = 0 },
     phase: enum { idle, ready, first, again, settle } = .idle,
@@ -1016,6 +1093,8 @@ pub const Host = struct {
         self.known.deinit(self.allocator);
         self.sizes.deinit(self.allocator);
         self.opened.deinit(self.allocator);
+        self.trail.points.deinit(self.allocator);
+        self.between.deinit(self.allocator);
         for (&self.arenas) |*a| a.deinit();
         self.files.deinit();
         self.viewer.deinit();
@@ -1026,6 +1105,13 @@ pub const Host = struct {
         const kind = std.meta.stringToEnum(Message.Kind, m.kind) orelse return error.UnknownEvent;
         const core = &self.viewer.core;
         const target: ?u32 = if (m.target != 0) m.target else null;
+        self.between.clearRetainingCapacity();
+        if (kind == .move) {
+            if (m.data.len % 12 != 0) return error.InvalidPoint;
+            try self.between.resize(self.allocator, m.data.len / 12);
+            @memcpy(std.mem.sliceAsBytes(self.between.items), m.data);
+            for (self.between.items) |p| for (p) |v| if (!std.math.isFinite(v)) return error.InvalidPoint;
+        }
         if (!std.math.isFinite(m.x) or !std.math.isFinite(m.y)) return error.InvalidPoint;
         const selection: @import("../viewer/editor.zig").Selection = .{ .anchor = m.a, .caret = m.b };
         const ev: interaction.Event = switch (kind) {
@@ -1174,14 +1260,90 @@ pub const Host = struct {
         self.handled = false;
         self.taken = false;
         self.files.sent();
-        self.replayed = event == .frame and self.frame != null and same and (self.due == null or (view.time orelse 0) < self.due.?);
+        self.same = false;
+        const early = self.frame != null and same and (self.due == null or (view.time orelse 0) < self.due.?);
+        self.replayed = event == .frame and early;
         if (self.replayed) {
             self.frame.?.stack = view.stack;
             return;
         }
+        const before = self.pointing();
+        const from = self.pointer;
         const input: Input = if (self.frame) |*f| try self.dispatch(f, event) else .{};
+        try self.follows(event);
+        if (early and event == .input and event.input == .input and event.input.input.kind == .pointer_move and !self.concerns(&input, before.hover, from)) {
+            self.replayed = true;
+            self.handled = input.result.handled;
+            self.same = std.meta.eql(before, self.pointing()) and before.pressed == null and !self.viewer.animator.busy and !self.viewer.effects.follows;
+            return;
+        }
         self.ui.input = input;
         self.phase = .ready;
+    }
+
+    /// What motion can change by itself.
+    fn pointing(self: *Host) struct { hover: ?u32, pressed: ?u32, focus: ?u32, cursor: types.Cursor, modifiers: u32, dark: bool } {
+        const core = &self.viewer.core;
+        return .{
+            .hover = core.hover_node,
+            .pressed = core.pressed_node,
+            .focus = core.focus_node,
+            .cursor = if (self.frame) |*f| f.router(0).cursor() else .default,
+            .modifiers = core.modifiers,
+            .dark = core.theme_is_dark,
+        };
+    }
+
+    /// Whether the app asked about something that this motion changed.
+    fn concerns(self: *Host, in: *const Input, over: ?u32, from: [2]f32) bool {
+        const r = in.result;
+        if (self.bar != null or r.activated != null or r.edited != null or r.adjusted != null or r.submitted != null) return true;
+        if (self.trail.points.items.len > 0) return true;
+        const now = self.viewer.core.hover_node;
+        for (self.interests) |i| switch (i.what) {
+            .hover => if (over != now and (i.id == over or i.id == now)) return true,
+            .drag => if (in.drag) |d| if (d.id == i.id) return true,
+            .motion => if (self.frame.?.bounds(i.id)) |b| for ([_][2]f32{ from, self.pointer }) |p| {
+                if (p[0] >= b.x and p[1] >= b.y and p[0] < b.x + b.width and p[1] < b.y + b.height) return true;
+            },
+        };
+        return false;
+    }
+
+    /// Whether to send every point of the pointer, not one for each frame.
+    /// They are the data of a "move": x, y and how many milliseconds ago.
+    pub fn trailing(self: *const Host) bool {
+        return self.stroked() != null and self.viewer.core.pressed_node != null;
+    }
+
+    fn stroked(self: *const Host) ?Stroke {
+        const id = self.grabbed.id orelse return null;
+        for (self.strokes) |s| if (s.id == id) return s;
+        return null;
+    }
+
+    /// Note where a stroke went.
+    fn follows(self: *Host, event: Event) !void {
+        if (event != .input or event.input != .input) return;
+        const trail = &self.trail;
+        const now = self.view.time orelse 0;
+        const kind = event.input.input.kind;
+        if (kind == .pointer_down or kind == .click) {
+            trail.points.clearRetainingCapacity();
+            trail.last = -std.math.inf(f64);
+            trail.spare = null;
+        }
+        const s = self.stroked() orelse return;
+        switch (kind) {
+            .pointer_down => try trail.add(self.allocator, .{ .at = self.pointer, .time = now }, 0),
+            .pointer_move => if (self.viewer.core.pressed_node == s.id) {
+                for (self.between.items) |p| try trail.add(self.allocator, .{ .at = .{ p[0], p[1] }, .time = now - @max(0, p[2]) }, s.every);
+                if (self.between.items.len == 0) try trail.add(self.allocator, .{ .at = self.pointer, .time = now }, s.every);
+            },
+            // The end counts, however soon it comes.
+            .pointer_up => if (trail.spare) |p| try trail.add(self.allocator, p, 0),
+            else => {},
+        }
     }
 
     fn dispatch(self: *Host, f: *embedded.Frame, event: Event) !Input {
@@ -1369,6 +1531,7 @@ pub const Host = struct {
             .wake = self.wait(),
             .issues = frame.issues.items,
             .unsaved = self.unsaved,
+            .trail = self.trailing(),
             .requests = self.files.requests.items,
         }, .{});
     }
@@ -1450,6 +1613,9 @@ pub const Host = struct {
         self.current +%= 1;
         self.frame = f;
         self.closers = self.ui.closers.items;
+        self.interests = self.ui.interests.items;
+        self.strokes = self.ui.strokes.items;
+        self.trail.points.clearRetainingCapacity();
         self.shown = self.pass;
         return true;
     }

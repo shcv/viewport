@@ -238,6 +238,34 @@ static int check_library(const VpTextTable *table) {
         CHECK(!vp_ui_frame(ui, &frame));
     }
     CHECK(page == 1 && height == 102);
+    /* Motion runs the app only where it asked, and a stroke has every point. */
+    float dots[] = {12, 10, 3, 15, 10, 1};
+    VpEvent moves[] = {
+        {.kind = BYTES("layout"), .time = 1},
+        {.kind = BYTES("move"), .x = 290, .y = 190, .time = 2},
+        {.kind = BYTES("move"), .x = 291, .y = 190, .time = 3},
+        {.kind = BYTES("down"), .x = 10, .y = 10, .time = 10},
+        {.kind = BYTES("move"), .x = 15, .y = 10, .time = 20, .data = {(const uint8_t *)dots, sizeof(dots)}},
+    };
+    size_t builds[COUNT(moves)] = {0}, dotted = 0;
+    float far = 0, by[2] = {0};
+    for (size_t i = 0; i < COUNT(moves); ++i) {
+        CHECK(!vp_begin(ui, &moves[i], 300, 200, 1, 0));
+        while (vp_next(ui) > 0) {
+            ++builds[i];
+            uint32_t pad = vp_add(ui, "pad", &(VpNode){.kind = VP_SURFACE, .label = "Pad", .height = 100});
+            const VpPoint *points;
+            size_t n = vp_stroke(ui, pad, 0, &points);
+            dotted += n;
+            if (n) far = points[n - 1].x;
+            vp_dragged(ui, pad, by);
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(frame.same == (i == 1 || i == 2) && (frame.same || frame.state.len));
+    }
+    CHECK(builds[0] && !builds[1] && !builds[2] && builds[3] && builds[4]);
+    CHECK(dotted == 3 && far == 15 && by[0] == 5);
     /* A mistake is an error from vp_next, never a crash. */
     CHECK(!vp_begin(ui, NULL, 300, 200, 1, 0));
     while (vp_next(ui) > 0) {

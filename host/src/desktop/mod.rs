@@ -23,6 +23,8 @@ use winit::{
 /// plus any other app-specific data. All event coordinates are logical.
 pub trait Application {
     fn state(&self) -> &str;
+    /// The last event changed nothing: neither the state nor what to draw.
+    fn same(&self) -> bool { false }
     fn dispatch(&mut self, window: &Window, event: Event) -> Result<bool, String>;
     /// What to write to the files that "requests" in the state asks to save.
     fn data(&self) -> &[u8] { &[] }
@@ -118,6 +120,9 @@ struct State {
     unsaved: bool,
     #[serde(default)]
     requests: Vec<files::Request>,
+    /// Wants every point of the pointer, not only the last for each frame.
+    #[serde(default)]
+    trail: bool,
 }
 
 const BLINK: Duration = Duration::from_millis(530);
@@ -171,6 +176,10 @@ struct Surface<A> {
     asked: u32,
     closing: bool,
     motion: Option<Motion>,
+    /// The points of that motion, if the page wants them.
+    trail: Vec<(Point, Instant)>,
+    /// The last motion changed nothing, so the next one likely does not either.
+    idle: bool,
     /// The frame being built is drawn right after.
     drawing: bool,
     /// The last frame is on the screen, and asked for another one.
@@ -227,8 +236,13 @@ impl<A: Application> Surface<A> {
         Ok(())
     }
 
-    /// Send it with the next frame.
+    /// Send it with the next frame, or at once if it is likely to need none.
     fn later(&mut self, next: Motion) -> Result<(), String> {
+        if let Motion::Move { at, .. } = next && self.state.trail { self.trail.push((at, Instant::now())); }
+        if self.idle && self.motion.is_none() && matches!(next, Motion::Move { .. }) {
+            self.motion = Some(next);
+            return self.catch_up().map(|_| ());
+        }
         let both = match self.motion {
             None => Some(next),
             Some(first) => first.with(next),
@@ -282,8 +296,10 @@ impl<A: Application> Surface<A> {
             self.caret_on = true;
             self.blink = None;
         }
+        let moved = event.kind == "move";
         let handled = self.app.dispatch(&self.window, event)?;
-        self.publish()?;
+        self.idle = moved && self.app.same();
+        if !self.app.same() { self.publish()?; }
         Ok(handled)
     }
 
@@ -295,7 +311,9 @@ impl<A: Application> Surface<A> {
             { count = n % 3 + 1; }
             self.clicks = Some((Instant::now(), p, count));
         }
-        self.send(Event { kind, x: p.x, y: p.y, a: count, b: u32::from(touch), modifiers: self.modifiers, ..Event::default() })?;
+        let data: Vec<u8> = std::mem::take(&mut self.trail).into_iter().filter(|_| kind == "move")
+            .flat_map(|(p, at)| [p.x, p.y, at.elapsed().as_secs_f32() * 1000.]).flat_map(f32::to_le_bytes).collect();
+        self.send(Event { data: &data, kind, x: p.x, y: p.y, a: count, b: u32::from(touch), modifiers: self.modifiers, ..Event::default() })?;
         Ok(())
     }
 
@@ -476,7 +494,7 @@ where
                 app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
                 mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
                 focused: false, caret_on: true, blink: None, wake: None, hold: None, ime: false,
-                proxy: self.proxy.clone(), asked: 0, closing: false, motion: None, drawing: false, lively: false,
+                proxy: self.proxy.clone(), asked: 0, closing: false, motion: None, trail: Vec::new(), idle: false, drawing: false, lively: false,
             };
             s.publish()?;
             s.window.set_visible(true);

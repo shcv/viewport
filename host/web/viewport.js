@@ -431,7 +431,13 @@ export class ViewportHost {
         if (this.drag !== "scroll") send("cancel");
         this.drag = "scroll";
         this.scroll(prev.y - p.y, prev.x - p.x);
-      } else send("move", p);
+      } else send("move", { ...p, trail: () => {
+        const last = e.getCoalescedEvents?.() ?? [];
+        return new Float32Array((last.length ? last : [e]).flatMap(q => {
+          const { x, y } = point(q);
+          return [x, y, Math.max(0, performance.now() - q.timeStamp)];
+        }));
+      } });
     });
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) on(stage, type, e => {
       if (!this.pointers.delete(e.pointerId)) return;

@@ -647,8 +647,33 @@ drawing at all, and clicks waited behind it. Measured with a debug build, the ga
 three seconds: 2 drawings and a delay of up to 14 s before, 418 drawings and up to 16 ms after.
 
 - Any other event first sends the motion that waits, so the order never changes. Scrolling adds up; of moves, the last counts.
-- So an app does not see each point of a fast stroke. A drawing app would need the points in between: not done.
+- An app that needs each point in between asks for them (below).
 - Browsers already join motion for each frame.
+
+### What motion runs the app (2026-12-26)
+
+Moving the pointer runs the app only if it asked about something that the motion changed. Asking is also how it listens,
+so there is no second list that can get out of date:
+
+| In the frame on screen, the app called | It runs |
+|---|---|
+| nothing about the pointer | never. Hover colors, effects and cursors are the viewer's |
+| `ui.hovered(node)` | when the pointer enters or leaves it |
+| `ui.pointerIn(node)` | for each frame in which the pointer moved over it, and when it leaves |
+| `ui.dragged(node)` | for each frame while it is held |
+| `ui.stroke(node, .{ .rate = 60 })` | the same, with every point in between, or at most so many a second |
+
+- Otherwise the last frame is drawn again, as when only time has passed (`Host.replayed`). If the motion changed nothing
+  that shows, nothing is drawn or sent to screen readers either (`Host.same`, `VpFrame.same`).
+- The window collects the points in between only while the state says `trail`: the element held down asked for a stroke.
+- **For apps:** motion no longer runs an app by accident. One that watched for a "move" event, or for its own data to
+  change, must ask with one of these, or with `ui.wake`. In C: `vp_hovered`, `vp_pointer_in`, `vp_dragged`, `vp_stroke`.
+- Remote apps still get the pointer once per frame. Sending them only what they asked for is not done.
+- This is the subscription model of protocol.md §6.0 (cells with a rate and an attached policy), used inside one process:
+  the question is the subscription.
+
+Rejected: a separate list of events that an app listens for. It repeats what the code already says, and an entry left out
+is a mistake that nothing reports.
 
 ### Files, and closing the window (2026-12-26)
 

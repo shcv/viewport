@@ -393,6 +393,20 @@ try {
       assert.equal(await spot("Input"), "100 from the left, 160 from the top");
       await fit.click();
     }
+    // The pen gets every point while it is down, and no block moves.
+    const trail = () => page.evaluate(() => window.viewport.snapshot().trail);
+    await by("checkbox", "Pen").click();
+    const paper = { x: Math.round(corner.x + 20), y: Math.round(corner.y + 20), width: 80, height: 50 };
+    const blank = await pixels(paper);
+    await drag([paper.x + 10, paper.y + 10], 60, 30);
+    assert.equal(await trail(), true);
+    await page.mouse.up();
+    assert.equal(await trail(), false);
+    await page.waitForTimeout(100);
+    assert(!blank.equals(await pixels(paper)), "the pen draws nothing");
+    await by("button", "Clear").click();
+    await by("checkbox", "Pen").click();
+    assert.equal(await spot("Input"), "100 from the left, 160 from the top");
     // The divider, beside and then below the drawing.
     const split = by("separator", "Drawing and properties");
     assert.equal(await split.getAttribute("aria-orientation"), "vertical");

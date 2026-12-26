@@ -42,7 +42,12 @@ pub const App = struct {
         try host.viewer.setDark(g.dark);
         if (!host.replayed) try g.drawing.draw(host);
         const frame = try host.finish();
-        out.scene = @bitCast(try frame.drawList(view.scale));
+        out.same = @intFromBool(host.same);
+        if (host.same) return host.handled;
+        // The frame may be drawn many times, so not in its own memory.
+        var shown = frame.*;
+        shown.arena = a;
+        out.scene = @bitCast(try shown.drawList(view.scale));
         const state = try host.state(a, frame);
         const data = host.files.data.items;
         out.state = .{ .ptr = state.ptr, .len = state.len };

@@ -41,6 +41,8 @@ pub const Effects = struct {
     revision: u32 = 0,
     /// For the user to turn off. Then all have their plain color.
     allowed: bool = true,
+    /// One that shows depends on where the pointer is.
+    follows: bool = false,
     /// Elements that are, or just were, hovered or pressed.
     states: std.AutoArrayHashMapUnmanaged(u32, State) = .empty,
 

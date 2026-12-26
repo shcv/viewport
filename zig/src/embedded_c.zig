@@ -16,7 +16,7 @@ const Look = vp.types.Look;
 const Token = vp.slots.TokenSlot;
 const SPECIAL: u32 = 0x8000_0000;
 
-const Presentation = extern struct { scene: vp.embedded.DrawList, state: c.VpBytes, data: c.VpBytes };
+const Presentation = extern struct { scene: vp.embedded.DrawList, state: c.VpBytes, data: c.VpBytes, same: u32 = 0 };
 
 comptime {
     for (.{ .{ Presentation, c.VpFrame }, .{ vp.embedded.DrawList, c.VpDrawList }, .{ vp.pictures.Picture, c.VpPicture }, .{ vp.effects.Source, c.VpEffectSource }, .{ vp.effects.Paint, c.VpPaint }, .{ vp.shared_text.Table, c.VpTextTable }, .{ vp.text_stack.Span, c.VpSpan }, .{ vp.text_stack.WeightRun, c.VpWeightRun } }) |pair| {
@@ -572,6 +572,11 @@ const App = struct {
             self.host.frame = (try self.getFrame()).*;
             _ = try self.host.finish();
         }
+        if (self.components and self.host.same) {
+            out.* = std.mem.zeroes(Presentation);
+            out.same = 1;
+            return;
+        }
         var f = (try self.getFrame()).*;
         f.arena = self.scratch.allocator();
         try f.router(0).reconcile();
@@ -993,6 +998,30 @@ export fn vp_focus(app: *App, id: u32) void {
 export fn vp_hovered(app: *App, id: u32) i32 {
     const ui, const node = nodeOf(app, id) orelse return 0;
     return @intFromBool(ui.hovered(node));
+}
+
+export fn vp_pointer_in(app: *App, id: u32, at: *[2]f32) i32 {
+    const ui, const node = nodeOf(app, id) orelse return 0;
+    at.* = ui.pointerIn(node) orelse return 0;
+    return 1;
+}
+
+export fn vp_dragged(app: *App, id: u32, by: *[2]f32) i32 {
+    const ui, const node = nodeOf(app, id) orelse return 0;
+    by.* = ui.dragged(node) orelse return 0;
+    return 1;
+}
+
+comptime {
+    std.debug.assert(@sizeOf(c.VpPoint) == @sizeOf(vp.ui.Trail.Point) and @offsetOf(c.VpPoint, "time") == @offsetOf(vp.ui.Trail.Point, "time"));
+}
+
+export fn vp_stroke(app: *App, id: u32, rate: f32, points: *?[*]const c.VpPoint) usize {
+    points.* = null;
+    const ui, const node = nodeOf(app, id) orelse return 0;
+    const all = ui.stroke(node, .{ .rate = if (std.math.isFinite(rate)) rate else 0 });
+    points.* = @ptrCast(all.ptr);
+    return all.len;
 }
 
 export fn vp_dismissed(app: *App, id: u32) i32 {
