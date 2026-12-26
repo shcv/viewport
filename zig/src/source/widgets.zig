@@ -1036,7 +1036,7 @@ pub fn list(ui: *Ui, key: anytype, o: List) Rows {
     node.props.name = o.name;
     const s = ui.state("list", Rows.State, .{});
     s.window.configure(std.math.cast(u32, o.count) orelse std.math.maxInt(u32), o.row_height, ui.size(node)[1]);
-    const part = s.window.visible(2, ui.ahead(node));
+    const part = s.window.visible(2, ui.ahead(node.id, .down));
     node.props.scroll_top = part.scroll_top;
     ui.extra(node).extent = .{ .height = s.window.pitch * @as(f32, @floatFromInt(o.count)), .y = @floatCast(s.window.y(part.first)) };
     const look = ui.arena.create(types.Look) catch |err| look: {

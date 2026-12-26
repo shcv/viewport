@@ -553,6 +553,11 @@ pub const NodeProps = struct {
     scroll_left: ?f32 = null,
     /// For a scroll area whose app builds only the part on screen.
     extent: ?Extent = null,
+    /// The scroll areas that this one moves with, sideways and up and down: a
+    /// table's header with its rows, or its fixed columns. The app still sets
+    /// both positions. This tells a viewer that moves one of them by itself.
+    scroll_left_with: ?u32 = null,
+    scroll_top_with: ?u32 = null,
     /// The slot of a data schema. Rows sent for it belong to this area's text.
     schema: ?u32 = null,
     place: ?Place = null,
@@ -633,7 +638,7 @@ pub const Own = Part(&.{
 
 /// What few elements have. Takes space only in those that do.
 pub const Extra = Part(&.{
-    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "place", "layer", "source", "shape", "unknown_props",
+    "collection", "range", "runs", "rules", "text_alt", "extent", "schema", "style", "place", "layer", "source", "shape", "scroll_left_with", "scroll_top_with", "unknown_props",
 });
 
 pub const no_look: Look = .{};

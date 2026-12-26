@@ -218,7 +218,7 @@ fn drawn(node: *const RenderNode) ?[2]f32 {
 
 const Insets = struct { top: f32, right: f32, bottom: f32, left: f32 };
 
-fn insetsOf(node: *const RenderNode) Insets {
+pub fn insetsOf(node: *const RenderNode) Insets {
     var pad = Insets{ .top = 0, .right = 0, .bottom = 0, .left = 0 };
     if (node.look.padding) |p| {
         switch (p) {

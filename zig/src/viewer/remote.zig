@@ -21,6 +21,8 @@ const interaction = @import("interaction.zig");
 const core_mod = @import("viewer_core.zig");
 const TextStack = @import("text_stack.zig").TextStack;
 const remote = @import("../source/remote.zig");
+const layout = @import("layout.zig");
+const Token = @import("../core/slots.zig").TokenSlot;
 const Timer = @import("../core/platform.zig").Timer;
 const Node = types.RenderNode;
 
@@ -63,6 +65,8 @@ pub const Screen = struct {
     now: ?f64 = null,
     /// How long the app took to answer, and what that is being measured with.
     round_trip: f64 = 0,
+    /// How many rows on screen stand for ones that are not here yet.
+    placeholders: usize = 0,
     probe: ?struct { seq: u32, sent: f64 } = null,
     /// Cell writes waiting to be sent.
     writes: std.ArrayList(types.CellUpdateWire) = .empty,
@@ -83,9 +87,9 @@ pub const Screen = struct {
         seq: ?u32 = null,
         /// The app has answered, and this only keeps the speed.
         over: bool = false,
-        /// When it last moved, and how fast, in units per millisecond.
+        /// When it last moved, and how fast, in units per millisecond, x then y.
         moved: f64 = 0,
-        speed: f64 = 0,
+        speed: [2]f64 = .{ 0, 0 },
     };
 
     /// A pause this long ends a movement.
@@ -263,9 +267,11 @@ pub const Screen = struct {
         self.bind();
         self.frame = null;
         _ = self.shown.reset(.retain_capacity);
-        var f = try self.arranged(root, null);
+        var f = try self.arranged(root, &.{});
+        self.placeholders = 0;
         // How far the app has built is known only after layout.
-        if (try self.guess(&f)) |to| f = try self.arranged(root, to);
+        const guesses = try self.guess(&f);
+        if (guesses.len > 0) f = try self.arranged(root, guesses);
         self.frame = f;
 
         const router = f.router(0);
@@ -297,14 +303,19 @@ pub const Screen = struct {
         }
     }
 
-    const Guess = struct { id: u32, at: [2]f32 };
+    const Guess = struct { id: u32, at: [2]f32, missing: ?Missing = null };
 
-    fn arranged(self: *Screen, root: *const Node, guesses: ?[]const Guess) !embedded.Frame {
+    fn arranged(self: *Screen, root: *const Node, guesses: []const Guess) !embedded.Frame {
         const a = self.shown.allocator();
         var f = self.viewer.begin(a, self.stack, @floatFromInt(self.width), @floatFromInt(self.height));
         f.tree.root = try copy(a, root, &f.tree.node_index, false);
-        for (guesses orelse &.{}) |g| {
+        for (guesses) |g| {
             const node = f.tree.node_index.get(g.id).?;
+            if (g.missing) |m| {
+                var stand: Stand = .{ .a = a, .index = &f.tree.node_index, .stack = self.stack };
+                try stand.fill(node, m);
+                self.placeholders += m.count;
+            }
             const start = node.extra.extent orelse types.Extent{};
             node.props.scroll_left = g.at[0] - start.x;
             node.props.scroll_top = g.at[1] - start.y;
@@ -314,10 +325,11 @@ pub const Screen = struct {
     }
 
     /// Where to show the scroll areas that have not been answered: where the
-    /// user wants them, but not beyond what the app has built.
-    fn guess(self: *Screen, f: *const embedded.Frame) !?[]const Guess {
-        if (self.asked.count() == 0) return null;
+    /// user wants them. Rows that the app has not built yet are stood in for.
+    /// Where that cannot be, it stops at what there is.
+    fn guess(self: *Screen, f: *const embedded.Frame) ![]const Guess {
         var out: std.ArrayList(Guess) = .empty;
+        if (self.asked.count() == 0) return out.items;
         var gone: std.ArrayList(u32) = .empty;
         const a = self.shown.allocator();
         var it = self.asked.iterator();
@@ -328,15 +340,38 @@ pub const Screen = struct {
             };
             if (entry.value_ptr.over) continue;
             const now = remote.offsets(node);
-            const range = held(node);
-            var to = now;
-            for (&to, entry.value_ptr.to, range) |*x, wanted, r| if (r) |ends| {
-                x.* = std.math.clamp(wanted, @min(ends[0], x.*), @max(ends[1], x.*));
-            };
-            if (to[0] != now[0] or to[1] != now[1]) try out.append(a, .{ .id = node.id, .at = to });
+            const to = place(node, entry.value_ptr.to);
+            if (to.at[0] == now[0] and to.at[1] == now[1]) continue;
+            try out.append(a, to);
+            // And what moves with it.
+            var nodes = f.tree.node_index.valueIterator();
+            while (nodes.next()) |n| {
+                const other = n.*;
+                if (other == node or other.node_type != .scroll) continue;
+                const with = [2]bool{ other.extra.scroll_left_with == node.id, other.extra.scroll_top_with == node.id };
+                if (!with[0] and !with[1]) continue;
+                var at = remote.offsets(other);
+                for (&at, with, to.at, now) |*x, moves, new, old| if (moves) {
+                    x.* += new - old;
+                };
+                var g: Guess = .{ .id = other.id, .at = at };
+                if (with[1]) g = place(other, at);
+                try out.append(a, g);
+            }
         }
         for (gone.items) |id| _ = self.asked.remove(id);
-        return if (out.items.len > 0) out.items else null;
+        return out.items;
+    }
+
+    fn place(node: *const Node, wanted: [2]f32) Guess {
+        var to: Guess = .{ .id = node.id, .at = remote.offsets(node) };
+        const range = held(node);
+        for (&to.at, wanted, range) |*x, want, ends| x.* = std.math.clamp(want, @min(ends[0], x.*), @max(ends[1], x.*));
+        if (wanted[1] != to.at[1]) if (missing(node, wanted[1], range[1][1])) |m| {
+            to.at[1] = wanted[1];
+            to.missing = m;
+        };
+        return to;
     }
 
     /// Move the focus where the app wants it. The protocol has no message for
@@ -409,17 +444,20 @@ pub const Screen = struct {
             if (to[0] == base[0] and to[1] == base[1]) continue;
             var asked: Asked = .{ .to = to, .over = !self.answers };
             if (self.now) |now| {
-                const far = @abs(to[1] - base[1]);
                 const last = old orelse Asked{ .to = base, .moved = now - PAUSE };
                 const took = now - last.moved;
                 asked.moved = now;
-                asked.speed = if (took >= PAUSE) far / @as(f64, PAUSE) else last.speed + (far / @max(took, 1) - last.speed) * 0.3;
+                for (&asked.speed, last.speed, to, base) |*speed, was, x_, from| {
+                    const far = x_ - from;
+                    speed.* = if (took >= PAUSE) far / @as(f64, PAUSE) else was + (far / @max(took, 1) - was) * 0.3;
+                }
             }
             try self.asked.put(self.gpa, node.id, asked);
             moved = true;
             // How far it will have gone when the answer is here, and half as
             // much again, as nobody scrolls evenly.
-            const ahead: f64 = @min(MAX_NUMBER, @ceil(asked.speed * self.round_trip * 1.5));
+            var ahead: [2]f64 = undefined;
+            for (&ahead, asked.speed) |*far, speed| far.* = std.math.clamp(@round(speed * self.round_trip * 1.5), -MAX_NUMBER, MAX_NUMBER);
             self.listening = true;
             defer self.listening = false;
             self.bind();
@@ -427,7 +465,8 @@ pub const Screen = struct {
                 .{ .key = "target", .value = .{ .number = @floatFromInt(node.id) } },
                 .{ .key = "scrollTop", .value = .{ .number = to[1] } },
                 .{ .key = "scrollLeft", .value = .{ .number = to[0] } },
-                .{ .key = "ahead", .value = .{ .number = ahead } },
+                .{ .key = "aheadTop", .value = .{ .number = ahead[1] } },
+                .{ .key = "aheadLeft", .value = .{ .number = ahead[0] } },
             });
             if (self.failed) |err| return err;
         }
@@ -623,21 +662,155 @@ fn beneath(a: Allocator, node: *Node, x: f32, y: f32, out: *std.ArrayList(*Node)
     for (node.children.items) |child| try beneath(a, child, x, y, out);
 }
 
-/// The positions at which a scroll area shows only what the app has built, x
-/// then y. Null if it should not move by itself that way.
-fn held(node: *const Node) [2]?[2]f32 {
-    const r = node.computed_layout orelse return .{ null, null };
+/// The first and last positions at which a scroll area shows only what the app
+/// has built, x then y.
+fn held(node: *const Node) [2][2]f32 {
+    const r = node.computed_layout orelse return @splat(.{ 0, 0 });
     const most = limits(node);
     const start = node.extra.extent orelse return .{ .{ 0, most[0] }, .{ 0, most[1] } };
-    var bottom: f32 = r.y;
+    // A row is as wide as all of its cells would be, so look at those it has.
+    var end = [2]f32{ r.x, r.y };
     for (node.children.items) |child| if (child.computed_layout) |c| {
-        bottom = @max(bottom, c.y + c.height);
+        end[1] = @max(end[1], c.y + c.height);
+        if (child.children.items.len == 0) end[0] = @max(end[0], c.x + c.width);
+        for (child.children.items) |cell| if (cell.computed_layout) |x| {
+            end[0] = @max(end[0], x.x + x.width + layout.insetsOf(child).right);
+        };
     };
-    const end = bottom - r.y + remote.offsets(node)[1];
-    // Rows are as wide as all their columns, whichever were built, and a
-    // table's header has to move with them. So sideways the app decides.
-    return .{ null, .{ start.y, if (end + 1 >= start.height) most[1] else @min(most[1], end - r.height) } };
+    const at = remote.offsets(node);
+    var out: [2][2]f32 = undefined;
+    for (&out, end, at, most, [_]f32{ r.x, r.y }, [_]f32{ r.width, r.height }, [_]f32{ start.x, start.y }, [_]f32{ start.width, start.height }) |*o, e, position, m, edge, size, from, full| {
+        const built = e - edge + position;
+        o.* = .{ from, if (built + 1 >= full) m else @min(m, built - size) };
+    }
+    return out;
 }
+
+/// Rows to stand in for those that `extent` says are there and the app has not
+/// built. They are as high as the ones it has, on average.
+const Missing = struct {
+    model: *const Node,
+    pitch: f32,
+    gap: f32,
+    count: usize,
+    /// Rows between these and the nearest one that is here, out of sight.
+    skipped: f32,
+    before: bool,
+};
+
+fn missing(node: *const Node, wanted: f32, last: f32) ?Missing {
+    const rows = node.children.items;
+    const extent = node.extra.extent orelse return null;
+    const size = node.computed_layout.?.height;
+    // One child is not a list.
+    if (rows.len < 2 or size <= 0) return null;
+    const gap = node.look.gap orelse 0;
+    const top = extent.y;
+    const bottom = last + size;
+    const pitch = (bottom - top + gap) / @as(f32, @floatFromInt(rows.len));
+    if (!(pitch >= 4)) return null;
+    const before = wanted < top;
+    // From the nearest row that is here to both ends of what is to be seen.
+    const near, const far, const room = if (before)
+        .{ top - wanted - size, top - wanted, top }
+    else
+        .{ wanted - bottom - gap, wanted + size - bottom, extent.height - bottom };
+    const more = @floor((room + 0.5) / pitch);
+    const skipped = @min(more, @max(0, @floor(near / pitch)));
+    const count = @min(more, @ceil(far / pitch)) - skipped;
+    if (!(count >= 1) or count > 4096) return null;
+    return .{ .model = if (before) rows[0] else rows[rows.len - 1], .pitch = pitch, .gap = gap, .count = @intFromFloat(count), .skipped = skipped, .before = before };
+}
+
+/// Makes placeholders: the boxes of a row that is here, with bars for what they
+/// hold. They cannot be used, and have no meaning for assistive technology.
+const Stand = struct {
+    a: Allocator,
+    index: *std.AutoHashMap(u32, *Node),
+    stack: ?*const TextStack,
+    /// Far from the numbers that apps give out.
+    next: u32 = std.math.maxInt(u32) - 1,
+
+    fn fill(s: *Stand, area: *Node, m: Missing) !void {
+        var rows: std.ArrayList(*Node) = .empty;
+        const space = m.skipped * m.pitch - m.gap;
+        if (!m.before and m.skipped > 0) try rows.append(s.a, try s.box(.{ .height = .{ .number = space } }));
+        for (0..m.count) |_| {
+            const row = try s.like(m.model);
+            var look = row.look.*;
+            // The area gives the width.
+            look.width = m.model.look.width;
+            look.height = .{ .number = m.pitch - m.gap };
+            row.look = try s.keep(look);
+            try rows.append(s.a, row);
+        }
+        if (!m.before) return area.children.appendSlice(s.a, rows.items);
+        if (m.skipped > 0) try rows.append(s.a, try s.box(.{ .height = .{ .number = space } }));
+        try area.children.insertSlice(s.a, 0, rows.items);
+        const extra = try s.a.create(types.Extra);
+        extra.* = area.extra.*;
+        extra.extent.?.y -= (m.skipped + @as(f32, @floatFromInt(m.count))) * m.pitch;
+        area.extra = extra;
+    }
+
+    fn keep(s: *Stand, look: types.Look) !*const types.Look {
+        const out = try s.a.create(types.Look);
+        out.* = look;
+        return out;
+    }
+
+    fn box(s: *Stand, look: types.Look) !*Node {
+        while (s.index.contains(s.next)) s.next -= 1;
+        const out = try s.a.create(Node);
+        out.* = .{ .id = s.next, .node_type = .box, .props = .{}, .look = try s.keep(look), .extra = &types.no_extra, .children = .empty, .computed_layout = null, .allocator = s.a };
+        try s.index.put(out.id, out);
+        return out;
+    }
+
+    fn bar(s: *Stand, width: f32, height: f32) !*Node {
+        return s.box(.{ .width = .{ .number = width }, .height = .{ .number = height }, .border_radius = 3, .background = .token(Token.border) });
+    }
+
+    fn like(s: *Stand, of: *const Node) Allocator.Error!*Node {
+        const r = of.computed_layout.?;
+        if (of.node_type == .text) {
+            const content = of.props.content orelse "";
+            const wide = if (of.extra.runs != null) r.width else if (s.stack) |stack|
+                stack.measureLine(content, layout.lookOptions(stack, of.look)).width
+            else
+                layout.textWidth(content, layout.scaleFor(of.look.size));
+            const out = try s.box(.{
+                .width = .{ .number = r.width },
+                .height = .{ .number = r.height },
+                .direction = .row,
+                .@"align" = .center,
+                .justify = switch (of.look.text_align orelse .left) {
+                    .left => .start,
+                    .center => .center,
+                    .right => .end,
+                },
+            });
+            const high = @round(@min(r.height, (of.look.size orelse 14) * 0.6));
+            if (wide >= 1) try out.children.append(s.a, try s.bar(@min(r.width, @ceil(wide)), high));
+            return out;
+        }
+        if (of.node_type != .box or of.extra.shape != null) return s.bar(r.width, r.height);
+        var look = of.look.*;
+        look.width = .{ .number = r.width };
+        look.height = .{ .number = r.height };
+        look.flex = null;
+        // They come and go at once.
+        look.transition = null;
+        look.enter = null;
+        look.exit = null;
+        const out = try s.box(look);
+        for (of.children.items) |child| {
+            if (child.computed_layout == null or child.extra.place != null or child.extra.layer != null) continue;
+            try out.children.append(s.a, try s.like(child));
+        }
+        return out;
+    }
+};
 
 /// How far a scroll area can go, x then y.
 fn limits(node: *const Node) [2]f32 {

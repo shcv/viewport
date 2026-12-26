@@ -3,7 +3,8 @@
 **Status: proposed.** Built in Zig, and waiting for the owner's decisions.
 
 A component app (`zig/src/source/ui.zig`) runs in one process and its viewer in another. They talk in
-the messages of [protocol.md](./protocol.md). What was added to it: `answers` in PATCH, and `ahead` in the scroll cell.
+the messages of [protocol.md](./protocol.md). What was added to it: `answers` in PATCH, `aheadTop` and `aheadLeft` in the
+scroll cell, and the properties `scrollLeftWith` and `scrollTopWith`.
 
 | File (under `zig/src/`) | What it does |
 |---|---|
@@ -50,24 +51,30 @@ what controls mean (the app could not then decide it).
 ### The viewer scrolls first (built 2026-12-26)
 
 The viewer moves what it holds at once, and the app's answer replaces the guess. Components need no code for it, and rows
-can hold any control. Four parts:
+can hold any control. Six parts:
 
-1. **Lists build more than what shows.** `Ui.ahead(node)` says how far, before and after. In process it is nothing. Over a
-   connection it is 256 units each way, or more if the viewer asks. `table` and `list` use it, and so can an app's own.
-2. **The viewer says how much it wants.** The scroll cell has `ahead`: how far beyond the new position, in the direction
-   it goes. That is the speed times the measured round trip, and half as much again. The app gives at most four windows.
-   Only the viewer sees both numbers, so an app needs no knowledge of the connection.
+1. **Lists build more than what shows.** `Ui.ahead` says how far, before and after, down and across. In process it is
+   nothing. Over a connection it is 256 units each way, or more if the viewer asks. `table` (rows and columns) and `list`
+   use it, and so can an app's own.
+2. **The viewer says how much it wants.** The scroll cell has `aheadTop` and `aheadLeft`: how far beyond the new position,
+   negative for up and left. That is the speed times the measured round trip, and half as much again. The app gives at
+   most four windows. Only the viewer sees both numbers, so an app needs no knowledge of the connection.
 3. **A PATCH says what it answers.** `answers` is the sequence number of the last viewer message it takes into account.
    The app must answer ENV and each write of the scroll cell, with an empty PATCH if nothing changed. Otherwise a viewer
    could not tell "not yet" from "no", for example while a cell being edited holds the table in place. A viewer that has
    never seen `answers` does not guess.
-4. **A guess goes no further than what is built.** The rest appears when the answer is here.
-
-An area with an `extent` is guessed only up and down. A table builds only the columns that show, and its header is an area
-of its own that has to move with them. An area that holds all its content is guessed both ways.
+4. **What moves together says so.** A table's header has `scrollLeftWith` naming its rows, so the viewer moves both.
+   Columns that stay in place beside the rows would use `scrollTopWith`.
+5. **Rows that are not here yet get placeholders.** `extent` is the evidence that they exist. The viewer copies the
+   nearest row it has: its boxes and backgrounds, with bars for what they hold. The height is the average of the rows that
+   are here. They have no role, name or behavior, so nobody can press them or hear them read out. This needs a list of at
+   least two rows.
+6. **Otherwise a guess stops at what is built.** So does scrolling sideways beyond the columns that are here: they differ
+   from each other, so there is nothing to copy.
 
 Rejected: matching the app's position against those asked for (it cannot see a refusal, and rows added by a running log
-look like one); a fixed large margin (three windows of rows in every frame, and still too little for a fast flick).
+look like one); a fixed large margin (three windows of rows in every frame, and still too little for a fast flick); a
+row template from the app (more for every app to do, and the rows show it already).
 
 ### Size and text metrics travel in ENV
 
@@ -179,18 +186,19 @@ every 16 ms.
 | Typed text, caret, hover look, press look | at once | at once | at once |
 | What the app makes of it (text elsewhere, a count, a tooltip) | 20 ms | 50 ms | 100 ms |
 
-Scrolling, in frames of 16 ms that show less than the user asked for, and the furthest behind in units (a row is 32):
+The wheel at 2000 units a second was up to 1, 3 and 6 rows behind before the viewer scrolled first. Now no movement is ever
+behind. What can be missing is the content of rows, for which placeholders show. In frames of 16 ms, and the most
+placeholders at once, of about 13 rows on screen:
 
 | Round trip | 20 ms | 50 ms | 100 ms | From the app |
 |---|---|---|---|---|
-| Wheel, 2000 units a second, before this was built | 60 of 60, 32 | 60 of 60, 96 | 60 of 60, 192 | |
-| Wheel, the same | none | none | none | 11 kB |
-| Flick from 6000 units a second, slowing down | none | 5 of 90, 99 | 8 of 90, 322 | 12 kB |
-| Flick from 12,000 units a second | 6 of 90, 100 | 6 of 90, 438 | 9 of 90, 884 | 20 kB |
-| The same without `ahead` in the scroll cell | 6 of 90, 100 | 21 of 90, 438 | 34 of 90, 884 | 20 kB |
+| Wheel, 2000 units a second, either way | none | none | none | 11 kB |
+| Flick from 6000 units a second, slowing down | none | 5 of 90, 4 rows | 8 of 90, 11 rows | 12 kB |
+| Flick from 12,000 units a second | 6 of 90, 4 rows | 6 of 90, 13 rows | 9 of 90, 13 rows | 20 kB |
 
-Nothing typed or scrolled was lost. A fast flick from rest runs out of rows until the first answer is here. Simulated, so
-no lost packets or uneven delays. Not tried with a real network or by hand.
+Without `aheadTop` the last row would be 6, 21 and 34 of 90, for the same bytes. Nothing typed or scrolled was lost. A fast
+flick from rest runs out of rows until the first answer is here. Simulated, so no lost packets or uneven delays. Not
+tried with a real network or by hand.
 
 ## Next: a proxy, then predictions
 

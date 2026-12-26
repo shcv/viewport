@@ -182,6 +182,8 @@ const own_fields = [_]Entry{
     .{ .id = 27, .prop = "schema" },
     .{ .id = 28, .prop = "source" },
     .{ .id = 29, .prop = "shape" },
+    .{ .id = 30, .prop = "scroll_left_with" },
+    .{ .id = 31, .prop = "scroll_top_with" },
 };
 
 const SplitRange = @typeInfo(@FieldType(types.ValueRange, "split")).optional.child;

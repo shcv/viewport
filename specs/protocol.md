@@ -460,7 +460,7 @@ evidence for every property is in `research/property-review.org`.
 | Outline | `shape` (§4.8) |
 | Size | `width` `height` `flex` `minWidth` `minHeight` `maxWidth` `maxHeight` `rules` |
 | Text | `content` `runs` `face` `size` `weight` `color` `decoration` `textAlign` `textOverflow` `minTextSize` `lineHeight` `italic` |
-| Scroll | `scrollTop` `scrollLeft` `extent` `schema` |
+| Scroll | `scrollTop` `scrollLeft` `scrollTopWith` `scrollLeftWith` `extent` `schema` |
 | Input | `value` `placeholder` `inputMode` `maxLength` |
 | Picture | `picture` `fit` |
 | Meaning and actions | `role` `name` `description` `action` `collection` `range` `interactive` `tabIndex` `textAlt` `cursor` |
@@ -474,6 +474,9 @@ evidence for every property is in `research/property-review.org`.
 - **`shadow`** is full under the element, fades over `blur` on both sides of its edge, and takes no room.
 - **`extent`** is `{width, height, x, y}`: the size of everything, and where the built part starts in it.
   `scrollTop` and `scrollLeft` count from that part, so they stay exact in a list of a billion rows.
+  A viewer may show placeholders for what `extent` says exists and was not sent.
+- **`scrollLeftWith`** and **`scrollTopWith`** name another scroll area that this one moves with, such as a table's rows for
+  its header. The app still sets both positions. A viewer that scrolls before the app answers moves both by as much.
 - **`maxLength`** counts Unicode code points and limits only what a person enters, never a value from the app.
 - **The flag `secret`** shows dots, on one line. Viewers do not copy the text, put it in a text projection or give it to
   assistive technology, but the value still travels to the viewer.
@@ -810,12 +813,12 @@ subsystem itself and will get its own carrier decision there.
 | 131  | click            | occurrence | `{target, x, y, button, clickCount}`               |
 | 132  | key              | occurrence | `{key, phase: press\|repeat\|release, target}`     |
 | 133  | text-commit      | occurrence | `{target, text, source: keyboard\|ime\|paste\|autocomplete}` |
-| 134  | scroll-position  | continuous | `{target, scrollTop, scrollLeft, ahead?}`          |
+| 134  | scroll-position  | continuous | `{target, scrollTop, scrollLeft, aheadTop?, aheadLeft?}` |
 | 135  | modifier-state   | continuous | `{modifiers}` bitmask                              |
 | 136  | input-modality   | ambient    | `{modality: keyboard\|pointer\|touch}`             |
 
-`ahead` in scroll-position asks the app to build this much, in the same units, beyond what will show, in the direction of the
-movement. The app may give less.
+`aheadTop` and `aheadLeft` in scroll-position ask the app to build this much, in the same units, beyond what will show:
+below and to the right, or above and to the left if negative. The app may give less.
 
 The viewer-side input-event vocabulary (§6.2) describes what viewers feed
 into their own input pipeline (`sendInput` in the reference viewers); those

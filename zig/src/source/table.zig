@@ -121,6 +121,8 @@ const Edit = struct { row: usize, key: u64, column: usize };
 const State = struct {
     window: Window = .{},
     x: f64 = 0,
+    /// The element that the rows were in last time.
+    body: u32 = 0,
     // The current cell.
     row: usize = 0,
     column: usize = 0,
@@ -164,6 +166,8 @@ pub const Table = struct {
     starts: []const f32,
     total: f32,
     body: *Node,
+    /// The header.
+    clip: *Node,
     view: [2]f32 = .{ 0, 0 },
     /// Below the rows, for the bar that shows how far it is scrolled sideways.
     foot: f32 = 0,
@@ -591,6 +595,7 @@ pub const Table = struct {
         const s = t.s;
         // A scroll area only to cut it off. It moves with the rows.
         const clip = ui.begin("header", .scroll, .{ .border = .{ .width = .{ .sides = .{ 0, 0, 1, 0 } }, .color = .token(Token.border) }, .background = .token(Token.surface_raised) });
+        t.clip = clip;
         ui.look(clip).height = .{ .number = t.o.row_height + 1 };
         clip.props.scroll_left = @floatCast(s.x - t.starts[t.shown[0]]);
         ui.extra(clip).extent = .{ .width = 1, .height = 1 };
@@ -685,7 +690,7 @@ pub fn begin(ui: *Ui, key: anytype, o: Options) *Table {
     node.props.name = o.name;
     const s = ui.state("table", State, .{});
     const t = ui.arena.create(Table) catch @panic("out of memory");
-    t.* = .{ .ui = ui, .node = node, .first = 0, .end = 0, .shown = &.{}, .o = o, .s = s, .body = node, .order = &.{}, .widths = &.{}, .starts = &.{}, .total = 0 };
+    t.* = .{ .ui = ui, .node = node, .first = 0, .end = 0, .shown = &.{}, .o = o, .s = s, .body = node, .clip = node, .order = &.{}, .widths = &.{}, .starts = &.{}, .total = 0 };
     build(t) catch |err| ui.fail(err);
     return t;
 }
@@ -766,8 +771,9 @@ fn build(t: *Table) !void {
     for (t.order) |i| measuring = measuring or s.fitting & bit(i) != 0;
     if (t.view[0] > 0 and !measuring) {
         const x: f32 = @floatCast(s.x);
-        while (from + 1 < to and starts[t.order[from + 1]] <= x) from += 1;
-        while (to > from + 1 and starts[t.order[to - 1]] >= x + t.view[0]) to -= 1;
+        const ahead = ui.ahead(s.body, .across);
+        while (from + 1 < to and starts[t.order[from + 1]] <= x - ahead[0]) from += 1;
+        while (to > from + 1 and starts[t.order[to - 1]] >= x + t.view[0] + ahead[1]) to -= 1;
     }
     t.shown = t.order[from..to];
 
@@ -786,10 +792,12 @@ fn build(t: *Table) !void {
 
     const body = ui.begin("rows", .scroll, .{ .flex = 1, .role = .rowgroup });
     t.body = body;
+    s.body = body.id;
+    ui.extra(t.clip).scroll_left_with = body.id;
     t.foot = if (t.view[0] > 0 and t.total > t.view[0]) BAR else 0;
     s.window.configure(std.math.lossyCast(u32, o.count), o.row_height, @max(0, t.view[1] - t.foot));
     if (s.show and !s.head) s.window.reveal(std.math.lossyCast(u32, s.row));
-    const part = s.window.visible(1, ui.ahead(body));
+    const part = s.window.visible(1, ui.ahead(body.id, .down));
     t.first = part.first;
     t.end = part.end;
     body.props.scroll_top = part.scroll_top;
@@ -797,7 +805,7 @@ fn build(t: *Table) !void {
     ui.extra(body).extent = .{ .width = t.total, .height = s.window.pitch * @as(f32, @floatFromInt(o.count)) + t.foot, .x = starts[t.shown[0]], .y = @floatCast(s.window.y(part.first)) };
 
     const row_look = try a.create(types.Look);
-    row_look.* = .{ .direction = .row, .@"align" = .center, .gap = 2 * PAD, .padding = .{ .sides = .{ 0, 0, 0, PAD } }, .width = .{ .number = t.total }, .height = .{ .number = s.window.pitch }, .background = tint(.item), .cursor = .default };
+    row_look.* = .{ .direction = .row, .@"align" = .center, .gap = 2 * PAD, .padding = .{ .sides = .{ 0, PAD, 0, PAD } }, .width = .{ .number = t.total }, .height = .{ .number = s.window.pitch }, .background = tint(.item), .cursor = .default };
     t.row_look = row_look;
     t.looks = try a.alloc(types.Look, n);
     t.extras = try a.alloc(types.Extra, n);

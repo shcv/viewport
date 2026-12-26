@@ -312,6 +312,8 @@ fn remap(a: Allocator, extra: *const types.Extra, ids: *const std.AutoHashMapUnm
         p.anchor = to(ids, v);
     };
     if (out.source) |v| out.source = to(ids, v);
+    if (out.scroll_left_with) |v| out.scroll_left_with = to(ids, v);
+    if (out.scroll_top_with) |v| out.scroll_top_with = to(ids, v);
     if (out.collection) |*info| {
         info.active = to(ids, info.active);
         info.controls = to(ids, info.controls);
@@ -639,12 +641,15 @@ pub const Session = struct {
     fn scrolled(self: *Session, v: RawObject) !void {
         const id = self.targetOf(v) orelse return;
         const f = if (self.host.frame) |*f| f else return;
-        const ahead = std.math.clamp(number(v, "ahead") orelse 0, 0, MAX_AHEAD * self.view.height);
         const node = f.tree.node_index.get(id) orelse return;
         const at = offsets(node);
         const left = number(v, "scrollLeft") orelse return error.BadValue;
         const top = number(v, "scrollTop") orelse return error.BadValue;
-        if (top != at[1]) self.host.reach = .{ .id = id, .ahead = if (top > at[1]) .{ 0, ahead } else .{ ahead, 0 } };
+        self.host.reach.id = id;
+        for (&self.host.reach.ahead, [_][]const u8{ "aheadLeft", "aheadTop" }, [_]f32{ self.view.width, self.view.height }) |*ahead, name, size| {
+            const by = std.math.clamp(number(v, name) orelse 0, -MAX_AHEAD * size, MAX_AHEAD * size);
+            ahead.* = .{ @max(0, -by), @max(0, by) };
+        }
         try self.step(.{ .scroll = .{ left - at[0], top - at[1] } }, null);
     }
 };

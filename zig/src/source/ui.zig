@@ -446,12 +446,13 @@ pub const Ui = struct {
     }
 
     /// How much to build beyond what a scroll area shows, before and after it.
-    /// For components that build only a part of what is in it.
-    pub fn ahead(ui: *const Ui, node: *const Node) [2]f32 {
+    /// For components that build only a part of what is in it. Takes its ID.
+    pub fn ahead(ui: *const Ui, area: u32, axis: enum { across, down }) [2]f32 {
         const least = ui.host.view.ahead;
         const reach = ui.host.reach;
-        if (reach.id != node.id) return .{ least, least };
-        return .{ @max(least, reach.ahead[0]), @max(least, reach.ahead[1]) };
+        if (reach.id != area) return .{ least, least };
+        const wanted = reach.ahead[@intFromEnum(axis)];
+        return .{ @max(least, wanted[0]), @max(least, wanted[1]) };
     }
 
     /// How far the wheel turned over this element, across and down. For areas
@@ -841,7 +842,7 @@ pub const Host = struct {
     sizes: std.AutoHashMapUnmanaged(u32, struct { value: [2]f32, pass: u64 = 0 }) = .empty,
     pointer: [2]f32 = .{ -1, -1 },
     /// The scroll area that its viewer wants more of. See `Ui.ahead`.
-    reach: struct { id: ?u32 = null, ahead: [2]f32 = .{ 0, 0 } } = .{},
+    reach: struct { id: ?u32 = null, ahead: [2][2]f32 = @splat(.{ 0, 0 }) } = .{},
     /// When a component wants to be built again.
     due: ?f64 = null,
     /// The frame on screen is drawn again as it is, so do not add to what is

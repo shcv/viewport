@@ -171,7 +171,9 @@
       {"id": 26, "name": "extent", "kind": {"type": "message", "message": "Extent", "length_encoding": "varint"}, "optional": true},
       {"id": 27, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
       {"id": 28, "name": "source", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "The element it comes from. Its poses scale around that one."},
-      {"id": 29, "name": "shape", "kind": {"type": "message", "message": "Shape", "length_encoding": "varint"}, "optional": true}
+      {"id": 29, "name": "shape", "kind": {"type": "message", "message": "Shape", "length_encoding": "varint"}, "optional": true},
+      {"id": 30, "name": "scrollLeftWith", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "The scroll area that this one moves sideways with."},
+      {"id": 31, "name": "scrollTopWith", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "The scroll area that this one moves up and down with."}
     ]},
     {"name": "Border", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "width", "bind_type": 10, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "optional": true},

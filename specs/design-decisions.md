@@ -927,6 +927,8 @@ regions) remain open there.
 **Amended 2026-12-26: three layers, each on top of the one before.** All of them exchange the same messages, and a viewer
 cannot tell whether they come from the app, a proxy or both.
 
+All of it is a toolkit that an app may use in part or not at all. It fixes no behavior (owner, 2026-12-26).
+
 1. **Data ahead of need.** The viewer holds more than it shows, and moves first. Works for every app without code of its
    own, with any controls in the rows. Built for scrolling: `remote.md`, *The viewer scrolls first*.
 2. **A proxy near the user**, which makes local-first apps possible: it holds state, answers at once, and goes on when the
@@ -1257,9 +1259,25 @@ also combine several remote apps and local modules. Three cases, from easy to ha
 - *Actions that involve several sources.* This is where interaction-oriented programming (BSPL) could help: say who
   decides which fact, under which key, instead of in which order messages arrive.
 
-The rule to try for all three is BSPL's: every fact has one source. Merging then never has to choose between two values. UI
+The proxy should make all three possible and require none of them (owner, 2026-12-26). The rule to try for all three is BSPL's: every fact has one source. Merging then never has to choose between two values. UI
 state changes, unlike a BSPL parameter, so a fact would be keyed by its version too, and a guess is a different fact from the
 answer. Open: whether that covers what real apps need, and what the user sees when one source is gone.
+
+**Several people changing the same content (raised 2026-12-26, no design yet).** The rule holds if the facts are the edits, not
+the document. Each edit has one author and a key (document, author, number) and never changes, and the document is worked out
+from the set of edits. That is what a CRDT is, and edits may then arrive in any order. Where only one outcome is possible,
+such as the last seat, one role decides it, or a consensus protocol stands in for that role. Both belong in the app or
+proxy, so an app can choose its own library. What the protocol lacks for it: a field reports its whole text, not the edit,
+and text from elsewhere should keep the user's caret and selection where they were, in both directions.
+
+**Several displays for one app (raised 2026-12-26).** One `Host` and `Session` for each viewer over the same app data
+works today, each with its own scroll position, focus and size (tested). Missing:
+
+- *Splitting:* the app must know which display it is building for, to put other content there, and move a panel across.
+- *View-only:* the app or proxy ignores input from that viewer. It cannot be left to the viewer. It must also be possible to
+  leave out what that person may not see, since everything in the tree is sent.
+- *Following:* a viewer that shows the same place as another one, for a presentation, shares its `Host` instead.
+- *Telling the others:* today the app has to step every other session when its data changes.
 
 The proxy-advertisement field (architecture §6.3) is undefined and currently described
 on the wrong message (`ENV` is viewer→app; a proxy URL is app-advertised). The

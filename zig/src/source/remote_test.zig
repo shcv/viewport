@@ -404,26 +404,119 @@ test "the viewer scrolls before the app answers, as far as there are rows" {
         try t.expectEqual([2]f32{ @floatFromInt(10 * i), 0 }, place(screen));
     }
     try t.expectEqual(row.y - 40, semantics.find((try screen.snapshot()).nodes, .gridcell, "Part 2").?.bounds.y);
-    // Beyond what the app has built it waits, with the last row at the bottom.
+    // Beyond what the app has built it shows that there are rows, and no more
+    // than that: nobody can use them, or read them out.
+    const cells = (try screen.snapshot()).nodes.len;
     try screen.scroll(0, 5000);
-    const edge = place(screen);
-    try t.expect(edge[0] >= remote.AHEAD and edge[0] < remote.AHEAD + 64 and edge[1] == 0);
-    var it = screen.frame.?.tree.node_index.valueIterator();
-    while (it.next()) |node| if (node.*.props.role == .rowgroup) {
-        const last = node.*.children.getLast().computed_layout.?;
-        const body = node.*.computed_layout.?;
-        try t.expectEqual(body.y + body.height, last.y + last.height);
-    };
+    try t.expectEqual([2]f32{ 5040, 0 }, place(screen));
+    try fills(screen);
+    const body = scrollArea(screen);
+    try t.expectEqual(@as(usize, @intFromFloat(@ceil((5040 + body.computed_layout.?.height) / 32) - @floor(5040.0 / 32.0))), screen.placeholders);
+    try t.expect((try screen.snapshot()).nodes.len <= cells);
+    try t.expect(semantics.find((try screen.snapshot()).nodes, .gridcell, "Part 157") == null);
     // One message has all of it, and the answer is where it was going.
     try link.answer();
     try t.expectEqual([2]f32{ 5040, 5040 }, place(screen));
+    try t.expectEqual(@as(usize, 0), screen.placeholders);
     // Back up, and past the start.
     try screen.scroll(0, -100);
     try t.expectEqual([2]f32{ 4940, 5040 }, place(screen));
     try link.answer();
-    try screen.scroll(0, -9000);
+    for ([_]f32{ -400, -2000, -9000 }, [_]f32{ 4540, 2540, 0 }) |by, to| {
+        try screen.scroll(0, by);
+        try t.expectEqual([2]f32{ to, 4940 }, place(screen));
+        try fills(screen);
+        try t.expect(screen.placeholders > 0);
+    }
     try link.answer();
     try t.expectEqual([2]f32{ 0, 0 }, place(screen));
+    // At the very end there is nothing after the last row.
+    try screen.scroll(0, 1e6);
+    try fills(screen);
+    const end = scrollArea(screen);
+    const last = end.children.getLast().computed_layout.?;
+    const r = end.computed_layout.?;
+    try t.expectEqual(r.y + r.height, last.y + last.height);
+    try link.answer();
+    try t.expectEqual(@as(usize, 0), screen.placeholders);
+}
+
+fn scrollArea(screen: *Screen) *types.RenderNode {
+    var it = screen.frame.?.tree.node_index.valueIterator();
+    while (it.next()) |node| if (node.*.props.role == .rowgroup) return node.*;
+    unreachable;
+}
+
+/// Rows of the right height cover the whole area, without holes.
+fn fills(screen: *Screen) !void {
+    const area = scrollArea(screen);
+    const r = area.computed_layout.?;
+    var y = r.y;
+    for (area.children.items) |row| {
+        const at = row.computed_layout.?;
+        if (at.y + at.height <= r.y or at.y >= r.y + r.height) continue;
+        try t.expect(at.y <= y);
+        try t.expectEqual(@as(f32, 32), at.height);
+        y = at.y + at.height;
+    }
+    try t.expect(y >= r.y + r.height);
+}
+
+const wide_columns: [30]@import("table.zig").Column = @splat(.{ .title = "Column", .width = .{ .fixed = 100 } });
+
+fn buildWide(_: *anyopaque, ui: *ui_mod.Ui) void {
+    const table = @import("table.zig");
+    const it = table.begin(ui, "wide", .{ .name = "Wide", .columns = &wide_columns, .count = 500 });
+    for (it.first..it.end) |i| {
+        _ = it.row(i, i, false);
+        for (it.shown) |c| it.text(c, std.fmt.allocPrint(ui.arena, "{d}/{d}", .{ i, c }) catch "");
+        it.endRow();
+    }
+    _ = it.done();
+}
+
+test "a table moves in any direction, with its header" {
+    var nothing: u8 = 0;
+    const link = try Link.create(&nothing, buildWide);
+    defer link.destroy();
+    const screen = &link.screen;
+    _ = try screen.input(.{ .input = .{ .kind = .pointer_move, .x = 300, .y = 300 } });
+    try link.answer();
+    const find = struct {
+        fn at(s: *Screen, role: types.Role, name: []const u8, nth: usize) !types.ComputedLayout {
+            var left = nth;
+            for ((try s.snapshot()).nodes) |item| if (item.role == role and std.mem.eql(u8, item.name, name)) {
+                if (left == 0) return item.bounds;
+                left -= 1;
+            };
+            return error.NotFound;
+        }
+    }.at;
+    const cell = try find(screen, .gridcell, "3/2", 0);
+    const head = try find(screen, .columnheader, "Column", 2);
+    try screen.scroll(70, 45);
+    // The app has heard nothing yet.
+    const cell_now = try find(screen, .gridcell, "3/2", 0);
+    const head_now = try find(screen, .columnheader, "Column", 2);
+    try t.expectEqual([2]f32{ cell.x - 70, cell.y - 45 }, .{ cell_now.x, cell_now.y });
+    try t.expectEqual([2]f32{ head.x - 70, head.y }, .{ head_now.x, head_now.y });
+    try link.answer();
+    try t.expectEqual(cell_now, try find(screen, .gridcell, "3/2", 0));
+    try t.expectEqual(head_now, try find(screen, .columnheader, "Column", 2));
+
+    // Too far to the side it waits with the last column at the edge, header and all.
+    try screen.scroll(1500, 0);
+    const edge = scrollArea(screen);
+    const last = edge.children.items[0].children.getLast().computed_layout.?;
+    try t.expectEqual(edge.computed_layout.?.x + edge.computed_layout.?.width, last.x + last.width + 8);
+    var it = screen.frame.?.tree.node_index.valueIterator();
+    const clip = while (it.next()) |n| {
+        if (n.*.extra.scroll_left_with == edge.id) break n.*;
+    } else return error.NotTied;
+    const title = clip.children.items[0].children.getLast().computed_layout.?;
+    try t.expectEqual(last.x - 8, title.x);
+    try link.answer();
+    try t.expectEqual(@as(f32, 1570), remote.offsets(scrollArea(screen))[0]);
 }
 
 /// A list that does not move while it is locked, and counts what it is asked.
@@ -494,14 +587,14 @@ test "a viewer far away asks for more rows, in the direction it goes" {
     screen.now.? += 16;
     try screen.scroll(0, 64);
     try link.answer();
-    const reach = link.host.reach.ahead;
+    const reach = link.host.reach.ahead[1];
     try t.expectEqual(@as(f32, 0), reach[0]);
     try t.expect(reach[1] > 1100 and reach[1] <= 1201);
     // No more than some windows, whatever a viewer says.
     screen.round_trip = 1e12;
     try screen.scroll(0, -64);
     try link.answer();
-    try t.expectEqual([2]f32{ 2400, 0 }, link.host.reach.ahead);
+    try t.expectEqual([2]f32{ 2400, 0 }, link.host.reach.ahead[1]);
 }
 
 const Digits = struct {
@@ -886,4 +979,24 @@ test "damaged messages are refused or drawn, never fatal" {
         } else session.out.clearRetainingCapacity();
     }
     try t.expect(refused > 200 and taken > 0);
+}
+
+test "two viewers of one app share its data, and each has its own place in it" {
+    var app = try App.init(t.allocator, 1000);
+    defer app.deinit(t.allocator);
+    const one = try Link.create(&app, App.build);
+    defer one.destroy();
+    const two = try Link.create(&app, App.build);
+    defer two.destroy();
+    _ = try one.screen.input(.{ .input = .{ .kind = .pointer_move, .x = 100, .y = 400 } });
+    try one.screen.scroll(0, 640);
+    try one.answer();
+    try press(one, .button, "Add");
+    // The app says that its data has changed.
+    try two.session.step(.none, null);
+    try two.deliver();
+    const nodes = (try two.screen.snapshot()).nodes;
+    try t.expect(!semantics.find(nodes, .button, "Reset").?.disabled);
+    try t.expectEqual([2]f32{ 0, 0 }, place(&two.screen));
+    try t.expectEqual([2]f32{ 640, 640 }, place(&one.screen));
 }

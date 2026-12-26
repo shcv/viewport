@@ -346,6 +346,9 @@ export interface NodeProps {
    * - preserve-focus: pressing it leaves the active input and its selection in place
    */
   flags?: readonly Flag[];
+  /** The scroll areas that this one moves with, sideways and up and down. */
+  scrollLeftWith?: number;
+  scrollTopWith?: number;
   /** The element it comes from: its poses scale around that one. */
   source?: number;
   /** An outline in place of the box, for the background and border. */

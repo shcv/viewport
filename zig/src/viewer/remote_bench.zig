@@ -421,6 +421,8 @@ fn scrolling(slow: *Slow, m: Movement) !void {
     var wanted = slow.top();
     var behind: f32 = 0;
     var late: usize = 0;
+    var bare: usize = 0;
+    var bars: usize = 0;
     const before = slow.received;
     for (0..m.frames) |i| {
         const by = m.by(i);
@@ -431,11 +433,13 @@ fn scrolling(slow: *Slow, m: Movement) !void {
         const gap = @abs(wanted - slow.top());
         behind = @max(behind, gap);
         if (gap > 0) late += 1;
+        if (b.screen.placeholders > 0) bare += 1;
+        bars = @max(bars, b.screen.placeholders);
         try slow.tick(16);
     }
     try slow.tick(2 * slow.delay + 50);
     if (slow.top() != wanted) return error.LostScroll;
-    std.debug.print("    {s:<30} {d:>2} of {d} frames behind, at most {d:>4} units; {d:>6} B from the app\n", .{ m.name, late, m.frames, behind, slow.received - before });
+    std.debug.print("    {s:<30} {d:>2} of {d} frames behind, at most {d:>4} units; {d:>2} with placeholders, at most {d:>2}; {d:>6} B from the app\n", .{ m.name, late, m.frames, behind, bare, bars, slow.received - before });
     try slow.tick(1000);
 }
 
