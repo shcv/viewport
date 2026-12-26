@@ -8,13 +8,11 @@ struct Out {
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> Out {
-  var corners = array<vec2f, 6>(
-    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
-    vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0),
-  );
+  // Two triangles. Not looked up in an array: the Android emulator then draws nothing.
+  let n = i % 6u;
   let face = i / 6u;
   let side = f32(face % 2u) * 2.0 - 1.0;
-  let c = corners[i % 6u];
+  let c = vec2f(f32(n == 1u || n == 3u || n == 4u), f32(n == 2u || n >= 4u)) * 2.0 - 1.0;
   var p = vec3f(c, side);
   if (face / 2u == 1u) { p = vec3f(side, c); }
   if (face / 2u == 2u) { p = vec3f(c.y, side, c.x); }

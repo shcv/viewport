@@ -1,6 +1,7 @@
 // Run examples/gallery/build.sh --web first. Uses the app like a person with
 // a mouse, a keyboard, touch or a screen reader would.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { launch } from "../../host/tests/browser.mjs";
@@ -9,7 +10,7 @@ const root = process.env.CARGO_TARGET_DIR
   ? pathToFileURL(resolve(process.env.CARGO_TARGET_DIR, "gallery-web") + "/")
   : new URL("../../target/gallery-web/", import.meta.url);
 const { url, browser, backend, useFirefox, close } = await launch(
-  root, /^(index\.html|app\.js|viewport\.js|viewport_runtime\.js|viewport_runtime_bg\.wasm)$/,
+  root, /^(index\.html|app\.js|viewport\.js|files\.js|viewport_runtime\.js|viewport_runtime_bg\.wasm)$/,
 );
 try {
   const page = await browser.newPage({
@@ -223,6 +224,67 @@ try {
     assert.equal(await focused(), "Cancel");
     await sure.getByRole("button", { name: "Delete" }).click();
     await page.getByText("0 of 2000 parts", { exact: false }).first().waitFor({ state: "attached" });
+    await sound();
+
+    // Files. Without the browser's file dialogs saving is a download.
+    await page.evaluate(() => { delete window.showOpenFilePicker; delete window.showSaveFilePicker; });
+    const said = text => page.getByText(text, { exact: false }).first().waitFor({ state: "attached" });
+    assert.equal((await state()).unsaved, true);
+    const [download] = await Promise.all([page.waitForEvent("download"), key("Control+s")]);
+    assert.equal(download.suggestedFilename(), "Parts.tsv");
+    const written = (await readFile(await download.path(), "utf8")).split("\n");
+    assert.equal(written.length, 2001);
+    await said("Saved Parts.tsv");
+    assert.equal((await state()).unsaved, false);
+    const choose = async files => {
+      const [chooser] = await Promise.all([page.waitForEvent("filechooser"), key("Control+o")]);
+      await chooser.setFiles(files);
+    };
+    await choose({ name: "bad.tsv", mimeType: "text/plain", buffer: Buffer.from("no parts") });
+    await said("bad.tsv is not a list of parts");
+    await choose({ name: "my list.tsv", mimeType: "text/plain", buffer: Buffer.from("Håndtak 🌱\tGear\t3\t7.5\ttrue\nBolt\tBolt\t1\t2\tfalse\n") });
+    await said("2 of 2 parts");
+    await said("Opened my list.tsv");
+    // With them, saving again goes to the same file. These stand in for the
+    // browser's, which a test cannot use.
+    await page.evaluate(() => {
+      window.disk = [];
+      const handle = name => ({
+        name,
+        getFile: async () => new File(["Spring\tSpring\t4\t5\tfalse\n"], name),
+        createWritable: async () => ({ write: async d => disk.push([name, new TextDecoder().decode(d)]), close: async () => {}, abort: async () => {} }),
+      });
+      const allowed = () => { if (!navigator.userActivation.isActive) throw new DOMException("no click", "SecurityError"); };
+      window.showSaveFilePicker = async o => { allowed(); window.asked = o; if (window.no) throw new DOMException("", "AbortError"); return handle("chosen.tsv"); };
+      window.showOpenFilePicker = async () => { allowed(); return [handle("spring.tsv")]; };
+    });
+    await key("Control+s");
+    await said("Saved chosen.tsv");
+    assert.equal(await page.evaluate(() => asked.suggestedName), "my list.tsv");
+    await page.getByRole("gridcell", { name: "Bolt" }).first().dblclick();
+    await key("Control+a");
+    await page.keyboard.type("Nut");
+    await key("Enter");
+    await said("chosen.tsv, changed");
+    await key("Control+s");
+    await page.waitForFunction(() => disk.length === 2 && !viewport.snapshot().unsaved);
+    assert.deepEqual(await page.evaluate(() => disk[1]), ["chosen.tsv", "Håndtak 🌱\tGear\t3\t7.5\ttrue\nNut\tBolt\t1\t2\tfalse\n"]);
+    // Canceled, nothing changes. Opening another file asks about changes first.
+    await page.getByRole("checkbox", { name: "Checked" }).last().click();
+    await page.evaluate(() => { window.no = true; });
+    await key("Control+Shift+s");
+    await rest();
+    assert.equal((await state()).unsaved, true);
+    await key("Control+o");
+    await by("dialog", "Save your changes?").getByRole("button", { name: "Cancel" }).click();
+    await said("2 of 2 parts");
+    assert.equal(await page.evaluate(() => { const e = new Event("beforeunload", { cancelable: true }); dispatchEvent(e); return e.defaultPrevented; }), true);
+    await by("button", "File").click();
+    await by("menuitem", "Open…").click();
+    await by("dialog", "Save your changes?").getByRole("button", { name: "Discard" }).click();
+    await said("Opened spring.tsv");
+    await said("1 of 1 parts");
+    assert.equal((await state()).unsaved, false);
     await sound();
 
     // An area that the app draws. Its blocks have names and places.

@@ -18,6 +18,7 @@
 //! component asked for a size that layout then changed, there is one more run.
 const std = @import("std");
 pub const keys = @import("keys.zig");
+pub const files = @import("files.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
 const Path = @import("path.zig").Path;
@@ -64,6 +65,10 @@ pub const Event = union(enum) {
     pinch: Pinch,
     /// Run a control by its action name, for a menu, shortcut or agent.
     action: []const u8,
+    /// The host answers `Ui.openFile` or `Ui.saveFile`.
+    file: struct { id: u32, answer: files.Answer },
+    /// The user wants to close the window. See `Ui.unsaved`.
+    close,
 };
 
 /// Where the middle of the fingers is, how far it moved, and the ratio of the
@@ -86,8 +91,13 @@ pub const Message = struct {
     dx: f32 = 0,
     dy: f32 = 0,
     zoom: f32 = 1,
+    /// Only for a file: its contents. `target` is the ID of the request, `a`
+    /// is 0 for a file, 1 if the user canceled and 2 if it failed, and `b` is
+    /// 1 if more files follow. `text` is the place, or what went wrong. A
+    /// place without a "/" is only a name.
+    data: []const u8 = "",
 
-    pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, gesture, inactive, action, frame };
+    pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, gesture, inactive, action, frame, file, close };
 };
 
 const Entry = struct {
@@ -107,6 +117,9 @@ const Level = struct { node: *Node, scope: u64, first: usize };
 
 /// What the event did, in terms of the frame that was on screen.
 const Input = struct {
+    /// What a host did. See `Ui.fileAnswer` and `Ui.closeAsked`.
+    reply: ?files.Reply = null,
+    closing: bool = false,
     result: interaction.Result = .{},
     value: []const u8 = "",
     key: ?[]const u8 = null,
@@ -383,6 +396,56 @@ pub const Ui = struct {
     /// The keys that a command has now, to show beside it.
     pub fn keysFor(ui: *const Ui, name: ?[]const u8, suggested: ?[]const u8) ?[]const u8 {
         return ui.host.keys.keysFor(name, suggested, ui.host.mainKey());
+    }
+
+    /// Let the user choose a file. Say so in answer to a click or key: a
+    /// browser refuses otherwise. Ask `fileAnswer` for the same name in every
+    /// build. The window goes on while the user chooses.
+    pub fn openFile(ui: *Ui, name: []const u8, o: files.Open) void {
+        ui.request(name, .{ .what = .open, .title = o.title, .kinds = o.kinds, .many = o.many, .unread = o.unread }, "");
+    }
+
+    /// Write a file, to a place the user chooses or an earlier one. The data
+    /// is copied. If a browser cannot let the user choose, it is a download,
+    /// and nobody knows whether the user kept it.
+    pub fn saveFile(ui: *Ui, name: []const u8, o: files.Save) void {
+        ui.request(name, .{ .what = .save, .title = o.title, .kinds = o.kinds, .name = o.name, .place = o.place, .ask = o.ask }, o.data);
+    }
+
+    pub fn fileAnswer(ui: *Ui, name: []const u8) ?files.Answer {
+        const reply = ui.input.reply orelse return null;
+        if (!std.mem.eql(u8, reply.name, name)) return null;
+        ui.input.reply = null;
+        ui.used = true;
+        return reply.answer;
+    }
+
+    fn request(ui: *Ui, name: []const u8, r: files.Request, data: []const u8) void {
+        const host = ui.host;
+        if (host.files.able) return host.files.ask(name, r, data) catch |err| ui.fail(err);
+        const known = host.frame.?.arena.dupe(u8, name) catch |err| return ui.fail(err);
+        host.follow = .{ .reply = .{ .name = known, .answer = .{ .failed = "There are no files here" } } };
+        ui.used = true;
+    }
+
+    /// Closing the window now would lose something. Say so in every build for
+    /// as long as it is true. The window then stays open, and `closeAsked` is
+    /// true once. A browser asks the user itself, in its own words.
+    pub fn unsaved(ui: *Ui) void {
+        ui.host.unsaved = true;
+    }
+
+    /// The user tried to close the window. Ask what to do, such as with
+    /// `forms.confirm`, and then `close` it or not.
+    pub fn closeAsked(ui: *Ui) bool {
+        const wanted = ui.input.closing;
+        ui.input.closing = false;
+        return ui.take(wanted);
+    }
+
+    /// Close the window. A page in a browser stays.
+    pub fn close(ui: *Ui) void {
+        ui.host.files.ask("", .{ .what = .close }, "") catch |err| ui.fail(err);
     }
 
     /// No dialog is open, or this is in it.
@@ -890,6 +953,9 @@ pub const Host = struct {
     reach: struct { id: ?u32 = null, ahead: [2][2]f32 = @splat(.{ 0, 0 }) } = .{},
     /// When a component wants to be built again.
     due: ?f64 = null,
+    files: files.Files,
+    /// The frame on screen has something that closing the window would lose.
+    unsaved: bool = false,
     /// The frame on screen is drawn again as it is, so do not add to what is
     /// on its surfaces.
     replayed: bool = false,
@@ -906,6 +972,7 @@ pub const Host = struct {
             .allocator = allocator,
             .viewer = try embedded.Viewer.init(allocator),
             .arenas = .{ .init(allocator), .init(allocator) },
+            .files = .init(allocator),
         };
     }
 
@@ -916,6 +983,7 @@ pub const Host = struct {
         self.sizes.deinit(self.allocator);
         self.opened.deinit(self.allocator);
         for (&self.arenas) |*a| a.deinit();
+        self.files.deinit();
         self.viewer.deinit();
     }
 
@@ -936,6 +1004,15 @@ pub const Host = struct {
             .scroll => return .{ .scroll = .{ m.x, m.y } },
             .menu => return .{ .menu = .{ .at = .{ m.x, m.y }, .target = target } },
             .action => return .{ .action = m.text },
+            .close => return .close,
+            .file => return .{ .file = .{ .id = m.target, .answer = switch (m.a) {
+                0 => file: {
+                    const name = files.nameOf(m.text);
+                    break :file .{ .file = .{ .place = if (name.len == m.text.len) "" else m.text, .name = name, .data = m.data, .last = m.b == 0 } };
+                },
+                1 => .canceled,
+                else => .{ .failed = m.text },
+            } } },
             .adjust => return .{ .input = .{ .adjust = .{ .id = m.target, .value = m.x } } },
             .down, .move, .up, .click => .{ .input = .{
                 .kind = switch (kind) {
@@ -1062,6 +1139,7 @@ pub const Host = struct {
         self.follow = null;
         self.handled = false;
         self.taken = false;
+        self.files.sent();
         self.replayed = event == .frame and self.frame != null and same and (self.due == null or (view.time orelse 0) < self.due.?);
         if (self.replayed) {
             self.frame.?.stack = view.stack;
@@ -1109,6 +1187,18 @@ pub const Host = struct {
                     if (!n.flags().preserve_focus) try router.focus(n.id, false);
                 }
                 in.menu = .{ .at = at, .path = path.items };
+            },
+            .file => |given| {
+                const last = given.answer != .file or given.answer.file.last;
+                const name = try self.files.answered(f.arena, given.id, last) orelse return in;
+                in.reply = .{ .name = name, .answer = given.answer };
+                self.handled = true;
+                return in;
+            },
+            .close => {
+                in.closing = true;
+                self.handled = true;
+                return in;
             },
             .action => |name| {
                 const router = f.router(0);
@@ -1235,6 +1325,20 @@ pub const Host = struct {
         return @max(0, (self.due orelse return null) - (self.view.time orelse return null));
     }
 
+    /// What a window or page of ours needs to know about a frame, as JSON:
+    /// `ui`, `cursor`, `wake`, `issues`, `unsaved` and `requests`. Call it after
+    /// `Frame.drawList`. What `files.data` holds goes with the requests.
+    pub fn state(self: *Host, arena: Allocator, frame: *embedded.Frame) ![]u8 {
+        return std.json.Stringify.valueAlloc(arena, .{
+            .ui = try frame.snapshot(),
+            .cursor = frame.router(0).cursor().name(),
+            .wake = self.wait(),
+            .issues = frame.issues.items,
+            .unsaved = self.unsaved,
+            .requests = self.files.requests.items,
+        }, .{});
+    }
+
     /// The `Ui` to build with, or null once the frame is ready.
     pub fn next(self: *Host) !?*Ui {
         switch (self.phase) {
@@ -1275,6 +1379,7 @@ pub const Host = struct {
         }
         self.pass += 1;
         self.due = null;
+        self.unsaved = false;
         self.commands = .empty;
         const ui = &self.ui;
         ui.* = .{ .arena = a, .host = self, .index = .init(a), .root = undefined, .input = ui.input };

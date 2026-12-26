@@ -19,6 +19,7 @@ pub const App = struct {
         errdefer allocator.destroy(app);
         var host = try vp.ui.Host.init(allocator);
         errdefer host.deinit();
+        host.files.able = true;
         app.* = .{ .host = host, .gallery = try .init(allocator), .text = @as(*const vp.shared_text.Table, @ptrCast(@alignCast(text.?))).* };
         return app;
     }
@@ -31,7 +32,7 @@ pub const App = struct {
         var stack = app.text.asTextStack();
         var faces = try vp.faces.Table.build(a, &.{}, g.user(), app.text.fonts());
         stack.faces = &faces;
-        const event = try host.read(.{ .kind = slice(e.kind), .text = slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom });
+        const event = try host.read(.{ .kind = slice(e.kind), .text = slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom, .data = slice(e.data) });
         try host.begin(.{ .width = view.width, .height = view.height, .stack = &stack, .time = if (e.time > 0) e.time else null, .still = e.less_motion != 0, .main = if (e.command_key != 0) .command else .control }, event);
         while (try host.next()) |ui| {
             g.build(ui);
@@ -42,8 +43,10 @@ pub const App = struct {
         if (!host.replayed) try g.drawing.draw(host);
         const frame = try host.finish();
         out.scene = @bitCast(try frame.drawList(view.scale));
-        const state = try std.json.Stringify.valueAlloc(a, .{ .ui = try frame.snapshot(), .cursor = frame.router(0).cursor().name(), .wake = host.wait(), .issues = frame.issues.items }, .{});
+        const state = try host.state(a, frame);
+        const data = host.files.data.items;
         out.state = .{ .ptr = state.ptr, .len = state.len };
+        out.data = .{ .ptr = data.ptr, .len = data.len };
         frame.stack = null;
         return host.handled;
     }

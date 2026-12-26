@@ -18,12 +18,8 @@ fn vs_main(
   @location(2) color: vec4f,
   @location(3) clip: vec4f,
 ) -> VOut {
-  // See rect shader's identical comment: must be function-local.
-  var corners = array<vec2f, 6>(
-    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-    vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0),
-  );
-  let corner = corners[vidx];
+  // Two triangles. Not looked up in an array: the Android emulator then draws nothing.
+  let corner = vec2f(f32(vidx == 1u || vidx == 3u || vidx == 4u), f32(vidx == 2u || vidx >= 4u));
   let px = rect.xy + corner * rect.zw;
   let ndc = vec2f(
     (px.x / uniforms.viewport_size.x) * 2.0 - 1.0,

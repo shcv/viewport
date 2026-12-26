@@ -16,7 +16,7 @@ const Look = vp.types.Look;
 const Token = vp.slots.TokenSlot;
 const SPECIAL: u32 = 0x8000_0000;
 
-const Presentation = extern struct { scene: vp.embedded.DrawList, state: c.VpBytes };
+const Presentation = extern struct { scene: vp.embedded.DrawList, state: c.VpBytes, data: c.VpBytes };
 
 comptime {
     for (.{ .{ Presentation, c.VpFrame }, .{ vp.embedded.DrawList, c.VpDrawList }, .{ vp.pictures.Picture, c.VpPicture }, .{ vp.shared_text.Table, c.VpTextTable }, .{ vp.text_stack.Span, c.VpSpan }, .{ vp.text_stack.WeightRun, c.VpWeightRun } }) |pair| {
@@ -506,12 +506,9 @@ const App = struct {
         var f = (try self.getFrame()).*;
         f.arena = self.scratch.allocator();
         try f.router(0).reconcile();
-        const snapshot = try f.snapshot();
-        const cursor = f.router(0).cursor().name();
         const scene = try f.drawList(self.scale);
-        const wake = if (self.components) self.host.wait() else null;
-        const state = try std.json.Stringify.valueAlloc(f.arena, .{ .ui = snapshot, .cursor = cursor, .wake = wake, .issues = f.issues.items }, .{});
-        out.* = .{ .scene = scene, .state = bytes(state) };
+        const state = if (self.components) try self.host.state(f.arena, &f) else try std.json.Stringify.valueAlloc(f.arena, .{ .ui = try f.snapshot(), .cursor = f.router(0).cursor().name(), .issues = f.issues.items }, .{});
+        out.* = .{ .scene = scene, .state = bytes(state), .data = bytes(self.host.files.data.items) };
     }
 };
 
@@ -566,6 +563,7 @@ export fn vp_ui_new(version: u32, text: ?*const vp.shared_text.Table) ?*App {
         return null;
     };
     app.* = .{ .host = host };
+    app.host.files.able = true;
     if (text) |table| {
         app.table = table.*;
         app.stack = app.table.?.asTextStack();
@@ -694,7 +692,7 @@ export fn vp_ui_frame(app: *App, out: *Presentation) i32 {
 }
 
 fn translate(app: *App, e: *const c.VpEvent) !vp.ui.Event {
-    return app.host.read(.{ .kind = try slice(e.kind), .text = try slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom });
+    return app.host.read(.{ .kind = try slice(e.kind), .text = try slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom, .data = if (e.data.len == 0) "" else e.data.ptr[0..e.data.len] });
 }
 
 fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
@@ -703,7 +701,7 @@ fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
         .none, .frame => .{ .handled = std.mem.eql(u8, try slice(e.kind), "blink") },
         .input => |ev| try f.router(0).dispatch(ev),
         .scroll, .menu, .pinch => .{},
-        .action => error.UnknownEvent,
+        .action, .file, .close => error.UnknownEvent,
     };
 }
 
@@ -1203,6 +1201,57 @@ export fn vp_form_finish(form: ?*forms.Form, wanted: u32) i32 {
 export fn vp_confirm(app: *App, key: [*c]const u8, title: [*c]const u8, message: [*c]const u8, ok: [*c]const u8, other: [*c]const u8, cancel: [*c]const u8) i32 {
     const ui = build(app) orelse return 0;
     return @intFromEnum(forms.confirm(ui, keyOf(key), .{ .title = str(ui, title), .message = str(ui, message), .ok = str(ui, ok), .other = str(ui, other), .cancel = str(ui, cancel) }));
+}
+
+fn fileKinds(ui: *vp.ui.Ui, o: *const c.VpFileOptions) ![]const vp.ui.files.Kind {
+    if (o.kind_count == 0) return &.{};
+    const kinds = try ui.arena.alloc(vp.ui.files.Kind, o.kind_count);
+    for (kinds, o.kinds[0..o.kind_count]) |*to, from| {
+        var extensions: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeAny(u8, str(ui, from.extensions), ", .");
+        while (it.next()) |e| try extensions.append(ui.arena, e);
+        to.* = .{ .name = str(ui, from.name), .extensions = extensions.items };
+    }
+    return kinds;
+}
+
+export fn vp_open_file(app: *App, name: [*c]const u8, options: ?*const c.VpFileOptions) void {
+    const ui = build(app) orelse return;
+    const o = options orelse &std.mem.zeroes(c.VpFileOptions);
+    ui.openFile(str(ui, name), .{ .title = str(ui, o.title), .kinds = fileKinds(ui, o) catch |err| return ui.fail(err), .many = o.many != 0, .unread = o.unread != 0 });
+}
+
+export fn vp_save_file(app: *App, name: [*c]const u8, data: [*c]const u8, size: usize, options: ?*const c.VpFileOptions) void {
+    const ui = build(app) orelse return;
+    const o = options orelse &std.mem.zeroes(c.VpFileOptions);
+    ui.saveFile(str(ui, name), .{ .data = if (size == 0) "" else data[0..size], .title = str(ui, o.title), .kinds = fileKinds(ui, o) catch |err| return ui.fail(err), .name = str(ui, o.name), .place = str(ui, o.place), .ask = o.ask != 0 });
+}
+
+export fn vp_file_answer(app: *App, name: [*c]const u8, out: *c.VpFile) i32 {
+    out.* = std.mem.zeroes(c.VpFile);
+    const ui = build(app) orelse return c.VP_NO_ANSWER;
+    fill(ui, name, out) catch |err| ui.fail(err);
+    return if (out.problem != null) c.VP_FAILED else if (out.name != null) c.VP_FILE else if (out.last != 0) c.VP_CANCELED else c.VP_NO_ANSWER;
+}
+
+fn fill(ui: *vp.ui.Ui, name: [*c]const u8, out: *c.VpFile) !void {
+    switch (ui.fileAnswer(str(ui, name)) orelse return) {
+        .canceled => out.last = 1,
+        .failed => |why| out.* = .{ .last = 1, .problem = try ui.arena.dupeZ(u8, why) },
+        .file => |file| out.* = .{ .place = try ui.arena.dupeZ(u8, file.place), .name = try ui.arena.dupeZ(u8, file.name), .data = bytes(file.data), .last = @intFromBool(file.last) },
+    }
+}
+
+export fn vp_unsaved(app: *App) void {
+    (build(app) orelse return).unsaved();
+}
+
+export fn vp_close_asked(app: *App) i32 {
+    return @intFromBool((build(app) orelse return 0).closeAsked());
+}
+
+export fn vp_close_window(app: *App) void {
+    (build(app) orelse return).close();
 }
 
 export fn vp_tooltip(app: *App, id: u32, text: [*c]const u8) void {

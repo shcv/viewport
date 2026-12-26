@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 3u
+#define VP_ABI_VERSION 4u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -81,6 +81,7 @@ typedef struct VpFrame {
      * the next refresh of the screen, or null. An item in ui.nodes leaves out whatever is null or false. Its "hash"
      * changes when anything else in it does. */
     VpBytes state;
+    VpBytes data; /* What to write to the files that "requests" in the state asks to save. */
 } VpFrame;
 
 enum VpKind {
@@ -276,7 +277,9 @@ enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
 /* kind is one of layout, down, move, up, click, cancel, focus, blur,
  * key, repeat, release, text, paste, preedit, ime, select, replace, cut,
  * adjust, blink, scroll, menu (a right click, with x and y), gesture, inactive, frame (time has passed) or action
- * (text is its name; only for vp_begin). Blur ends editing. Inactive
+ * (text is its name; only for vp_begin), close (the user wants to close the window; see vp_unsaved) or
+ * file (the answer to a request in the state: target is its ID, a is 0 for a file, 1 if canceled and 2 if it failed,
+ * b is 1 if more files follow, text is the place or the problem, and data the contents). Blur ends editing. Inactive
  * means the window lost the keyboard: focus, selection and undo stay. The host reports UTF-8 separately from key names.
  * a/b are anchor/caret in UTF-8 bytes for select/replace, click count
  * and pointer type for pointer events, or preedit caret (UINT32_MAX
@@ -294,6 +297,7 @@ typedef struct VpEvent {
     double time;
     uint32_t less_motion; /* The user's preference: fade, but do not move. */
     uint32_t command_key; /* "mod" in shortcuts is Command, as people expect on a Mac. Else Control. */
+    VpBytes data;
 } VpEvent;
 typedef struct VpResult {
     uint32_t handled, activated, edited, submitted, focus;
@@ -518,6 +522,47 @@ int32_t vp_form_finish(VpForm *form, uint32_t wanted);
 /* A small dialog to be sure of something. Build it until there is an answer.
  * `other` is a third one, such as "Discard" beside "Save", or null. */
 int32_t vp_confirm(VpUi *ui, const char *key, const char *title, const char *message, const char *ok, const char *other, const char *cancel);
+
+/* Files. Ask in answer to a click or key, because browsers refuse otherwise,
+ * and look for the answer to the same name in every build. The window goes on
+ * while the user chooses. Only with a host that knows requests, such as
+ * vp_window_run and vp_web_open. Strings are copied. */
+typedef struct VpFileKind {
+    const char *name;       /* Such as "Pictures". */
+    const char *extensions; /* Such as "png,jpg". */
+} VpFileKind;
+typedef struct VpFileOptions {
+    const char *title;
+    const VpFileKind *kinds;
+    size_t kind_count;
+    /* To open: let the user choose several, and do not read them. A browser
+     * reads them anyway, because there the app cannot. */
+    uint32_t many, unread;
+    /* To save: a name to suggest, or the place from an earlier answer. The
+     * file there is replaced without a question, unless `ask` is set. */
+    const char *name, *place;
+    uint32_t ask;
+} VpFileOptions;
+void vp_open_file(VpUi *ui, const char *name, const VpFileOptions *options);
+void vp_save_file(VpUi *ui, const char *name, const void *data, size_t size, const VpFileOptions *options);
+enum VpFileAnswer { VP_NO_ANSWER, VP_FILE, VP_CANCELED, VP_FAILED };
+/* All of it lasts until the end of the build. */
+typedef struct VpFile {
+    /* Where to save it again: a path on a desktop. In a browser only this page
+     * knows what it means, and it is empty if the page cannot write there. */
+    const char *place, *name;
+    VpBytes data;
+    uint32_t last; /* Zero if more files follow. */
+    const char *problem; /* With VP_FAILED. */
+} VpFile;
+int32_t vp_file_answer(VpUi *ui, const char *name, VpFile *out);
+/* Closing the window would lose something. Say so in every build while that is
+ * true. It then stays open, and vp_close_asked returns 1 once: ask the user,
+ * such as with vp_confirm, and then call vp_close_window or not. A browser
+ * asks by itself, and its page stays. */
+void vp_unsaved(VpUi *ui);
+int32_t vp_close_asked(VpUi *ui);
+void vp_close_window(VpUi *ui);
 
 /* A window over the page. What follows goes inside, until vp_close. Close it
  * when vp_dismissed says so. */

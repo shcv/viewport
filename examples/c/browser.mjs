@@ -9,7 +9,7 @@ const root = process.env.CARGO_TARGET_DIR
   ? pathToFileURL(resolve(process.env.CARGO_TARGET_DIR, "viewport-web") + "/")
   : new URL("../../target/viewport-web/", import.meta.url);
 const { url, browser, backend, close } = await launch(
-  root, /^(index\.html|app\.js|viewport\.js|viewport_runtime\.js|viewport_runtime_bg\.wasm)$/,
+  root, /^(index\.html|app\.js|viewport\.js|files\.js|viewport_runtime\.js|viewport_runtime_bg\.wasm)$/,
 );
 try {
   const page = await browser.newPage({ viewport: { width: 900, height: 620 }, deviceScaleFactor: 1.5, hasTouch: true });

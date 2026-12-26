@@ -2,6 +2,7 @@
 // module is shared. Call dispose() before removing a stage.
 import init, { BrowserApp } from "./viewport_runtime.js";
 import { ViewportHost } from "./viewport.js";
+import { run } from "./files.js";
 
 let ready;
 
@@ -20,7 +21,7 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
     canvas.remove();
     throw e;
   }
-  let snapshot, pending = 0, timer = 0, closed = false;
+  let asked = 0, snapshot, pending = 0, timer = 0, closed = false;
   const calm = matchMedia("(prefers-reduced-motion: reduce)");
   const prefer = () => app.set_less_motion(calm.matches);
   prefer();
@@ -49,6 +50,18 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
     snapshot = JSON.parse(app.state());
     host.render(snapshot.ui, snapshot.cursor);
     if (!pending) pending = requestAnimationFrame(draw);
+    // Within the click that asked, or the browser refuses.
+    let from = 0;
+    const data = snapshot.requests?.some(r => r.size) ? app.data() : new Uint8Array();
+    for (const r of snapshot.requests ?? []) {
+      const bytes = data.subarray(from, from += r.size);
+      if (r.id <= asked) continue;
+      asked = r.id;
+      run(r, bytes, (status, more, text, contents) => {
+        if (closed) return;
+        try { app.file(r.id, status, more, text, contents); render(); } catch (e) { fail(e); }
+      });
+    }
     clearTimeout(timer);
     if (snapshot.wake > 0) timer = setTimeout(() => {
       try { send("frame"); } catch (e) { fail(e); }
@@ -74,11 +87,14 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
   const observer = new ResizeObserver(resize);
   observer.observe(stage);
   window.addEventListener("resize", resize);
+  const leaving = e => { if (snapshot?.unsaved) e.preventDefault(); };
+  window.addEventListener("beforeunload", leaving);
   function dispose() {
     if (closed) return;
     closed = true;
     observer.disconnect();
     window.removeEventListener("resize", resize);
+    window.removeEventListener("beforeunload", leaving);
     cancelAnimationFrame(pending);
     clearTimeout(timer);
     calm.removeEventListener("change", prefer);

@@ -49,6 +49,7 @@ pub const ui = @import("source/ui.zig");
 pub const widgets = @import("source/widgets.zig");
 pub const forms = @import("source/forms.zig");
 pub const keys = @import("source/keys.zig");
+pub const files = @import("source/files.zig");
 pub const table = @import("source/table.zig");
 /// An app and its viewer in two processes (specs/remote.md).
 pub const remote = @import("source/remote.zig");

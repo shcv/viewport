@@ -480,6 +480,45 @@ static int check_keys(const VpTextTable *table) {
     return 0;
 }
 
+/* Asks for a file, and gets it from this function in place of a window. */
+static int check_files(const VpTextTable *table) {
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    CHECK(ui);
+    static const VpFileKind kinds[] = {{"Pictures", "png,jpg"}};
+    const VpFileOptions options = {.kinds = kinds, .kind_count = 1, .name = "a.png"};
+    static const uint8_t data[] = {1, 0, 2};
+    VpEvent steps[] = {
+        {.kind = BYTES("layout")}, {.kind = BYTES("layout")},
+        {.kind = BYTES("file"), .target = 1, .text = BYTES("/tmp/a.png"), .data = {data, sizeof data}},
+        {.kind = BYTES("close")},
+        {.kind = BYTES("file"), .target = 2, .a = 2, .text = BYTES("disk full")},
+    };
+    int opened = 0, failed = 0, asked = 0;
+    for (size_t i = 0; i < COUNT(steps); ++i) {
+        int first = 1;
+        CHECK(!vp_begin(ui, &steps[i], 300, 200, 1, 0));
+        while (vp_next(ui) > 0) {
+            VpFile file;
+            if (i == 1 && first) {
+                vp_open_file(ui, "open", &options);
+                vp_save_file(ui, "save", data, sizeof data, &options);
+            }
+            first = 0;
+            if (vp_file_answer(ui, "open", &file) == VP_FILE)
+                opened += !strcmp(file.name, "a.png") && !strcmp(file.place, "/tmp/a.png") && file.data.len == 3 && file.data.ptr[2] == 2 && file.last;
+            if (vp_file_answer(ui, "save", &file) == VP_FAILED) failed += !strcmp(file.problem, "disk full");
+            vp_unsaved(ui);
+            asked += vp_close_asked(ui);
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(frame.data.len == (i == 1 ? sizeof data : 0));
+    }
+    CHECK(opened == 1 && failed == 1 && asked == 1);
+    vp_ui_free(ui);
+    return 0;
+}
+
 static int check_layers(const VpTextTable *table) {
     VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
     VpDevice *device = vp_device_new(400, 300, VP_AUTO);
@@ -739,7 +778,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
         if (!status) status = check_looks(&table) || check_form(&table) || check_table(&table);
-        if (!status) status = check_keys(&table) || check_layers(&table);
+        if (!status) status = check_keys(&table) || check_files(&table) || check_layers(&table);
         if (!status) status = check_panel(app);
     } else {
         VpWindow options = {.title = "Viewport C example", .width = 640, .height = 400};

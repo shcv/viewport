@@ -64,8 +64,13 @@ impl BrowserApp {
 
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch(&mut self, kind: &str, text: &str, target: u32, x: f32, y: f32, modifiers: u32, a: u32, b: u32, dx: f32, dy: f32, zoom: f32) -> Result<bool,String> {
-        self.app.event(Event { kind, text, target, x, y, modifiers, a, b, dx, dy, zoom })
+        self.app.event(Event { kind, text, target, x, y, modifiers, a, b, dx, dy, zoom, data: &[] })
     }
+    /// The answer to a request. See "file" in viewport.h.
+    pub fn file(&mut self, id: u32, status: u32, more: u32, text: &str, data: &[u8]) -> Result<bool,String> {
+        self.app.event(Event { text, target: id, a: status, b: more, data, ..Event::new("file") })
+    }
+    pub fn data(&self) -> Vec<u8> { self.app.data.clone() }
     pub fn set_less_motion(&mut self, yes: bool) { self.app.less_motion = yes; }
     pub fn set_command_key(&mut self, yes: bool) { self.app.command_key = yes; }
     pub fn state(&self) -> String { self.app.state.clone() }

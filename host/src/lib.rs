@@ -14,6 +14,8 @@ pub struct Event<'a> {
     pub dx: f32,
     pub dy: f32,
     pub zoom: f32,
+    /// The contents of a file.
+    pub data: &'a [u8],
 }
 
 impl<'a> Event<'a> {

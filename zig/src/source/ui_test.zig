@@ -2,6 +2,7 @@ const std = @import("std");
 const t = std.testing;
 const types = @import("../core/types.zig");
 const ui_mod = @import("ui.zig");
+const files = ui_mod.files;
 const w = @import("widgets.zig");
 const semantics = @import("../viewer/semantics.zig");
 const layout = @import("../viewer/layout.zig");
@@ -790,4 +791,74 @@ test "actions without an element, keys held down, and drags the app ends" {
     try t.expectEqual(1, asked);
     try t.expectEqual(0, saves);
     try t.expectEqual(1, repeats);
+}
+
+test "files are asked for by name, and the window waits before it closes" {
+    const Asker = struct {
+        got: ?files.Answer = null,
+        name: [40]u8 = undefined,
+        dirty: bool = false,
+        asks: usize = 0,
+        fn step(app: *@This(), host: *Host, event: ui_mod.Event, what: enum { open, save, none }) !void {
+            try host.begin(.{ .width = 300, .height = 200 }, event);
+            var first = true;
+            while (try host.next()) |ui| {
+                if (first) switch (what) {
+                    .open => ui.openFile("drawing", .{ .kinds = &.{.{ .name = "Drawings", .extensions = &.{ "svg", "txt" } }}, .many = true }),
+                    .save => ui.saveFile("copy", .{ .data = "some\x00bytes", .name = "a.svg", .place = "/tmp/b.svg" }),
+                    .none => {},
+                };
+                first = false;
+                _ = ui.fileAnswer("other");
+                for ([_][]const u8{ "drawing", "copy" }) |name| if (ui.fileAnswer(name)) |answer| {
+                    app.got = answer;
+                    if (answer == .file) app.got.?.file.name = try std.fmt.bufPrint(&app.name, "{s}", .{answer.file.name});
+                };
+                if (app.dirty) ui.unsaved();
+                if (ui.closeAsked()) {
+                    app.asks += 1;
+                    ui.close();
+                }
+            }
+            _ = try host.finish();
+        }
+    };
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Asker = .{};
+    try app.step(&host, .none, .none);
+    // A host that cannot do it says so at once.
+    try app.step(&host, .none, .open);
+    try t.expect(app.got.? == .failed);
+    host.files.able = true;
+    app.got = null;
+    try app.step(&host, .none, .open);
+    try t.expectEqual(null, app.got);
+    try t.expectEqual(1, host.files.requests.items.len);
+    const id = host.files.requests.items[0].id;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const state = try host.state(arena.allocator(), &host.frame.?);
+    try t.expect(std.mem.indexOf(u8, state, "\"what\":\"open\"") != null and std.mem.indexOf(u8, state, "[\"svg\",\"txt\"]") != null);
+    // Other things happen while the user chooses.
+    try app.step(&host, .none, .save);
+    try t.expectEqualStrings("some\x00bytes", host.files.data.items);
+    const other = host.files.requests.items[0].id;
+    try app.step(&host, try host.read(.{ .kind = "file", .target = id, .text = "/home/me/one.svg", .data = "<svg/>", .b = 1 }), .none);
+    try t.expectEqual(0, host.files.requests.items.len);
+    try t.expectEqualStrings("one.svg", app.got.?.file.name);
+    try t.expect(!app.got.?.file.last and host.handled);
+    try app.step(&host, try host.read(.{ .kind = "file", .target = id, .text = "C:\\my\\two.svg" }), .none);
+    try t.expectEqualStrings("two.svg", app.got.?.file.name);
+    // A name alone is no place to save to.
+    try app.step(&host, try host.read(.{ .kind = "file", .target = other, .text = "a.svg" }), .none);
+    try t.expectEqualStrings("", app.got.?.file.place);
+    app.got = null;
+    try app.step(&host, try host.read(.{ .kind = "file", .target = other, .a = 1 }), .none);
+    try t.expectEqual(null, app.got); // Answered already.
+    try t.expect(!host.unsaved);
+    app.dirty = true;
+    try app.step(&host, .close, .none);
+    try t.expect(host.unsaved and app.asks == 1);
+    try t.expect(host.files.requests.items[0].what == .close);
 }

@@ -8,7 +8,7 @@ description = "Window, input and accessibility adapters for embedded Viewport ap
 
 [features]
 default = []
-desktop = ["dep:winit", "dep:arboard", "dep:accesskit", "dep:accesskit_winit", "dep:serde", "dep:serde_json", "dep:unicode-segmentation"]
+desktop = ["dep:winit", "dep:arboard", "dep:accesskit", "dep:accesskit_winit", "dep:serde", "dep:serde_json", "dep:unicode-segmentation", "dep:rfd", "dep:pollster", "dep:tempfile"]
 
 [dependencies]
 viewport-gfx = { path = "../gfx" }
@@ -18,6 +18,9 @@ winit = { version = "0.30.13", optional = true }
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"], optional = true }
 accesskit = { version = "0.25.2", optional = true }
 accesskit_winit = { version = "0.34.3", optional = true }
+rfd = { version = "0.18", optional = true }
+pollster = { version = "0.4", optional = true }
+tempfile = { version = "3", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 unicode-segmentation = { version = "1", optional = true }

@@ -40,6 +40,8 @@ const Part = struct {
     selected: bool = false,
 };
 
+const Leaving = enum { open, close };
+
 const pages = [_][]const u8{ "Controls", "Form", "Table", "Drawing" };
 
 pub const Gallery = struct {
@@ -78,6 +80,14 @@ pub const Gallery = struct {
     current: ?u32 = null,
     next_id: u32 = 1,
     deleting: bool = false,
+    /// The parts are not as in the file, if there is one.
+    changed: bool = false,
+    file_name: Text = .{},
+    place: std.ArrayList(u8) = .empty,
+    /// What the user wants to do that would lose the changes.
+    leaving: ?Leaving = null,
+    /// Do it once they are saved.
+    then: ?Leaving = null,
 
     drawing: Drawing = .{},
 
@@ -112,6 +122,7 @@ pub const Gallery = struct {
         g.parts.deinit(g.allocator);
         g.order.deinit(g.allocator);
         g.bindings.deinit();
+        g.place.deinit(g.allocator);
     }
 
     pub fn user(g: *const Gallery) vp.faces.User {
@@ -139,6 +150,7 @@ pub const Gallery = struct {
         if (g.appearance) g.appearanceDialog(ui);
         if (g.shortcuts) g.shortcutsDialog(ui);
         if (g.deleting) g.confirmDelete(ui);
+        g.files(ui);
     }
 
     fn header(g: *Gallery, ui: *Ui) void {
@@ -308,6 +320,7 @@ pub const Gallery = struct {
             .ok => {
                 g.addPart(draft.part) catch |err| return ui.fail(err);
                 g.current = g.next_id - 1;
+                g.changed = true;
                 g.find = .{};
                 g.arrange() catch |err| return ui.fail(err);
                 g.status.set(print(ui, "Added {s}", .{draft.part.name.get()}));
@@ -357,7 +370,22 @@ pub const Gallery = struct {
     fn table(g: *Gallery, ui: *Ui) void {
         _ = ui.begin("page", .box, .{ .direction = .column, .gap = 10, .flex = 1 });
         defer ui.end();
+        _ = w.row(ui, 8);
+        const menu = [_]w.Item{
+            .{ .label = "Open…", .icon = .folder, .action = "file.open", .shortcut = "mod+o" },
+            .{ .label = "Save", .icon = .save, .action = "file.save", .shortcut = "mod+s" },
+            .{ .label = "Save as…", .action = "file.save_as", .shortcut = "mod+shift+s" },
+        };
+        if (w.menu(ui, "file", .{ .label = "File", .icon = .folder }, &menu)) |i| switch (i) {
+            0 => if (g.changed) {
+                g.leaving = .open;
+            } else g.leave(ui, .open),
+            else => g.save(ui, i == 2),
+        };
         const search = w.fieldNode(ui, "find", .{ .name = "Find parts", .placeholder = "Find parts", .value = g.find.get(), .input_mode = .search });
+        ui.look(search).flex = 1;
+        _ = small(ui, print(ui, "{s}{s}", .{ if (g.file_name.len > 0) g.file_name.get() else "Not saved yet", if (g.changed) ", changed" else "" }));
+        ui.end();
         if (ui.edited(search)) |now| {
             g.find.set(now);
             g.arrange() catch |err| return ui.fail(err);
@@ -390,24 +418,33 @@ pub const Gallery = struct {
             for (t.shown) |c| switch (c) {
                 0 => if (t.edit(c, part.name.get())) |now| if (now.len > 0) {
                     part.name.set(now);
+                    g.changed = true;
                     stale = true;
                 },
                 1 => if (t.editing(c)) {
                     _ = t.cell(c);
                     defer t.endCell();
-                    if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = part.kind })) |k| part.kind = k;
+                    if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = part.kind })) |k| {
+                        part.kind = k;
+                        g.changed = true;
+                    }
                     ui.look(ui.last()).flex = 1;
                 } else t.text(c, kinds[part.kind]),
                 2 => if (t.number(c, .{ .name = "Quantity", .value = part.quantity, .min = 1, .max = 500 })) |v| {
                     part.quantity = v;
+                    g.changed = true;
                 },
                 3 => if (t.number(c, .{ .name = "Length", .value = part.length, .min = 0.5, .max = 240, .format = .feet_inches })) |v| {
                     part.length = v;
+                    g.changed = true;
                 },
                 else => {
                     _ = t.cell(c);
                     defer t.endCell();
-                    if (w.checkbox(ui, "checked", .{ .label = "", .checked = part.checked })) part.checked = !part.checked;
+                    if (w.checkbox(ui, "checked", .{ .label = "", .checked = part.checked })) {
+                        part.checked = !part.checked;
+                        g.changed = true;
+                    }
                     ui.last().props.name = "Checked";
                 },
             };
@@ -430,7 +467,9 @@ pub const Gallery = struct {
         if (did.command) |i| if (i == 1) {
             g.deleting = g.selected() > 0;
         } else for (g.parts.items) |*part| {
-            if (part.selected) part.checked = true;
+            if (!part.selected) continue;
+            part.checked = true;
+            g.changed = true;
         };
         if (stale) {
             g.arrange() catch |err| return ui.fail(err);
@@ -457,12 +496,129 @@ pub const Gallery = struct {
                     kept += 1;
                 };
                 g.parts.shrinkRetainingCapacity(kept);
+                g.changed = true;
                 g.arrange() catch |err| ui.fail(err);
             },
             else => {},
         }
         g.deleting = false;
         ui.refresh();
+    }
+
+    // ── Files ─────────────────────────────────────────────────────────
+
+    const file_kinds = [_]vp.files.Kind{.{ .name = "Part lists", .extensions = &.{"tsv"} }};
+
+    fn files(g: *Gallery, ui: *Ui) void {
+        if (g.changed) ui.unsaved();
+        if (ui.closeAsked()) g.leaving = .close;
+        if (ui.command("file.open", "mod+o")) {
+            if (g.changed) g.leaving = .open else g.leave(ui, .open);
+        }
+        if (ui.command("file.save", "mod+s")) g.save(ui, false);
+        if (ui.command("file.save_as", "mod+shift+s")) g.save(ui, true);
+        if (g.leaving) |what| {
+            const answer = vp.forms.confirm(ui, "leaving", .{ .title = "Save your changes?", .message = "They are lost otherwise.", .ok = "Save", .other = "Discard" });
+            if (answer != .none) {
+                g.leaving = null;
+                ui.refresh();
+            }
+            switch (answer) {
+                .ok => {
+                    g.then = what;
+                    g.save(ui, false);
+                },
+                .other => g.leave(ui, what),
+                else => {},
+            }
+        }
+        if (ui.fileAnswer("save")) |answer| {
+            const then = g.then;
+            g.then = null;
+            switch (answer) {
+                .file => |file| {
+                    g.changed = false;
+                    g.remember(ui, file);
+                    g.status.set(print(ui, "Saved {s}", .{file.name}));
+                    // A browser opens nothing without a new click.
+                    if (then == .close) g.leave(ui, .close);
+                },
+                .canceled => {},
+                .failed => |why| g.status.set(print(ui, "Not saved. {s}", .{why})),
+            }
+        }
+        if (ui.fileAnswer("open")) |answer| switch (answer) {
+            .file => |file| if (g.load(file.data)) {
+                g.changed = false;
+                g.remember(ui, file);
+                g.status.set(print(ui, "Opened {s}", .{file.name}));
+                g.page = 2;
+            } else |err| g.status.set(if (err == error.NotParts) print(ui, "{s} is not a list of parts", .{file.name}) else @errorName(err)),
+            .canceled => {},
+            .failed => |why| g.status.set(print(ui, "Not opened. {s}", .{why})),
+        };
+    }
+
+    fn leave(_: *Gallery, ui: *Ui, what: Leaving) void {
+        switch (what) {
+            .open => ui.openFile("open", .{ .title = "Open a list of parts", .kinds = &file_kinds }),
+            .close => ui.close(),
+        }
+    }
+
+    fn remember(g: *Gallery, ui: *Ui, file: vp.files.File) void {
+        g.file_name.set(file.name);
+        g.place.clearRetainingCapacity();
+        g.place.appendSlice(g.allocator, file.place) catch |err| ui.fail(err);
+    }
+
+    fn save(g: *Gallery, ui: *Ui, ask: bool) void {
+        const name = if (g.file_name.len > 0) g.file_name.get() else "Parts.tsv";
+        const data = g.write(ui.arena) catch |err| return ui.fail(err);
+        ui.saveFile("save", .{ .data = data, .title = "Save the parts", .kinds = &file_kinds, .name = name, .place = g.place.items, .ask = ask });
+    }
+
+    /// A line for each part, with tabs between its values.
+    fn write(g: *const Gallery, arena: std.mem.Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        for (g.parts.items) |*p| {
+            const name = try arena.dupe(u8, p.name.get());
+            std.mem.replaceScalar(u8, name, '\t', ' ');
+            std.mem.replaceScalar(u8, name, '\n', ' ');
+            try out.writer.print("{s}\t{s}\t{d}\t{d}\t{}\n", .{ name, kinds[p.kind], p.quantity, p.length, p.checked });
+        }
+        return out.written();
+    }
+
+    /// Nothing changes if the file is wrong.
+    fn load(g: *Gallery, data: []const u8) !void {
+        if (!std.unicode.utf8ValidateSlice(data)) return error.NotParts;
+        var parts: std.ArrayList(Part) = .empty;
+        errdefer parts.deinit(g.allocator);
+        var lines = std.mem.tokenizeAny(u8, data, "\r\n");
+        while (lines.next()) |text| {
+            var values = std.mem.splitScalar(u8, text, '\t');
+            var part: Part = .{ .id = g.next_id + @as(u32, @intCast(parts.items.len)), .name = .init(values.first()) };
+            const kind = values.next() orelse return error.NotParts;
+            part.kind = for (kinds, 0..) |k, i| {
+                if (std.mem.eql(u8, k, kind)) break i;
+            } else return error.NotParts;
+            part.quantity = try numberIn(values.next(), 1, 500);
+            part.length = try numberIn(values.next(), 0.5, 240);
+            part.checked = std.mem.eql(u8, values.next() orelse "", "true");
+            try parts.append(g.allocator, part);
+        }
+        g.next_id += @intCast(parts.items.len);
+        g.parts.deinit(g.allocator);
+        g.parts = parts;
+        g.current = null;
+        g.find = .{};
+        try g.arrange();
+    }
+
+    fn numberIn(text: ?[]const u8, min: f64, max: f64) !f64 {
+        const v = std.fmt.parseFloat(f64, text orelse return error.NotParts) catch return error.NotParts;
+        return if (v >= min and v <= max) v else error.NotParts;
     }
 
     // ── Shortcuts ─────────────────────────────────────────────────────
@@ -561,6 +717,23 @@ test "a part from the form is found, sorted and deleted in the table" {
     g.sort = .{ .column = 0, .down = true };
     try g.arrange();
     try t.expectEqualStrings("Zebra crossing", g.parts.items[g.order.items[0]].name.get());
+}
+
+test "parts are the same after saving and opening, and a wrong file changes nothing" {
+    const t = std.testing;
+    var g = try Gallery.init(t.allocator);
+    defer g.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    g.parts.items[1].name.set("Tab\there");
+    const saved = try g.write(arena.allocator());
+    g.parts.shrinkRetainingCapacity(1);
+    try g.load(saved);
+    try t.expectEqual(2000, g.parts.items.len);
+    try t.expectEqualStrings("Tab here", g.parts.items[1].name.get());
+    try t.expectEqualStrings(saved, try g.write(arena.allocator()));
+    for ([_][]const u8{ "one", "a\tBolt\t0\t5\ttrue", "a\tBolt\tnan\t5\ttrue", "\xff\tBolt\t1\t5\ttrue" }) |wrong| try t.expectError(error.NotParts, g.load(wrong));
+    try t.expectEqual(2000, g.parts.items.len);
 }
 
 test "every page builds at every width without conflicts" {

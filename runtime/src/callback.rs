@@ -17,6 +17,10 @@ struct Bytes {
     len: usize,
 }
 
+impl From<&[u8]> for Bytes {
+    fn from(s: &[u8]) -> Self { Self { ptr: s.as_ptr(), len: s.len() } }
+}
+
 impl From<&str> for Bytes {
     fn from(s: &str) -> Self { Self { ptr: s.as_ptr(), len: s.len() } }
 }
@@ -37,6 +41,7 @@ pub struct Input {
     time: f64,
     less_motion: u32,
     command_key: u32,
+    data: Bytes,
 }
 
 /// Milliseconds from some starting point, never zero.
@@ -57,6 +62,7 @@ extern "C" {
 pub struct Frame {
     scene: DrawList,
     state: Bytes,
+    data: Bytes,
 }
 
 pub(crate) type Callback = unsafe extern "C" fn(*mut c_void, *const View, *const Input, *mut Frame) -> i32;
@@ -67,6 +73,8 @@ pub(crate) struct CApp {
     user: *mut c_void,
     view: View,
     pub(crate) state: String,
+    /// What to write to files, for the requests in the state.
+    pub(crate) data: Vec<u8>,
     /// The user prefers less motion.
     pub(crate) less_motion: bool,
     /// "mod" in shortcuts is Command.
@@ -81,7 +89,7 @@ impl CApp {
         let (w,h) = gfx.size;
         if !scale.is_finite() || scale <= 0. { return Err("invalid display scale".into()); }
         let view = View { width: w as f32 / scale, height: h as f32 / scale, scale };
-        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new(), less_motion: false, command_key: cfg!(target_os = "macos") };
+        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new(), data: Vec::new(), less_motion: false, command_key: cfg!(target_os = "macos") };
         app.device.painter = painter;
         app.event(Event::new("layout"))?;
         Ok(app)
@@ -100,6 +108,7 @@ impl CApp {
             kind: e.kind.into(), text: e.text.into(), x: e.x, y: e.y,
             target: e.target, modifiers: e.modifiers, a: e.a, b: e.b, dx: e.dx, dy: e.dy, zoom: e.zoom,
             time: now(), less_motion: self.less_motion.into(), command_key: self.command_key.into(),
+            data: e.data.into(),
         };
         let mut frame = std::mem::MaybeUninit::<Frame>::uninit();
         // SAFETY: callback and user context remain valid for the entire
@@ -111,6 +120,11 @@ impl CApp {
         let state = unsafe { std::slice::from_raw_parts(frame.state.ptr, frame.state.len) };
         self.state.clear();
         self.state.push_str(std::str::from_utf8(state).map_err(|e| e.to_string())?);
+        self.data.clear();
+        if frame.data.len > 0 {
+            if frame.data.ptr.is_null() { return Err("missing file contents".into()); }
+            self.data.extend_from_slice(unsafe { std::slice::from_raw_parts(frame.data.ptr, frame.data.len) });
+        }
         unsafe { self.device.prepare(&frame.scene)?; }
         Ok(handled != 0)
     }

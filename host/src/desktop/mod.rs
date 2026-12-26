@@ -3,6 +3,7 @@
 //! clipboard and the accessibility tree. An idle window does not poll.
 mod access;
 mod contacts;
+mod files;
 use super::Event;
 use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessEventKind};
 use arboard::Clipboard;
@@ -23,6 +24,8 @@ use winit::{
 pub trait Application {
     fn state(&self) -> &str;
     fn dispatch(&mut self, window: &Window, event: Event) -> Result<bool, String>;
+    /// What to write to the files that "requests" in the state asks to save.
+    fn data(&self) -> &[u8] { &[] }
     fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), String>;
     fn draw(&mut self) -> Result<bool, String>;
     /// After `Waker::wake`. Take what another thread left for this one.
@@ -41,7 +44,7 @@ impl Waker {
     }
 }
 
-enum Message { Access(AccessEvent), Wake }
+enum Message { Access(AccessEvent), File(files::Answer), Wake }
 
 impl From<AccessEvent> for Message {
     fn from(e: AccessEvent) -> Self { Self::Access(e) }
@@ -110,6 +113,11 @@ struct State {
     /// frame is on the screen.
     #[serde(default)]
     wake: Option<f64>,
+    /// Ask the application before closing the window.
+    #[serde(default)]
+    unsaved: bool,
+    #[serde(default)]
+    requests: Vec<files::Request>,
 }
 
 const BLINK: Duration = Duration::from_millis(530);
@@ -138,6 +146,10 @@ struct Surface<A> {
     hold: Option<Instant>,
     ime: bool,
     scale: f64,
+    proxy: EventLoopProxy<Message>,
+    /// The last request that was done.
+    asked: u32,
+    closing: bool,
 }
 
 impl<A: Application> Surface<A> {
@@ -176,7 +188,27 @@ impl<A: Application> Surface<A> {
         }
         self.adapter.update_if_active(|| ui.tree(&window.title(), self.scale, window.inner_size().into()));
         window.request_redraw();
+        let mut from = 0;
+        for request in std::mem::take(&mut self.state.requests) {
+            let data = self.app.data().get(from..from + request.size).ok_or("missing file contents")?;
+            from += request.size;
+            if request.id <= self.asked { continue; }
+            self.asked = request.id;
+            if request.what == files::What::Close { self.closing = true; continue; }
+            let proxy = self.proxy.clone();
+            // The only error is that the window has closed.
+            request.run(&self.window, data.to_vec(), move |answer| { let _ = proxy.send_event(Message::File(answer)); });
+        }
         Ok(())
+    }
+
+    fn answer(&mut self, a: files::Answer) -> Result<(), String> {
+        let event = Event { target: a.id, ..Event::new("file") };
+        match &a.outcome {
+            files::Outcome::File { place, data, last } => self.send(Event { text: place, data, b: u32::from(!last), ..event }),
+            files::Outcome::Canceled => self.send(Event { a: 1, ..event }),
+            files::Outcome::Failed(why) => self.send(Event { a: 2, text: why, ..event }),
+        }.map(|_| ())
     }
 
     fn send(&mut self, event: Event) -> Result<bool, String> {
@@ -377,6 +409,7 @@ where
                 app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
                 mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
                 focused: false, caret_on: true, blink: None, wake: None, hold: None, ime: false,
+                proxy: self.proxy.clone(), asked: 0, closing: false,
             };
             s.publish()?;
             s.window.set_visible(true);
@@ -393,8 +426,11 @@ where
         s.adapter.process_event(&s.window, &event);
         let result = match event {
             WindowEvent::CloseRequested => {
-                if s.app.close_requested(&s.window) { event_loop.exit(); }
-                Ok(())
+                if s.state.unsaved { s.send(Event::new("close")).map(|_| ()) }
+                else {
+                    if s.app.close_requested(&s.window) { event_loop.exit(); }
+                    Ok(())
+                }
             }
             WindowEvent::RedrawRequested => {
                 s.window.pre_present_notify();
@@ -419,10 +455,17 @@ where
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, e: Message) {
         let Some(s) = &mut self.surface else { return; };
-        let Message::Access(e) = e else {
-            let result = s.app.woken(&s.window).and_then(|()| s.publish());
-            s.window.request_redraw();
-            return self.check(event_loop, result);
+        let e = match e {
+            Message::Access(e) => e,
+            Message::File(answer) => {
+                let result = s.answer(answer);
+                return self.check(event_loop, result);
+            }
+            Message::Wake => {
+                let result = s.app.woken(&s.window).and_then(|()| s.publish());
+                s.window.request_redraw();
+                return self.check(event_loop, result);
+            }
         };
         if s.window.id() != e.window_id { return; }
         let result = (|| {
@@ -442,6 +485,7 @@ where
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(s) = &mut self.surface else { return; };
+        if s.closing { return event_loop.exit(); }
         if let Some(t) = s.blink && t <= Instant::now() {
             s.caret_on = !s.caret_on;
             s.blink = Some(Instant::now() + BLINK);

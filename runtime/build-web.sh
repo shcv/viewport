@@ -40,5 +40,5 @@ cargo rustc --locked -p "$crate" --profile web --lib --crate-type cdylib \
 "$bindgen" --target web --no-typescript --remove-name-section --remove-producers-section \
     --out-name viewport_runtime --out-dir "$out" \
     "$target/wasm32-unknown-unknown/web/$(echo "$crate" | tr - _).wasm"
-cp runtime/web/index.html runtime/web/app.js host/web/viewport.js "$out/"
+cp runtime/web/index.html runtime/web/app.js host/web/viewport.js host/web/files.js "$out/"
 echo "$out"

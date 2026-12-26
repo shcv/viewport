@@ -502,7 +502,7 @@ that number. So a picture is copied once however often it is shown, and replacin
 - Not done: sending pixels over the wire (the slot number is sent), pictures inside an app-drawn surface, and the CPU
   painter, which shows the name.
 
-Not done: lines between items, menus inside menus, and showing Command instead of Ctrl on a Mac, where both work.
+Not done: ⌘ and ⌥ instead of "Cmd" and "Alt" on a Mac.
 
 Not done on purpose: an element that turns into another one, such as a picture that grows into its page. It needs a way
 to say that two elements are the same thing, and waits for a screen that needs it.
@@ -538,8 +538,40 @@ cannot do is the list of missing primitives. Known already: gradients, blur, and
 scaling. **Repeat this review after each batch of components**: which primitives were missing, which defaults were
 overridden often, and what can be simpler.
 
+### Files, and closing the window (2026-12-26)
+
+An app asks while it builds, under a name of its choice, and gets the answer under that name in a later event. The window
+goes on in between.
+
+```zig
+if (ui.command("file.open", "mod+o")) ui.openFile("open", .{ .kinds = &.{.{ .name = "Part lists", .extensions = &.{"tsv"} }} });
+if (ui.fileAnswer("open")) |answer| switch (answer) {
+    .file => |f| ..., // f.name, f.data, and f.place to save it again
+    .canceled => {},
+    .failed => |why| ...,
+};
+if (changed) ui.unsaved();
+if (ui.closeAsked()) ... // confirm, and then ui.close()
+```
+
+- **A place, not a path.** `saveFile` with the `place` of an earlier answer writes there without a question. It is a path on
+  a desktop, a handle that only the page knows in browsers that let pages write files (Chromium), and empty elsewhere.
+  Saving is then a download, or Android's own dialog. After a download nobody knows whether the user kept the file.
+- **Contents, not only names,** because a browser has nothing else. A desktop app that reads files itself sets `unread`.
+- **On a desktop a save is all or nothing:** a new file takes the place of the old one, with its permissions. Links stay.
+- **Hosts** find `requests` in the state and answer with the event `file`; `VpFrame.data` has what to write. IDs only
+  grow, so a host does each once. A host that knows none of this says so (`Host.files.able`), and every question fails.
+- **`unsaved` keeps the window open.** The host sends `close` instead, and the app decides. A browser asks in its own
+  words, and only if the user did something on the page.
+- **Message boxes are drawn by the app** (`forms.confirm`). Rejected: the system's. Browsers have only OK and Cancel, and
+  stop the page meanwhile; Linux has none of its own; and tests and agents could not reach them.
+- Browsers open a file dialog only in answer to a click or key. Ask in that event, not after a wait or another answer.
+
+Not done: choosing folders, several windows, and files for apps in another process. That needs messages of its own, and an
+answer to what an app elsewhere may read here.
+
 **Not done, in order:**
-0. System file dialogs and message boxes; rows that open and close in tables; dropping files, and copying objects between
+0. Rows that open and close in tables; dropping files, and copying objects between
    windows. Then the look review below.
 1. A window for agents and shells, or a markup layer in the style of QML that produces the same calls. The owner has
    not chosen which comes first.

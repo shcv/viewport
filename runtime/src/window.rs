@@ -17,6 +17,7 @@ pub struct Settings {
 impl Application for CApp {
     fn dispatch(&mut self, _: &Window, e: Event) -> Result<bool, String> { self.event(e) }
     fn state(&self) -> &str { &self.state }
+    fn data(&self) -> &[u8] { &self.data }
 
     fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), String> {
         self.resize_view(width, height, scale)
