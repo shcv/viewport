@@ -250,14 +250,35 @@ test "menus in menus, by keyboard, by pointer and by name" {
     try t.expectEqualStrings("Text", w.itemAt(&Nested.items, app.chosen.?).?.label);
     try t.expectEqual(1, Nested.layers(&host));
 
-    // Beside it if there is room, else under it.
+    // Beside it if there is room.
     const right = try beside(&app, &host, 700);
     try t.expect(right.x >= (try find(&host, .menuitem, "Export")).?.bounds.x + 100);
-    const under = try beside(&app, &host, 240);
-    const item = (try find(&host, .menuitem, "Export")).?.bounds;
-    try t.expect(under.width >= 150 and under.y >= item.y + item.height and under.x + under.width <= 240);
+    // Else in its place, with a way back on top.
+    const inside = try beside(&app, &host, 240);
+    try t.expectEqual(2, Nested.layers(&host));
+    try t.expectEqualStrings("Picture", try focusName(&host));
+    try t.expectEqual(null, try find(&host, .menuitem, "Close"));
+    try t.expect(inside.x >= 0 and inside.x + inside.width <= 240);
+    try t.expectEqualStrings("Back", (try find(&host, .menuitem, "Export")).?.description.?);
+    try app.key(&host, "Enter", 0);
+    try t.expectEqualStrings("PNG", try focusName(&host));
+    try app.key(&host, "ArrowLeft", 0);
+    try t.expectEqualStrings("Picture", try focusName(&host));
+    try app.click(&host, .menuitem, "Picture");
+    app.chosen = null;
+    try app.click(&host, .menuitem, "SVG");
+    try t.expectEqualStrings("SVG", w.itemAt(&Nested.items, app.chosen.?).?.label);
+    try t.expectEqual(1, Nested.layers(&host));
+    _ = try beside(&app, &host, 240);
+    try app.click(&host, .menuitem, "Export");
+    try t.expectEqualStrings("Export", try focusName(&host));
+    try t.expect(try find(&host, .menuitem, "Close") != null);
+    _ = try app.key(&host, "Enter", 0);
+    try app.key(&host, "Escape", 0);
+    try t.expectEqualStrings("Export", try focusName(&host));
+    try app.key(&host, "Escape", 0);
+    try t.expectEqual(1, Nested.layers(&host));
 
-    for (0..2) |_| try app.key(&host, "Escape", 0);
     // Closed, by key and by name. What is in a disabled item is off too.
     app.chosen = null;
     try app.key(&host, "i", types.Modifiers.control);

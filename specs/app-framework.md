@@ -479,7 +479,10 @@ and rows inside rows. Text in a field is always on the left, also in a column of
   as long as it is built, also in a closed menu. Users change them by command; see *Commands and keymaps*.
 - *Menus in menus (2026-12-26).* An item can hold more `items`, and `apart` draws a line above it. A nested menu opens on a
   click, Enter or the right arrow, or when the pointer rests on its item for 0.2 seconds, so that it may cross others on
-  its way in. The left arrow or Escape closes one. It goes to the side with room, or under its item if neither has.
+  its way in. The left arrow or Escape closes one. They open beside each
+  other if one side has room for all levels. Otherwise, as on a phone, each takes the place of the one before, with a way
+  back on top, and resting the pointer does nothing. Rejected: opening under the item, where the boxes overlap and hide
+  the order they opened in.
   Items are counted from the top through all levels; `widgets.itemAt` finds one. Shortcuts of nested items work while
   everything is closed.
 - *Scroll bars* can be dragged in every scroll area, without any code in components: a drag becomes an ordinary scroll

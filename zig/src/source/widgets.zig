@@ -559,6 +559,19 @@ const Choices = struct {
     rest: ?usize = null,
     since: f64 = 0,
     pointer: [2]f32 = .{ -1, -1 },
+    /// The items whose menus took the place of this list, without room beside it.
+    trail: [MOST_LEVELS]usize = undefined,
+    depth: usize = 0,
+
+    /// Show another level in the same place, with the focus on this item.
+    fn show(self: *Choices, depth: usize, at: usize) void {
+        self.depth = depth;
+        self.at = at;
+        self.offset = 0;
+        self.entered = false;
+        self.beside = false;
+        self.rest = null;
+    }
 
     fn toggle(self: *Choices, at: usize) void {
         self.* = .{ .open = !self.open, .at = at };
@@ -579,6 +592,7 @@ const Choices = struct {
 const CHOICE_HEIGHT = 32;
 const LINE_HEIGHT = 9;
 const SUB_WIDTH = 160;
+const MOST_LEVELS = 8;
 /// How long the pointer rests on an item before its menu opens, or another
 /// one closes. It may cross other items on its way into an open menu.
 const REST = 200;
@@ -590,10 +604,19 @@ fn topOf(items: []const Item, at: usize) f64 {
     return y + if (at > 0 and at < items.len and items[at].apart) @as(f64, LINE_HEIGHT) else 0;
 }
 
+/// How many menus can open one from another.
+fn levelsOf(items: []const Item) usize {
+    var most: usize = 0;
+    for (items) |item| if (!item.disabled) {
+        most = @max(most, levelsOf(item.items));
+    };
+    return if (items.len == 0) 0 else most + 1;
+}
+
 /// A list that opens from the element around it. Returns the item chosen, as
 /// `itemAt` counts them.
-fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, items: []const Item, selected: ?usize, s: *Choices) ?usize {
-    if (items.len == 0) s.open = false;
+fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, all: []const Item, selected: ?usize, s: *Choices) ?usize {
+    if (all.len == 0) s.open = false;
     if (!s.open) return null;
     const sheet = comptime sheet: {
         var p = sheet_look;
@@ -612,16 +635,40 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, it
         p.background = tint(.item);
         break :look p;
     };
+    // The list to show, and the number of its first item.
+    var items = all;
+    var first: usize = 0;
+    var title: []const u8 = "";
+    for (s.trail[0..s.depth], 0..) |at, level| {
+        if (at >= items.len or items[at].disabled or items[at].items.len == 0) { // The app changed it.
+            s.show(level, 0);
+            break;
+        }
+        for (items[0..at]) |item| first += 1 + countItems(item.items);
+        first += 1;
+        title = items[at].label;
+        items = items[at].items;
+    }
+    const back = s.depth > 0;
+    if (back) {
+        const with = ui.arena.alloc(Item, items.len + 1) catch |err| {
+            ui.fail(err);
+            return null;
+        };
+        with[0] = .{ .label = title, .icon = .arrow_left };
+        @memcpy(with[1..], items);
+        with[1].apart = true;
+        items = with;
+    }
+    // Another level to show in place of this one.
+    var go: ?struct { depth: usize, at: usize } = null;
     const opener = ui.parent().?.id;
     const node = ui.begin("choices", .scroll, sheet);
     defer ui.end();
     ui.extra(node).layer = ui.host.layers.floating;
     ui.extra(node).source = opener;
     if (nested) {
-        // Without room on either side, as on a phone, it goes under its item.
-        const r = ui.host.frame.?.bounds(opener) orelse types.ComputedLayout{};
-        const room = @max(r.x, ui.host.view.width - r.x - r.width);
-        ui.extra(node).place.?.side = if (room < SUB_WIDTH + 16) .below else .right;
+        ui.extra(node).place.?.side = .right;
         ui.look(node).min_width = SUB_WIDTH;
     } else if (s.from) |p| {
         ui.extra(node).place.?.x = p[0];
@@ -633,7 +680,15 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, it
             ui.fail(err);
             break :none null;
         };
-    node.props.name = name;
+    // Without room on one side for all menus that open from here, as on a
+    // phone, each takes the place of the one before.
+    const levels = levelsOf(items) -| 1;
+    const stacked = back or (levels > 0 and stacked: {
+        const r = ui.host.frame.?.bounds(node.id) orelse types.ComputedLayout{};
+        break :stacked @max(r.x, ui.host.view.width - r.x - r.width) < @as(f32, @floatFromInt(levels * (SUB_WIDTH + 4) + 8));
+    });
+    if (stacked) s.sub = null;
+    node.props.name = if (back) title else name;
     var chosen: ?usize = null;
     const height: f64 = @max(0, ui.size(node)[1] - 8);
     const limit = topOf(items, items.len) - height;
@@ -658,7 +713,8 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, it
             break;
         };
     }
-    if (nested and mine and ui.pressed(node, "ArrowLeft")) {
+    if (back and ui.pressed(node, "ArrowLeft")) go = .{ .depth = s.depth - 1, .at = s.trail[s.depth - 1] };
+    if (nested and !back and mine and ui.pressed(node, "ArrowLeft")) {
         s.* = .{};
         ui.refresh();
         return null;
@@ -669,19 +725,23 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, it
         const top = topOf(items, s.at);
         s.offset = std.math.clamp(s.offset, @max(0, top + CHOICE_HEIGHT - height), top);
     }
-    var number_of: usize = 0;
+    var number_of: usize = first;
     for (items, 0..) |item, i| {
+        const returns = back and i == 0;
         if (i > 0 and item.apart) {
             _ = ui.begin(null, .box, .{ .height = .{ .number = LINE_HEIGHT }, .padding = .{ .uniform = 4 } });
             _ = ui.add(null, .box, .{ .height = .{ .number = 1 }, .background = .token(Token.border) });
             ui.end();
         }
-        defer number_of += 1 + countItems(item.items);
+        defer if (!returns) {
+            number_of += 1 + countItems(item.items);
+        };
         const more = item.items.len > 0 and !item.disabled;
-        const option = ui.begin(i, .box, item_look);
+        const option = ui.begin(i + s.depth * 65536, .box, item_look);
         defer ui.end();
         const on = states(.{ .selected = selected == i or s.sub == i, .disabled = item.disabled, .expanded = s.sub == i });
         option.props.name = item.label;
+        if (returns) option.props.description = "Back";
         option.props.action = item.action;
         option.props.states = on;
         option.props.tab_index = if (i == s.at) 0 else -1;
@@ -701,14 +761,21 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, it
         if (moved and i == s.at) ui.focus(option);
         const inner = ui.state("sub", Choices, .{});
         if (ui.clicked(option) or (more and ui.focused(option) and ui.pressed(option, "ArrowRight"))) {
-            if (more) {
+            if (returns) {
+                go = .{ .depth = s.depth - 1, .at = s.trail[s.depth - 1] };
+            } else if (more and stacked) {
+                if (s.depth < MOST_LEVELS) {
+                    s.trail[s.depth] = i - @intFromBool(back);
+                    go = .{ .depth = s.depth + 1, .at = 1 };
+                }
+            } else if (more) {
                 s.sub = i;
                 s.at = i;
                 inner.* = .{ .open = true };
                 ui.refresh();
             } else chosen = number_of;
         }
-        if (ui.hovered(option)) {
+        if (!stacked and ui.hovered(option)) {
             const now = ui.time() orelse REST;
             if (pointed and s.rest != i) {
                 s.rest = i;
@@ -740,7 +807,14 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, it
     node.props.scroll_top = @floatCast(s.offset);
     // The Tab key went on to something else.
     const left = !moved and !inside and !nested and ui.host.focus_after == null and ui.host.viewer.core.focus_node != null and ui.host.viewer.core.modality == .keyboard;
-    if (chosen != null or ui.dismissed(node) or left) {
+    const away = std.mem.indexOfScalar(u32, ui.input.away, node.id) != null;
+    const dismissed = ui.dismissed(node);
+    if (back and dismissed and !away) go = .{ .depth = s.depth - 1, .at = s.trail[s.depth - 1] };
+    if (go) |to| {
+        // The first level has no way back above its items.
+        s.show(to.depth, to.at + @intFromBool(to.depth > 0 and to.depth < s.depth));
+        ui.refresh();
+    } else if (chosen != null or dismissed or left) {
         s.* = .{};
         ui.refresh();
     }
