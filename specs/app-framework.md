@@ -639,6 +639,17 @@ more picture that an effect can read.
 Not done: a message for remote apps, which should have a limit on size and number and the viewer's consent, and dropping
 the frame rate where drawing is slow.
 
+### Pointer motion and frames (2026-12-26)
+
+The desktop window joins pointer motion and scrolling into one event for each frame, and builds the page at most once for a
+frame. A mouse can report thousands of times a second. When each report was an event, a fast one kept the window from
+drawing at all, and clicks waited behind it. Measured with a debug build, the gallery's table and 2000 reports a second for
+three seconds: 2 drawings and a delay of up to 14 s before, 418 drawings and up to 16 ms after.
+
+- Any other event first sends the motion that waits, so the order never changes. Scrolling adds up; of moves, the last counts.
+- So an app does not see each point of a fast stroke. A drawing app would need the points in between: not done.
+- Browsers already join motion for each frame.
+
 ### Files, and closing the window (2026-12-26)
 
 An app asks while it builds, under a name of its choice, and gets the answer under that name in a later event. The window

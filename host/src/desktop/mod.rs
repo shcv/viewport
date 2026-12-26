@@ -129,6 +129,26 @@ const ALT: u32 = 4;
 const META: u32 = 8;
 type Point = LogicalPosition<f32>;
 
+/// Mice and touchpads report up to thousands of times a second, and each event
+/// builds the page. So these wait for the next frame, or for another event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Motion {
+    Move { at: Point, touch: bool },
+    Scroll { x: f32, y: f32, modifiers: u32 },
+}
+
+impl Motion {
+    /// Both in one, or None if the first has to be sent before the second.
+    fn with(self, next: Motion) -> Option<Motion> {
+        match (self, next) {
+            (Motion::Move { touch: a, .. }, Motion::Move { touch: b, .. }) if a == b => Some(next),
+            (Motion::Scroll { x, y, modifiers }, Motion::Scroll { x: dx, y: dy, modifiers: m }) if m == modifiers =>
+                Some(Motion::Scroll { x: x + dx, y: y + dy, modifiers }),
+            _ => None,
+        }
+    }
+}
+
 struct Surface<A> {
     app: A,
     adapter: Adapter,
@@ -150,6 +170,11 @@ struct Surface<A> {
     /// The last request that was done.
     asked: u32,
     closing: bool,
+    motion: Option<Motion>,
+    /// The frame being built is drawn right after.
+    drawing: bool,
+    /// The last frame is on the screen, and asked for another one.
+    lively: bool,
 }
 
 impl<A: Application> Surface<A> {
@@ -187,7 +212,7 @@ impl<A: Application> Surface<A> {
             self.blink = Some(Instant::now() + BLINK);
         }
         self.adapter.update_if_active(|| ui.tree(&window.title(), self.scale, window.inner_size().into()));
-        window.request_redraw();
+        if !self.drawing { window.request_redraw(); }
         let mut from = 0;
         for request in std::mem::take(&mut self.state.requests) {
             let data = self.app.data().get(from..from + request.size).ok_or("missing file contents")?;
@@ -202,6 +227,45 @@ impl<A: Application> Surface<A> {
         Ok(())
     }
 
+    /// Send it with the next frame.
+    fn later(&mut self, next: Motion) -> Result<(), String> {
+        let both = match self.motion {
+            None => Some(next),
+            Some(first) => first.with(next),
+        };
+        if both.is_none() { self.catch_up()?; }
+        self.motion = Some(both.unwrap_or(next));
+        self.window.request_redraw();
+        Ok(())
+    }
+
+    /// Send the motion that waits. Returns whether there was one.
+    fn catch_up(&mut self) -> Result<bool, String> {
+        match self.motion.take() {
+            None => return Ok(false),
+            Some(Motion::Move { at, touch }) => self.pointer("move", at, touch)?,
+            Some(Motion::Scroll { x, y, modifiers }) => { self.send(Event { x, y, modifiers, ..Event::new("scroll") })?; }
+        }
+        Ok(true)
+    }
+
+    /// Build the page at most once, and draw it. Returns whether it is on the
+    /// screen.
+    fn redraw(&mut self) -> Result<bool, String> {
+        let lively = std::mem::take(&mut self.lively);
+        self.drawing = true;
+        let built = self.catch_up().and_then(|moved| if lively && !moved { self.send(Event::new("frame")).map(|_| ()) } else { Ok(()) });
+        self.drawing = false;
+        built?;
+        self.window.pre_present_notify();
+        let drawn = self.app.draw()?;
+        if self.state.wake == Some(0.) {
+            self.lively = drawn;
+            if drawn { self.window.request_redraw(); }
+        }
+        Ok(drawn)
+    }
+
     fn answer(&mut self, a: files::Answer) -> Result<(), String> {
         let event = Event { target: a.id, ..Event::new("file") };
         match &a.outcome {
@@ -211,7 +275,9 @@ impl<A: Application> Surface<A> {
         }.map(|_| ())
     }
 
+    /// After the motion that waits, so that events keep their order.
     fn send(&mut self, event: Event) -> Result<bool, String> {
+        self.catch_up()?;
         if !matches!(event.kind, "move" | "blink" | "release" | "frame") {
             self.caret_on = true;
             self.blink = None;
@@ -300,10 +366,10 @@ impl<A: Application> Surface<A> {
             }
             CursorMoved { position, .. } if self.touch.empty() => {
                 self.mouse = position.to_logical(self.scale);
-                self.pointer("move", self.mouse, false)?;
+                self.later(Motion::Move { at: self.mouse, touch: false })?;
             }
             CursorLeft { .. } if self.touch.empty() => {
-                self.pointer("move", Point::new(-1., -1.), false)?;
+                self.later(Motion::Move { at: Point::new(-1., -1.), touch: false })?;
             }
             MouseInput { button: MouseButton::Left, state, .. } if self.touch.empty() => {
                 self.pointer(if state.is_pressed() { "down" } else { "up" }, self.mouse, false)?;
@@ -321,7 +387,7 @@ impl<A: Application> Surface<A> {
                 };
                 // Shift turns a plain wheel sideways.
                 let (x, y) = if x == 0. && self.modifiers & SHIFT != 0 { (y, 0.) } else { (x, y) };
-                self.send(Event { x, y, modifiers: self.modifiers, ..Event::new("scroll") })?;
+                self.later(Motion::Scroll { x, y, modifiers: self.modifiers })?;
             }
             Touch(t) => {
                 let p: Point = t.location.to_logical(self.scale);
@@ -335,10 +401,11 @@ impl<A: Application> Surface<A> {
                 let resting = self.touch.start().is_some_and(|from| (p.x - from.x).hypot(p.y - from.y) < 8.);
                 self.hold = if t.phase == TouchPhase::Started { Some(Instant::now() + HOLD) } else { self.hold }.filter(|_| resting);
                 match step {
+                    contacts::Step::Pointer("move") => self.later(Motion::Move { at: p, touch: true })?,
                     contacts::Step::Pointer(kind) => self.pointer(kind, p, true)?,
                     contacts::Step::Scroll { x, y, first } => {
                         if first { self.send(Event::new("cancel"))?; }
-                        self.send(Event { x, y, ..Event::new("scroll") })?;
+                        self.later(Motion::Scroll { x, y, modifiers: 0 })?;
                     }
                     contacts::Step::Transform(event) => { self.send(event)?; }
                     contacts::Step::Ignore => {}
@@ -409,7 +476,7 @@ where
                 app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
                 mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
                 focused: false, caret_on: true, blink: None, wake: None, hold: None, ime: false,
-                proxy: self.proxy.clone(), asked: 0, closing: false,
+                proxy: self.proxy.clone(), asked: 0, closing: false, motion: None, drawing: false, lively: false,
             };
             s.publish()?;
             s.window.set_visible(true);
@@ -424,6 +491,12 @@ where
         let Some(s) = &mut self.surface else { return; };
         if s.window.id() != id { return; }
         s.adapter.process_event(&s.window, &event);
+        // Other events look at the page as it is after the motion.
+        let motion = matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseWheel { .. }) || matches!(&event, WindowEvent::Touch(t) if t.phase == TouchPhase::Moved);
+        if !motion && let Err(e) = s.catch_up() {
+            return self.check(event_loop, Err(e));
+        }
         let result = match event {
             WindowEvent::CloseRequested => {
                 if s.state.unsaved { s.send(Event::new("close")).map(|_| ()) }
@@ -433,8 +506,7 @@ where
                 }
             }
             WindowEvent::RedrawRequested => {
-                s.window.pre_present_notify();
-                match s.app.draw() {
+                match s.redraw() {
                     Err(e) => Err(e),
                     Ok(drawn) => {
                         if let Some(left) = &mut self.options.frames {
@@ -444,7 +516,7 @@ where
                         } else if !drawn && !s.window.is_minimized().unwrap_or(false) {
                             s.window.request_redraw();
                         }
-                        if drawn && s.state.wake == Some(0.) { s.send(Event::new("frame")).map(|_| ()) } else { Ok(()) }
+                        Ok(())
                     }
                 }
             }
@@ -531,4 +603,20 @@ where
     let mut runner = Runner { options, open: Some(open), surface: None, proxy: event_loop.create_proxy(), error: None };
     event_loop.run_app(&mut runner).map_err(|e| e.to_string())?;
     runner.error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_is_joined_but_never_out_of_order() {
+        let to = |x, touch| Motion::Move { at: Point::new(x, 0.), touch };
+        let by = |y, modifiers| Motion::Scroll { x: 0., y, modifiers };
+        assert_eq!(to(1., false).with(to(2., false)), Some(to(2., false)));
+        assert_eq!(by(3., 0).with(by(4., 0)), Some(by(7., 0)));
+        for (a, b) in [(to(1., false), to(1., true)), (to(1., false), by(1., 0)), (by(1., 0), to(1., false)), (by(1., 0), by(1., CTRL))] {
+            assert_eq!(a.with(b), None);
+        }
+    }
 }
