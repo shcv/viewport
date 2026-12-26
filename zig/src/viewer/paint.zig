@@ -172,7 +172,7 @@ fn paintShape(ctx: *Ctx, s: types.Shape, rect: types.ComputedLayout, stroke: ?f3
     if (x1 <= x0 or y1 <= y0) return;
     const w: u32 = @intFromFloat(x1 - x0);
     const h: u32 = @intFromFloat(y1 - y0);
-    fb.drawGlyphBitmap(x + x0, y + y0, w, h, try shape_mod.cover(ctx.arena, s, fit, stroke, .{ x0, y0 }, w, h), color);
+    fb.drawGlyphBitmap(x + x0, y + y0, w, h, try shape_mod.cover(ctx.arena, s, fit, stroke, .{ x0, y0 }, w, h), color, .shape);
 }
 
 fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
@@ -198,7 +198,9 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
             if (node.stroke_axis) |axis| {
                 fb.strokeSegment(rect.x, rect.y, rect.width, rect.height, axis, bg);
             } else if (radius > 0) {
-                fb.fillRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bg);
+                const line = if (node.look.border) |b| b.even() orelse 0 else 0;
+                const solid = line > 0 and (if (node.look.border.?.color) |c| (ctx.resolveColorRef(c, states) orelse FALLBACK_BORDER) else FALLBACK_BORDER).a >= 1;
+                if (solid) fb.fillInsideBorder(rect.x, rect.y, rect.width, rect.height, radius, line, bg) else fb.fillRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, bg);
             } else {
                 fb.fillRect(rect.x, rect.y, rect.width, rect.height, bg);
             }
@@ -231,7 +233,7 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
                 const side = icons.pixels(@min(rect.width, rect.height));
                 const size: f32 = @floatFromInt(side);
                 const tint = if (node.look.color) |ref| ctx.resolveColorRef(ref, states) else null;
-                fb.drawGlyphBitmap(rect.x + @floor((rect.width - size) / 2), rect.y + @floor((rect.height - size) / 2), side, side, try icons.draw(ctx.arena, icon, side), tint orelse FALLBACK_TEXT);
+                fb.drawGlyphBitmap(rect.x + @floor((rect.width - size) / 2), rect.y + @floor((rect.height - size) / 2), side, side, try icons.draw(ctx.arena, icon, side), tint orelse FALLBACK_TEXT, .ink);
                 break :image;
             }
             if (node.node_type == .canvas and node.children.items.len != 0) break :image;
@@ -332,7 +334,7 @@ fn drawTextThroughStack(ctx: *Ctx, stack: *const TextStack, fb: *Framebuffer, x:
             error.RasterizeFailed => continue,
         };
         if (bitmap.width == 0 or bitmap.height == 0) continue;
-        fb.drawGlyphBitmap(at.pixel + bitmap.bearing_x, baseline - bitmap.bearing_y + @round(g.y_offset), bitmap.width, bitmap.height, bitmap.bitmap, color);
+        fb.drawGlyphBitmap(at.pixel + bitmap.bearing_x, baseline - bitmap.bearing_y + @round(g.y_offset), bitmap.width, bitmap.height, bitmap.bitmap, color, .ink);
     }
     return pen_x - x;
 }

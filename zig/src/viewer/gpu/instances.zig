@@ -11,7 +11,8 @@ pub const RectInstance = extern struct {
     // `style` the part that shows. Alpha is minus two minus its opacity.
     color: [4]f32,
     clip: [4]f32, // x0, y0, x1, y1
-    // corner radius, border width (negative: a shadow's blur), optional stroke axis (x, y) — packed into one
+    // corner radius (negative: filled up to the inner edge of a border as wide
+    // as the next number), border width (negative: a shadow's blur), optional stroke axis (x, y) — packed into one
     // vec4f slot rather than two separate f32 attributes, since WGSL
     // vertex attributes are most naturally declared in vec4 chunks and
     // this avoids a 5th/6th attribute slot for two scalars.
@@ -64,6 +65,12 @@ pub fn rectInstance(r: scene_mod.RectPrimitive, scale: f32) RectInstance {
         .color = colorToArray(r.color),
         .clip = scaleClip(r.clip, scale),
         .style = .{ r.corner_radius * scale, 0, axis[0], axis[1] },
+    };
+    if (r.under > 0 and r.corner_radius > 0) return .{
+        .rect = scaleBox(r.x, r.y, r.w, r.h, scale),
+        .color = colorToArray(r.color),
+        .clip = scaleClip(r.clip, scale),
+        .style = .{ -r.corner_radius * scale, scaleBorder(r.under, scale), 0, 0 },
     };
     return .{
         .rect = scaleBox(r.x, r.y, r.w, r.h, scale),

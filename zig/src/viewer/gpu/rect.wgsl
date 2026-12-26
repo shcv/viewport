@@ -111,7 +111,15 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
     let d = roundedBoxSdf(p, half, corner);
     return vec4f(in.color.rgb, in.color.a * smoothstep(0.0, 1.0, (blur - d) / (2.0 * blur)));
   }
-  let r = min(corner_radius, min(half.x, half.y));
+  let r = min(abs(corner_radius), min(half.x, half.y));
+  if (corner_radius < 0.0) {
+    // Below a solid border, which smooths this edge.
+    let inner = max(half - vec2f(border_width), vec2f(0.0));
+    if (roundedBoxSdf(p, inner, max(r - border_width, 0.0)) >= 0.5) {
+      discard;
+    }
+    return in.color;
+  }
   var coverage = 1.0;
   if (corner_radius > 0.0) {
     let d = roundedBoxSdf(p, half, r);

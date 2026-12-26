@@ -37,11 +37,18 @@ fn vs_main(
   return out;
 }
 
+// Light text looks thinner than dark text with the same coverage, so its edges
+// are made stronger. Fitted to what Chromium draws. Same as raster.zig.
+fn contrast(covered: f32, color: vec3f) -> f32 {
+  let k = 0.08 + 0.3 * dot(color, vec3f(0.3, 0.59, 0.11));
+  return covered * (1.0 + k) / (1.0 + covered * k);
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4f {
   if (in.pos.x < in.clip.x || in.pos.x > in.clip.z || in.pos.y < in.clip.y || in.pos.y > in.clip.w) {
     discard;
   }
   let a = textureSample(atlas_tex, atlas_samp, in.uv).r;
-  return vec4f(in.color.rgb, in.color.a * a);
+  return vec4f(in.color.rgb, in.color.a * contrast(a, in.color.rgb));
 }

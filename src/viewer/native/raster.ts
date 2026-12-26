@@ -183,6 +183,31 @@ export class Framebuffer {
   }
 
   /**
+   * The filling of a box with a solid border, up to the border's inner edge.
+   * `strokeRoundedRect` smooths that edge and the outer one. Were the filling
+   * smoothed as well, pixels on the corner would be covered twice. Matches
+   * raster.zig's `fillInsideBorder`.
+   */
+  fillInsideBorder(x: number, y: number, w: number, h: number, radius: number, width: number, color: RGBA): void {
+    const c = this.clip();
+    const bw = Math.max(1, Math.round(width));
+    const hw = w / 2;
+    const hh = h / 2;
+    const r = Math.max(0, Math.min(radius, hw, hh) - bw);
+    const innerHw = Math.max(0, hw - bw);
+    const innerHh = Math.max(0, hh - bw);
+    for (let py = Math.max(c.y0, Math.floor(y)); py < Math.min(c.y1, Math.ceil(y + h)); py++) {
+      const dy = Math.abs(py + 0.5 - (y + hh)) - (innerHh - r);
+      for (let px = Math.max(c.x0, Math.floor(x)); px < Math.min(c.x1, Math.ceil(x + w)); px++) {
+        const dx = Math.abs(px + 0.5 - (x + hw)) - (innerHw - r);
+        const qx = Math.max(dx, 0);
+        const qy = Math.max(dy, 0);
+        if (Math.sqrt(qx * qx + qy * qy) + Math.min(Math.max(dx, dy), 0) - r < 0.5) this.blend(px, py, color);
+      }
+    }
+  }
+
+  /**
    * Stroke a rounded-rect border ring via two SDF evaluations (outer minus
    * inner), inset into the rect by `width`. Mirrors `strokeRect`'s square
    * counterpart, and `fillRoundedRect`'s coverage math/rounding exactly —

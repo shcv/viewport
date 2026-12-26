@@ -228,6 +228,32 @@ pub const Framebuffer = struct {
         }
     }
 
+    /// The filling of a box with a solid border, up to the border's inner edge.
+    /// `strokeRoundedRect` smooths that edge and the outer one. Were the filling
+    /// smoothed as well, pixels on the corner would be covered twice.
+    pub fn fillInsideBorder(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: RGBA) void {
+        const c = self.clip();
+        const bw: f64 = @max(1.0, @round(width));
+        const hw: f64 = @as(f64, w) / 2.0;
+        const hh: f64 = @as(f64, h) / 2.0;
+        const r: f64 = @max(0.0, @min(@as(f64, radius), @min(hw, hh)) - bw);
+        const inner_hw: f64 = @max(0.0, hw - bw);
+        const inner_hh: f64 = @max(0.0, hh - bw);
+        const cx: f64 = @as(f64, x) + hw;
+        const cy: f64 = @as(f64, y) + hh;
+        var py = @max(c.y0, ifloor(y));
+        while (py < @min(c.y1, iceil(y + h))) : (py += 1) {
+            const dy = @abs(@as(f64, @floatFromInt(py)) + 0.5 - cy) - (inner_hh - r);
+            var px = @max(c.x0, ifloor(x));
+            while (px < @min(c.x1, iceil(x + w))) : (px += 1) {
+                const dx = @abs(@as(f64, @floatFromInt(px)) + 0.5 - cx) - (inner_hw - r);
+                const qx = @max(dx, 0.0);
+                const qy = @max(dy, 0.0);
+                if (@sqrt(qx * qx + qy * qy) + @min(@max(dx, dy), 0.0) - r < 0.5) self.blend(px, py, color);
+            }
+        }
+    }
+
     /// A box with soft edges: full inside, gone `blur` outside.
     pub fn fillShadow(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: RGBA) void {
         if (blur <= 0) return self.fillRoundedRect(x, y, w, h, radius, color);
@@ -355,8 +381,9 @@ pub const Framebuffer = struct {
     /// an externally-rasterized coverage bitmap (FreeType's antialiased
     /// glyph bitmap via `text_stack.PlatformStack.rasterizeGlyph`), so a
     /// platform-mode paint pass can reuse the same `Framebuffer` clip stack
-    /// and blending — see `paint.zig`'s stack-aware text path.
-    pub fn drawGlyphBitmap(self: *Framebuffer, x: f32, y: f32, width: u32, height: u32, bitmap: []const u8, color: RGBA) void {
+    /// and blending — see `paint.zig`'s stack-aware text path. `ink` is text
+    /// and icons, whose edges get `contrast`.
+    pub fn drawGlyphBitmap(self: *Framebuffer, x: f32, y: f32, width: u32, height: u32, bitmap: []const u8, color: RGBA, kind: enum { ink, shape }) void {
         if (width == 0 or height == 0) return;
         const x0f = @round(x);
         const y0f = @round(y);
@@ -366,7 +393,8 @@ pub const Framebuffer = struct {
             while (col < width) : (col += 1) {
                 const coverage = bitmap[row * width + col];
                 if (coverage == 0) continue;
-                const a = color.a * (@as(f32, @floatFromInt(coverage)) / 255.0);
+                const covered = @as(f32, @floatFromInt(coverage)) / 255.0;
+                const a = color.a * if (kind == .ink) contrast(covered, color) else covered;
                 self.blend(
                     @intFromFloat(x0f + @as(f32, @floatFromInt(col))),
                     @intFromFloat(y0f + @as(f32, @floatFromInt(row))),
@@ -376,6 +404,14 @@ pub const Framebuffer = struct {
         }
     }
 };
+
+/// Light text looks thinner than dark text with the same coverage, so its edges
+/// are made stronger. Fitted to what Chromium draws. Same as glyph.wgsl.
+fn contrast(covered: f32, color: RGBA) f32 {
+    const light = (0.3 * @as(f32, @floatFromInt(color.r)) + 0.59 * @as(f32, @floatFromInt(color.g)) + 0.11 * @as(f32, @floatFromInt(color.b))) / 255;
+    const k = 0.08 + 0.3 * light;
+    return covered * (1 + k) / (1 + covered * k);
+}
 
 // ── Tests ──────────────────────────────────────────────────────────
 
@@ -450,7 +486,7 @@ test "drawGlyphBitmap composites an alpha-only coverage bitmap, tinted by color"
 
     // 2x2 bitmap: full coverage top-left, half coverage elsewhere, none bottom-right.
     const bitmap = [_]u8{ 255, 128, 64, 0 };
-    fb.drawGlyphBitmap(0, 0, 2, 2, &bitmap, .{ .r = 255, .g = 255, .b = 255, .a = 1 });
+    fb.drawGlyphBitmap(0, 0, 2, 2, &bitmap, .{ .r = 255, .g = 255, .b = 255, .a = 1 }, .shape);
 
     try testing.expectEqual(@as(u8, 255), pixelAt(&fb, 0, 0)[0]); // full coverage -> full white
     try testing.expectEqual(@as(u8, 0), pixelAt(&fb, 1, 1)[0]); // zero coverage -> untouched
@@ -465,9 +501,38 @@ test "drawGlyphBitmap respects the active clip" {
     fb.clear(.{ .r = 0, .g = 0, .b = 0, .a = 1 });
     fb.pushClip(0, 0, 1, 1);
     const bitmap = [_]u8{ 255, 255, 255, 255 };
-    fb.drawGlyphBitmap(0, 0, 2, 2, &bitmap, .{ .r = 255, .g = 255, .b = 255, .a = 1 });
+    fb.drawGlyphBitmap(0, 0, 2, 2, &bitmap, .{ .r = 255, .g = 255, .b = 255, .a = 1 }, .shape);
     fb.popClip();
 
     try testing.expectEqual(@as(u8, 255), pixelAt(&fb, 0, 0)[0]); // inside clip
     try testing.expectEqual(@as(u8, 0), pixelAt(&fb, 1, 1)[0]); // outside clip, untouched
+}
+
+test "a filling under a solid border leaves the corner's edge to the border" {
+    const a = testing.allocator;
+    const ink: RGBA = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
+    const white: RGBA = .{ .r = 255, .g = 255, .b = 255, .a = 1 };
+    var whole = try Framebuffer.init(a, 24, 24);
+    defer whole.deinit();
+    var parts = try Framebuffer.init(a, 24, 24);
+    defer parts.deinit();
+    whole.fillRect(0, 0, 24, 24, white);
+    // The same color for both, so together they must look like one box.
+    whole.fillRoundedRect(2, 2, 20, 20, 6, ink);
+    for ([_]f32{ 1, 2, 3 }) |width| {
+        parts.fillRect(0, 0, 24, 24, white);
+        parts.fillInsideBorder(2, 2, 20, 20, 6, width, ink);
+        parts.strokeRoundedRect(2, 2, 20, 20, 6, width, ink);
+        for (whole.data, parts.data) |x, y| try testing.expect(@max(x, y) - @min(x, y) <= 1);
+    }
+}
+
+test "light text gets stronger edges than dark text, and full coverage stays full" {
+    const dark: RGBA = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
+    const light: RGBA = .{ .r = 255, .g = 255, .b = 255, .a = 1 };
+    try testing.expect(contrast(0.5, light) > contrast(0.5, dark));
+    for ([_]RGBA{ dark, light }) |c| {
+        try testing.expectEqual(@as(f32, 0), contrast(0, c));
+        try testing.expectApproxEqAbs(@as(f32, 1), contrast(1, c), 1e-6);
+    }
 }

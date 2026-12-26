@@ -190,6 +190,16 @@ a C function table, so layout stays in Zig and neither side links the other by n
 A text is **prepared** once (shaped and measured) and then **wrapped** to any width with plain arithmetic,
 an idea taken from Pretext. Resizing does no font work.
 
+**Smooth edges (adopted 2026-12-26).** Compared with Chromium at 100% scale, with the same font and size.
+
+- *Contrast.* Light text looks thinner than dark text with the same coverage. `glyph.wgsl` and `raster.zig` strengthen
+  the edges of a glyph by an amount that depends on how light its color is. Ink was up to 9% less than Chromium's in
+  this comparison, and is now within 1%.
+- *Corners.* A filling and its border are two shapes. When both smoothed their edge, a pixel on the corner was covered
+  twice: 70% instead of 46%. Below a solid border, the filling now ends at the border's inner edge and is not smoothed;
+  the border does that. A translucent border still lies over the whole filling.
+- *Not done:* hinting. It would sharpen horizontal strokes at 100% scale, but changes the shapes of letters.
+
 Rejected: FreeType and HarfBuzz in browsers too (C code reading untrusted files, and our own browser
 builds of both).
 

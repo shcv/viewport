@@ -111,6 +111,10 @@ pub const RectPrimitive = struct {
     /// rects). Ring mode works for `corner_radius = 0` too (a square ring),
     /// so non-rounded borders route through the same field.
     border_width: f32 = 0,
+    /// Filled up to the inner edge of a solid border this wide. The border
+    /// smooths that edge, and its own outer one: were the filling smoothed as
+    /// well, pixels on the corner would be covered twice.
+    under: f32 = 0,
     stroke_axis: ?[2]f32 = null,
     /// A shadow: full inside, gone this far outside.
     blur: f32 = 0,
@@ -216,6 +220,7 @@ const Mover = struct {
         if (@TypeOf(item) == *RectPrimitive) {
             item.corner_radius *= m.scale;
             item.border_width *= m.scale;
+            item.under *= m.scale;
             item.blur *= m.scale;
             if (m.scale != 1) if (item.picture) |*p| {
                 p.scaled = true;
@@ -396,6 +401,12 @@ const Builder = struct {
             .h = rect.height,
             .color = bg,
             .corner_radius = radius,
+            .under = under: {
+                const b = node.look.border orelse break :under 0;
+                const width = b.even() orelse break :under 0;
+                const c = if (shown) |s| s.border orelse break :under 0 else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
+                break :under if (radius > 0 and width > 0 and c.a >= 1) @max(1, @round(width)) else 0;
+            },
             .stroke_axis = node.stroke_axis,
             .clip = clip,
         });

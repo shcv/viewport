@@ -318,8 +318,15 @@ export class NativeViewer implements ViewerBackend {
     // compositing (painter's order) — no terminal-style flattening.
     const radius = node.props.borderRadius ?? 0;
     const background = this.color(this.core.resolveProp(node, 'background'));
+    const borderColor =
+      (node.props.border &&
+        this.color(this.core.slots.resolveProp(node.props.border.color, this.core.statesFor(node)))) ||
+      FALLBACK_BORDER;
     if (background) {
-      if (radius > 0) {
+      const line = node.props.border ? evenBorder(borderSides(node.props.border)) : null;
+      if (radius > 0 && line && borderColor.a >= 1) {
+        fb.fillInsideBorder(rect.x, rect.y, rect.width, rect.height, radius, line, background);
+      } else if (radius > 0) {
         fb.fillRoundedRect(rect.x, rect.y, rect.width, rect.height, radius, background);
       } else {
         fb.fillRect(rect.x, rect.y, rect.width, rect.height, background);
@@ -327,10 +334,7 @@ export class NativeViewer implements ViewerBackend {
     }
 
     if (node.props.border) {
-      const bc =
-        this.color(
-          this.core.slots.resolveProp(node.props.border.color, this.core.statesFor(node)),
-        ) ?? FALLBACK_BORDER;
+      const bc = borderColor;
       const sides = borderSides(node.props.border);
       const bw = evenBorder(sides);
       if (bw === null) {
