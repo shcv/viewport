@@ -25,6 +25,8 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
   const prefer = () => app.set_less_motion(calm.matches);
   prefer();
   calm.addEventListener("change", prefer);
+  // What people expect "mod" to be in shortcuts. The user can change it.
+  app.set_command_key(/^(Mac|iPhone|iPad)/.test(navigator.platform));
   let scale = devicePixelRatio;
   const host = new ViewportHost(stage, {
     send, fail,

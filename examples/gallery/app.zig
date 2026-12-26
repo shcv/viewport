@@ -32,7 +32,7 @@ pub const App = struct {
         var faces = try vp.faces.Table.build(a, &.{}, g.user(), app.text.fonts());
         stack.faces = &faces;
         const event = try host.read(.{ .kind = slice(e.kind), .text = slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom });
-        try host.begin(.{ .width = view.width, .height = view.height, .stack = &stack, .time = if (e.time > 0) e.time else null, .still = e.less_motion != 0 }, event);
+        try host.begin(.{ .width = view.width, .height = view.height, .stack = &stack, .time = if (e.time > 0) e.time else null, .still = e.less_motion != 0, .main = if (e.command_key != 0) .command else .control }, event);
         while (try host.next()) |ui| {
             g.build(ui);
             // The next round measures with the new size.

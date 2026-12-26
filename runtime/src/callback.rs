@@ -36,6 +36,7 @@ pub struct Input {
     zoom: f32,
     time: f64,
     less_motion: u32,
+    command_key: u32,
 }
 
 /// Milliseconds from some starting point, never zero.
@@ -68,6 +69,8 @@ pub(crate) struct CApp {
     pub(crate) state: String,
     /// The user prefers less motion.
     pub(crate) less_motion: bool,
+    /// "mod" in shortcuts is Command.
+    pub(crate) command_key: bool,
 }
 
 impl CApp {
@@ -78,7 +81,7 @@ impl CApp {
         let (w,h) = gfx.size;
         if !scale.is_finite() || scale <= 0. { return Err("invalid display scale".into()); }
         let view = View { width: w as f32 / scale, height: h as f32 / scale, scale };
-        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new(), less_motion: false };
+        let mut app = Self { device: Device::new(gfx), callback, user, view, state: String::new(), less_motion: false, command_key: cfg!(target_os = "macos") };
         app.device.painter = painter;
         app.event(Event::new("layout"))?;
         Ok(app)
@@ -96,7 +99,7 @@ impl CApp {
         let input = Input {
             kind: e.kind.into(), text: e.text.into(), x: e.x, y: e.y,
             target: e.target, modifiers: e.modifiers, a: e.a, b: e.b, dx: e.dx, dy: e.dy, zoom: e.zoom,
-            time: now(), less_motion: self.less_motion.into(),
+            time: now(), less_motion: self.less_motion.into(), command_key: self.command_key.into(),
         };
         let mut frame = std::mem::MaybeUninit::<Frame>::uninit();
         // SAFETY: callback and user context remain valid for the entire

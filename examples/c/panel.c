@@ -456,6 +456,30 @@ static int check_looks(const VpTextTable *table) {
 
 
 /* An app's own layers, in time, down to pixels. */
+static int check_keys(const VpTextTable *table) {
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    CHECK(ui);
+    CHECK(vp_set_keys(ui, "ctrl+x ctrl+s file.save\nhyper+q quit") == 2);
+    CHECK(!vp_set_keys(ui, "ctrl+x ctrl+s file.save\nctrl+n -"));
+    struct { const char *key; uint32_t command_key; int saved, made; } steps[] = {
+        {"x", 0, 0, 0}, {"s", 0, 1, 0}, {"s", 0, 2, 0}, {"n", 0, 2, 0}, {"s", 1, 2, 0},
+    };
+    int saved = 0, made = 0;
+    CHECK(!vp_begin(ui, NULL, 400, 300, 1, 0));
+    while (vp_next(ui) > 0) { }
+    for (size_t i = 0; i < COUNT(steps); ++i) {
+        VpEvent event = {.kind = BYTES("key"), .text = {(const uint8_t *)steps[i].key, 1}, .modifiers = 2, .command_key = steps[i].command_key};
+        CHECK(!vp_begin(ui, &event, 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            if (vp_command(ui, "file.save", "mod+s")) ++saved;
+            if (vp_command(ui, "file.new", "mod+n")) ++made;
+        }
+        CHECK(saved == steps[i].saved && made == steps[i].made);
+    }
+    vp_ui_free(ui);
+    return 0;
+}
+
 static int check_layers(const VpTextTable *table) {
     VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
     VpDevice *device = vp_device_new(400, 300, VP_AUTO);
@@ -715,7 +739,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
         if (!status) status = check_looks(&table) || check_form(&table) || check_table(&table);
-        if (!status) status = check_layers(&table);
+        if (!status) status = check_keys(&table) || check_layers(&table);
         if (!status) status = check_panel(app);
     } else {
         VpWindow options = {.title = "Viewport C example", .width = 640, .height = 400};

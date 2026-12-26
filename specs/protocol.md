@@ -913,6 +913,7 @@ cells (192–255), value shapes `{value: …}`:
 | 196  | reduced-transparency | `no-preference \| reduce`                |
 | 197  | bold-text            | boolean                                  |
 | 198  | text-scale           | ordinal bucket −2…4 (0 = default; never a raw float — fingerprint surface) |
+| 199  | main-modifier        | control \| command: what "mod" is in an app's shortcuts. The viewer decides, by its system's conventions |
 
 The viewer's answer policy is per-preference (answer truthfully from config /
 prompt / decline with a canonical default) — one global switch is not enough
@@ -944,7 +945,8 @@ column headers from schema names, values formatted using schema display hints.
 The viewer maintains text projection as a live parallel representation for:
 
 1. **Copy-paste.** Selection follows content boundaries.
-2. **Accessibility.** Screen readers consume the text projection.
+2. **Low-fidelity use**, such as logs. Screen readers and agents use the accessibility tree instead, which has roles,
+   states and actions besides the text.
 3. **Virtual file.** `cat $VIEWPORT_TEXT` captures what you'd see without formatting.
 
 Applications can override per-node via `textAlt`.

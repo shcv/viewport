@@ -476,9 +476,7 @@ and rows inside rows. Text in a field is always on the left, also in a column of
   one event, `menu`, and `ui.menuAsked` gives it to the innermost element that asks, like scrolling. If no component
   wants it, a browser shows its own menu. In a table it first selects the row, unless that is selected already.
 - *Shortcuts belong to the thing they do.* A button or a menu item has a `shortcut`, which shows beside it and works for
-  as long as it is built, also in a closed menu. `ui.shortcut` is the primitive. There is no list of shortcuts beside the
-  controls that could disagree with them. While a dialog is open, only its own work. A single letter does nothing while
-  the user is in a field. Controls come first, so an app cannot take Ctrl+Z from a field by accident.
+  as long as it is built, also in a closed menu. Users change them by command; see *Commands and keymaps*.
 - *Scroll bars* can be dragged in every scroll area, without any code in components: a drag becomes an ordinary scroll
   of that area. Pressing beside the bar goes to what is there, because the bar lies over the content.
 - *A finger scrolls* in desktop windows as it does in browsers. It does not keep moving after it is lifted.
@@ -504,9 +502,37 @@ to say that two elements are the same thing, and waits for a screen that needs i
 Limits: desktop windows do not know the user's reduced-motion setting, only browsers do. Sizes change at once unless the
 app uses `ui.animate`.
 
+**Commands and keymaps (adopted and built 2026-12-26, `source/keys.zig`).** Emacs is the model.
+- *Commands have names,* such as `file.save`: the `action` of an element, or `ui.command(name, keys)` for what has none.
+  Buttons, menus, keys and agents all use them. The component suggests keys next to the command, so there is no second
+  list to keep in step. `host.commands` lists what a frame has, for a settings page or a search.
+- *A keymap is data in layers:* the user's, then the app's, then what components suggest. A binding gives a command more
+  keys, or takes keys away (`-`). Keys can be a sequence, such as `ctrl+x ctrl+s`. While one waits, no field or control
+  gets the next key, and `host.begun` says what was pressed. Menus and hints show the keys that work now.
+- *Translators* are functions that change a key before anything sees it, such as `keys.swap`. None is on by default.
+- *"mod" is the main modifier, and the viewer says which that is.* Conventions of a system are for the viewer to
+  interpret, not for the protocol or the app. It is an ordinary preference cell (`main-modifier`), which hosts on a Mac
+  set to Command, and which `keymap.main` overrides. `ctrl` and `cmd` always mean themselves. Before, "mod" took both
+  everywhere and showed "Ctrl".
+- Editing in text fields follows the system and is not in the keymap.
+- *Limits:* in a remote app, a viewer edits its own field, so the second key of a sequence can also be typed there. No
+  contexts yet other than dialogs, menus and focus; no Emacs notation; Macs show "Cmd+S", not the symbols.
+
+**Plain text (2026-12-26).** Text without a role is in the accessibility tree and in what agents and tests see, as `text`,
+in reading order. The viewer infers it. It leaves out words that the element around it, or the item beside it, already
+says, so a field's label is not read twice. The three views of one tree are this one, the text projection, and a grid of
+characters.
+
+**Looks apart from behavior (planned).** Controls fix their radii, spacing and borders, so an app can recolor a standard
+button but not give it cut corners. Each control should be split into behavior and a replaceable set of looks that stay
+constants. The test is a second, very different style for the gallery (cyberpunk) that may not touch the library: what it
+cannot do is the list of missing primitives. Known already: gradients, blur, and motion other than fading, moving and
+scaling. **Repeat this review after each batch of components**: which primitives were missing, which defaults were
+overridden often, and what can be simpler.
+
 **Not done, in order:**
-0. Plain text without a role is missing from the accessibility tree, so a screen reader does not read it. The library
-   should give it one.
+0. System file dialogs and message boxes; rows that open and close in tables; dropping files, and copying objects between
+   windows. Then the look review below.
 1. A window for agents and shells, or a markup layer in the style of QML that produces the same calls. The owner has
    not chosen which comes first.
 2. The open decisions in `remote.md`. Until then the remote parts are a prototype. Scrolling ahead of the app is

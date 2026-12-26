@@ -153,32 +153,32 @@ pub const Button = struct {
     /// Without a border, for toolbars. When selected it stands out more.
     flat: bool = false,
     disabled: bool = false,
+    /// The name of the command, for keymaps and agents.
     action: ?[]const u8 = null,
     description: ?[]const u8 = null,
-    /// Keys that do the same, as in `Ui.shortcut`. They work for as long as the
-    /// button is built. Only `button` looks at them.
+    /// Keys that do the same, as in `Ui.command`. They work for as long as the
+    /// button is built, and a keymap can give it others. Only `button` looks
+    /// at them.
     shortcut: ?[]const u8 = null,
 };
 
 /// Returns whether it was clicked.
 pub fn button(ui: *Ui, key: anytype, o: Button) bool {
     const node = buttonNode(ui, key, o);
-    const keys = o.shortcut orelse return ui.clicked(node);
-    if (node.props.description == null) node.props.description = keysLabel(ui, keys);
+    if (o.shortcut == null and o.action == null) return ui.clicked(node);
+    if (node.props.description == null) if (ui.keysFor(o.action, o.shortcut)) |keys| {
+        node.props.description = keysLabel(ui, keys);
+    };
     // Nothing else gets the keys of a disabled one, such as a browser's own Save.
-    return ui.clicked(node) or (ui.shortcut(keys) and !o.disabled);
+    return ui.clicked(node) or (ui.command(o.action, o.shortcut) and !o.disabled);
 }
 
 /// "mod+shift+z" as "Ctrl+Shift+Z", to show in menus and hints.
 pub fn keysLabel(ui: *Ui, keys: []const u8) []const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var parts = std.mem.splitScalar(u8, keys, '+');
-    while (parts.next()) |part| {
-        const word = if (std.ascii.eqlIgnoreCase(part, "mod")) "Ctrl" else if (part.len == 0) "+" else part;
-        if (part.len == 0 and parts.next() == null) {} // "mod++"
-        out.print(ui.arena, "{s}{c}{s}", .{ if (out.items.len > 0) "+" else "", std.ascii.toUpper(word[0]), word[1..] }) catch |err| ui.fail(err);
-    }
-    return out.items;
+    return @import("keys.zig").label(ui.arena, keys, ui.host.mainKey()) catch |err| {
+        ui.fail(err);
+        return keys;
+    };
 }
 
 /// The button itself, for components which change more of it.
@@ -511,7 +511,7 @@ pub const Item = struct {
     icon: ?types.Icon = null,
     disabled: bool = false,
     action: ?[]const u8 = null,
-    /// Keys that choose it, as in `Ui.shortcut`, also while the menu is closed.
+    /// Keys that choose it, as in `Ui.command`, also while the menu is closed.
     shortcut: ?[]const u8 = null,
 };
 
@@ -613,7 +613,7 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
         option.props.tab_index = if (i == s.at) 0 else -1;
         if (item.icon) |kind| icon(ui, kind, 16, tint(.item_text), on);
         caption(ui, item.label, tint(.item_text), on);
-        if (item.shortcut) |keys| {
+        if (ui.keysFor(item.action, item.shortcut)) |keys| {
             _ = ui.add(null, .box, .{ .flex = 1, .min_width = 12 });
             const hint = ui.add(null, .text, .{ .color = tint(.item_text), .size = 12 });
             hint.props.content = keysLabel(ui, keys);
@@ -834,8 +834,11 @@ pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
 }
 
 fn byKeys(ui: *Ui, items: []const Item) ?usize {
-    for (items, 0..) |item, i| if (item.shortcut) |keys| if (ui.shortcut(keys)) return if (item.disabled) null else i;
-    return null;
+    var chosen: ?usize = null;
+    for (items, 0..) |item, i| if (ui.command(item.action, item.shortcut) and !item.disabled) {
+        chosen = i;
+    };
+    return chosen;
 }
 
 /// A menu for what an element shows, which the user asks for with the right

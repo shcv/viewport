@@ -62,8 +62,10 @@ function updateControl(el, n, parent, active, composing, prefix) {
     Object.assign(el.style, { left: x + "px", top: y + "px", width: box.width + "px", height: box.height + "px" });
   }
   el.tabIndex = n.tab_index;
-  attr(el, "role", n.role);
-  attr(el, "aria-label", n.role === "status" ? null : n.name);
+  // Plain text is an element without a role, which must not have a label.
+  el.vpRole = n.role;
+  attr(el, "role", n.role === "text" ? null : n.role);
+  attr(el, "aria-label", ["status", "text"].includes(n.role) ? null : n.name);
   attr(el, "aria-description", n.description);
   attr(el, "aria-disabled", n.disabled || null);
   attr(el, "data-action", n.action);
@@ -175,7 +177,7 @@ export class ViewportHost {
       const nodes = new Map(ui.nodes.map(n => [n.id, n]));
       for (const [id, el] of this.controls) {
         const n = nodes.get(id);
-        if (!n || el.localName !== tag(n) || el.getAttribute("role") !== n.role) {
+        if (!n || el.localName !== tag(n) || el.vpRole !== n.role) {
           el.remove();
           this.controls.delete(id);
         }

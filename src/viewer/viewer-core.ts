@@ -536,5 +536,6 @@ function defaultPreferences(): Map<number, unknown> {
     [PreferenceCell.REDUCED_TRANSPARENCY, 'no-preference'],
     [PreferenceCell.BOLD_TEXT, false],
     [PreferenceCell.TEXT_SCALE, 0],
+    [PreferenceCell.MAIN_MODIFIER, 'control'],
   ]);
 }

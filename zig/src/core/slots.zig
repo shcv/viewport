@@ -182,6 +182,8 @@ pub const PreferenceCell = enum(u32) {
     bold_text = 197,
     /// {value: ordinal bucket -2..4 (0 = default), seq} — bucketed, never a raw float.
     text_scale = 198,
+    /// {value: 'control'|'command', seq} — what "mod" is in shortcuts.
+    main_modifier = 199,
 };
 
 pub fn preferenceCellName(slot: u32) ?[]const u8 {
@@ -193,6 +195,7 @@ pub fn preferenceCellName(slot: u32) ?[]const u8 {
         @intFromEnum(PreferenceCell.reduced_transparency) => "reduced-transparency",
         @intFromEnum(PreferenceCell.bold_text) => "bold-text",
         @intFromEnum(PreferenceCell.text_scale) => "text-scale",
+        @intFromEnum(PreferenceCell.main_modifier) => "main-modifier",
         else => null,
     };
 }

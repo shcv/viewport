@@ -37,6 +37,7 @@ src/
     collection.zig           Virtualized lists, outlines
     navigation.zig           Pan and zoom for app-drawn areas
     ui.zig                   Component core: elements by key, events, state, passes
+    keys.zig                 Shortcuts: sequences, the user's keymap, translators
     widgets.zig              Standard controls, built only from ui.zig's public parts
     table.zig                Tables: columns, cells, editing, selection
     forms.zig                Forms: labels, problems, pages; color choice; confirm

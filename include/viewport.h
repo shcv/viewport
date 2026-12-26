@@ -293,6 +293,7 @@ typedef struct VpEvent {
      * vp_begin. Zero means unknown: nothing animates then. */
     double time;
     uint32_t less_motion; /* The user's preference: fade, but do not move. */
+    uint32_t command_key; /* "mod" in shortcuts is Command, as people expect on a Mac. Else Control. */
 } VpEvent;
 typedef struct VpResult {
     uint32_t handled, activated, edited, submitted, focus;
@@ -381,9 +382,16 @@ int32_t vp_adjusted(VpUi *ui, uint32_t id, float *value);
  * The first to ask gets it. */
 int32_t vp_pressed(VpUi *ui, uint32_t id, const char *key);
 /* Keys such as "mod+shift+z" or "Delete" that nothing used, wherever the focus
- * is. "mod" is Control, or Command on a Mac. The first to ask gets them, so ask
+ * is, or several in a row, such as "ctrl+x ctrl+s". See command_key for "mod". The first to ask gets them, so ask
  * for those of the whole window last. Not while a dialog is open over it. */
 int32_t vp_shortcut(VpUi *ui, const char *keys);
+/* The same for a command with a name. The user can give it other keys, and
+ * agents can ask for it. keys may be null. */
+int32_t vp_command(VpUi *ui, const char *name, const char *keys);
+/* The user's own keys, before vp_begin. One on each line, with the command
+ * last, such as "ctrl+x ctrl+s file.save", or "mod+n -" for nothing. Returns 0,
+ * or the number of the line that is wrong, and then changes nothing. */
+int32_t vp_set_keys(VpUi *ui, const char *text);
 void vp_focus(VpUi *ui, uint32_t id);
 int32_t vp_hovered(VpUi *ui, uint32_t id);
 /* For areas that move or zoom by themselves: how far the wheel turned over it,

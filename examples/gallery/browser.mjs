@@ -93,6 +93,29 @@ try {
     await by("checkbox", "Dark theme").click();
     await by("button", "Done").click();
 
+    // Commands have suggested keys, some of them in a row, and the user's own.
+    const tab = name => by("tab", name).getAttribute("aria-selected");
+    await key("g");
+    assert(await page.getByText("g …").count(), "it shows that it waits");
+    await key("t");
+    assert.equal(await tab("Table"), "true");
+    await key("Shift+?");
+    const shortcuts = by("dialog", "Shortcuts");
+    assert(await shortcuts.getByText("page.Table").count(), "plain text is there to be read");
+    const own = shortcuts.getByRole("textbox", { name: "Your own keys" });
+    await own.fill("alt+1 alt+2 page.Controls\nnonsense");
+    assert(await shortcuts.getByText("Line 2 is not").count());
+    await own.fill("alt+1 alt+2 page.Controls\ng t -");
+    assert(await shortcuts.getByText("Alt+1 Alt+2").count());
+    await by("button", "Done").click();
+    await key("Alt+1");
+    await key("Alt+2");
+    assert.equal(await tab("Controls"), "true");
+    await key("g");
+    await key("t");
+    assert.equal(await tab("Controls"), "true", "the user took these keys away");
+    await sound();
+
     // Text: undo, the clipboard, whole characters, and leaving the window.
     await open("Form");
     const name = by("textbox", "Name");

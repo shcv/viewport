@@ -99,6 +99,8 @@ const App = struct {
     stack: ?vp.text_stack.TextStack = null,
     arena: Arena = .init(alloc),
     scratch: Arena = .init(alloc),
+    /// The user's keymap.
+    keys: Arena = .init(alloc),
     frame: ?Frame = null,
     scale: f32 = 1,
     next: u32 = SPECIAL,
@@ -587,6 +589,7 @@ export fn vp_ui_free(maybe: ?*App) void {
     app.host.deinit();
     app.arena.deinit();
     app.scratch.deinit();
+    app.keys.deinit();
     alloc.destroy(app);
 }
 
@@ -751,6 +754,7 @@ fn startBuild(app: *App, e: ?*const c.VpEvent, width: f32, height: f32, scale: f
         .stack = if (app.stack) |*s| s else null,
         .time = time,
         .still = if (e) |v| v.less_motion != 0 else false,
+        .main = if (e) |v| (if (v.command_key != 0) .command else .control) else .control,
     }, ev);
 }
 
@@ -873,6 +877,30 @@ export fn vp_pressed(app: *App, id: u32, name: [*c]const u8) i32 {
 export fn vp_shortcut(app: *App, keys: [*c]const u8) i32 {
     const ui = build(app) orelse return 0;
     return @intFromBool(ui.shortcut(keyOf(keys) orelse return 0));
+}
+
+export fn vp_command(app: *App, name: [*c]const u8, keys: [*c]const u8) i32 {
+    const ui = build(app) orelse return 0;
+    return @intFromBool(ui.command(str(ui, name), if (keys == null) null else str(ui, keys)));
+}
+
+export fn vp_set_keys(app: *App, text: [*c]const u8) i32 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    var line: usize = 0;
+    const layers = readKeys(arena.allocator(), if (text == null) "" else std.mem.span(text), &line) catch {
+        arena.deinit();
+        return std.math.cast(i32, @max(1, line)) orelse 1;
+    };
+    app.keys.deinit();
+    app.keys = arena;
+    app.host.keys.layers = layers;
+    return 0;
+}
+
+fn readKeys(a: std.mem.Allocator, text: []const u8, line: *usize) ![]const []const vp.keys.Binding {
+    const layers = try a.alloc([]const vp.keys.Binding, 1);
+    layers[0] = try vp.keys.parse(a, try a.dupe(u8, text), line);
+    return layers;
 }
 
 export fn vp_focus(app: *App, id: u32) void {

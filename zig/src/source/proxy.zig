@@ -700,6 +700,7 @@ pub const Proxy = struct {
             }
             try s.prefer(cells.scheme, if (self.host.viewer.core.theme_is_dark) "dark" else "light", now);
             try s.prefer(cells.motion, if (self.session.view.still) "reduce" else "no-preference", now);
+            try s.prefer(cells.main, @tagName(self.session.view.main), now);
         }
         // The shell may have moved the focus, or a dialog in a source may have.
         const to = self.owner(self.host.viewer.core.focus_node);

@@ -9,7 +9,7 @@ const Token = vp.slots.TokenSlot;
 const Drawing = @import("drawing.zig").Drawing;
 
 pub const Text = struct {
-    bytes: [96]u8 = undefined,
+    bytes: [256]u8 = undefined,
     len: usize = 0,
 
     pub fn init(s: []const u8) Text {
@@ -48,6 +48,11 @@ pub const Gallery = struct {
     dark: bool = false,
     text_size: f32 = 100,
     appearance: bool = false,
+    shortcuts: bool = false,
+    /// The user's own keys, as they wrote them, and as the host uses them.
+    keymap: Text = .{},
+    bindings: std.heap.ArenaAllocator,
+    layer: [1][]const vp.keys.Binding = .{&.{}},
     status: Text = .{},
 
     // Controls
@@ -86,7 +91,7 @@ pub const Gallery = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator) !Gallery {
-        var g: Gallery = .{ .allocator = allocator };
+        var g: Gallery = .{ .allocator = allocator, .bindings = .init(allocator) };
         errdefer g.deinit();
         for (0..2000) |i| {
             const kind = i * 7 % kinds.len;
@@ -106,6 +111,7 @@ pub const Gallery = struct {
     pub fn deinit(g: *Gallery) void {
         g.parts.deinit(g.allocator);
         g.order.deinit(g.allocator);
+        g.bindings.deinit();
     }
 
     pub fn user(g: *const Gallery) vp.faces.User {
@@ -126,7 +132,12 @@ pub const Gallery = struct {
         }
         ui.end();
         ui.end();
+        // Two keys, one after the other.
+        for ([_][]const u8{ "g c", "g f", "g t", "g d" }, 0..) |keys, i| {
+            if (ui.command(print(ui, "page.{s}", .{pages[i]}), keys)) g.go(ui, i);
+        }
         if (g.appearance) g.appearanceDialog(ui);
+        if (g.shortcuts) g.shortcutsDialog(ui);
         if (g.deleting) g.confirmDelete(ui);
     }
 
@@ -135,13 +146,25 @@ pub const Gallery = struct {
         defer ui.end();
         _ = w.heading(ui, "Viewport gallery");
         if (w.tabs(ui, "pages", "Pages", &pages, g.page)) |i| {
-            g.page = i;
-            g.status = .{};
-            ui.refresh();
+            g.go(ui, i);
         }
-        if (w.button(ui, "appearance", .{ .label = "Appearance", .icon = .typography, .icon_only = true, .shortcut = "mod+," })) g.appearance = true;
+        if (w.button(ui, "appearance", .{ .label = "Appearance", .icon = .typography, .icon_only = true, .action = "view.appearance", .shortcut = "mod+," })) g.appearance = true;
+        if (w.button(ui, "shortcuts", .{ .label = "Shortcuts", .action = "help.keys", .shortcut = "?" })) g.shortcuts = true;
+        g.waiting(ui);
         const status = small(ui, g.status.get());
         status.props.role = .status;
+    }
+
+    fn go(g: *Gallery, ui: *Ui, page: usize) void {
+        g.page = page;
+        g.status = .{};
+        ui.refresh();
+    }
+
+    /// Show the first keys of a sequence while it waits for the rest.
+    fn waiting(_: *Gallery, ui: *Ui) void {
+        const begun = ui.host.begun(ui.arena) catch |err| return ui.fail(err);
+        for (begun) |first| _ = small(ui, print(ui, "{s} …", .{first.key}));
     }
 
     // ── Controls ──────────────────────────────────────────────────────
@@ -427,6 +450,43 @@ pub const Gallery = struct {
         }
         g.deleting = false;
         ui.refresh();
+    }
+
+    // ── Shortcuts ─────────────────────────────────────────────────────
+
+    fn shortcutsDialog(g: *Gallery, ui: *Ui) void {
+        const box = w.dialog(ui, "shortcuts dialog", "Shortcuts", 420);
+        defer ui.end();
+        // Every command that is in the frame so far.
+        const known = ui.arena.dupe(@TypeOf(ui.host.commands.items[0]), ui.host.commands.items) catch |err| return ui.fail(err);
+        for (known) |command| {
+            _ = w.row(ui, 12);
+            defer ui.end();
+            ui.look(w.text(ui, command.name)).flex = 1;
+            _ = w.text(ui, if (command.keys) |keys| w.keysLabel(ui, keys) else "–");
+        }
+        const field = w.fieldNode(ui, "own", .{ .name = "Your own keys", .value = g.keymap.get(), .placeholder = "ctrl+x ctrl+t  page.Table", .description = "One on each line: keys, then the command, or - for nothing" });
+        field.props.flags = .{ .multiline = true };
+        ui.look(field).height = .{ .number = 84 };
+        if (ui.edited(field)) |text| g.keymap.set(text);
+        var arena: std.heap.ArenaAllocator = .init(g.allocator);
+        var wrong: usize = 0;
+        if (vp.keys.parse(arena.allocator(), arena.allocator().dupe(u8, g.keymap.get()) catch "", &wrong)) |bindings| {
+            _ = small(ui, "One on each line: keys, then the command, or - for nothing");
+            // Labels above are made, so the old ones can go.
+            g.bindings.deinit();
+            g.bindings = arena;
+            g.layer = .{bindings};
+            ui.host.keys.layers = &g.layer;
+            ui.host.commands = .empty;
+        } else |_| {
+            arena.deinit();
+            _ = small(ui, print(ui, "Line {d} is not keys and a command. The keys are as before", .{wrong}));
+        }
+        if (w.button(ui, "keys done", .{ .label = "Done", .primary = true }) or ui.dismissed(box)) {
+            g.shortcuts = false;
+            ui.refresh();
+        }
     }
 
     // ── A dialog ──────────────────────────────────────────────────────

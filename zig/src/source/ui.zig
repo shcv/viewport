@@ -17,6 +17,7 @@
 //! element shows the data after the change. Layout follows the last run. If a
 //! component asked for a size that layout then changed, there is one more run.
 const std = @import("std");
+pub const keys = @import("keys.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
 const Path = @import("path.zig").Path;
@@ -40,6 +41,8 @@ pub const View = struct {
     time: ?f64 = null,
     /// The user prefers less motion.
     still: bool = false,
+    /// What "mod" is in shortcuts. A viewer on a Mac says Command.
+    main: keys.Main = .control,
     /// How far beyond what shows to build long lists. A viewer on a slow
     /// connection can then scroll before the app answers. See `Ui.ahead`.
     ahead: f32 = 0,
@@ -107,6 +110,8 @@ const Input = struct {
     result: interaction.Result = .{},
     value: []const u8 = "",
     key: ?[]const u8 = null,
+    /// That key, after those that began a sequence. For `shortcut`.
+    pressed: []const keys.Press = &.{},
     modifiers: u32 = 0,
     /// The focused element and everything around it, for `pressed`.
     path: []const u32 = &.{},
@@ -332,40 +337,60 @@ pub const Ui = struct {
         const name_now = ui.input.key orelse return false;
         if (!std.ascii.eqlIgnoreCase(name_now, name) or std.mem.indexOfScalar(u32, ui.input.path, node.id) == null) return false;
         ui.input.key = null;
+        ui.input.pressed = &.{};
         return ui.take(true);
     }
 
-    /// A combination of keys that no control used, such as "mod+shift+z" or
-    /// "Delete". "mod" is Control, or Command on a Mac. The focus can be
-    /// anywhere, but while a dialog is open only what is in it gets any. The
-    /// first to ask gets it, so ask for those of the whole window last. Keys
-    /// that type something do nothing while the user is in a field.
-    pub fn shortcut(ui: *Ui, keys: []const u8) bool {
-        const now = ui.input.key orelse return false;
-        const M = types.Modifiers;
-        const down = ui.input.modifiers;
-        var mod = false;
-        var shift = false;
-        var alt = false;
-        var rest = keys;
-        while (std.mem.indexOfScalar(u8, rest[0 .. @max(rest.len, 1) - 1], '+')) |i| {
-            const part = rest[0..i];
-            if (std.ascii.eqlIgnoreCase(part, "mod")) mod = true else if (std.ascii.eqlIgnoreCase(part, "shift")) shift = true else if (std.ascii.eqlIgnoreCase(part, "alt")) alt = true else {
-                ui.fail(error.InvalidShortcut);
-                return false;
-            }
-            rest = rest[i + 1 ..];
-        }
-        if (!std.ascii.eqlIgnoreCase(now, rest)) return false;
-        // Shift is how some keyboards make "?" at all.
-        const sign = rest.len == 1 and !std.ascii.isAlphanumeric(rest[0]) and rest[0] != ' ';
-        if (mod != (down & (M.control | M.meta) != 0) or alt != (down & M.alt != 0) or (!sign and shift != (down & M.shift != 0))) return false;
-        if (!mod and !alt and rest.len == 1 and ui.host.viewer.core.editor != null) return false;
-        if (ui.host.frame.?.scope) |id| for (ui.levels[0..@min(ui.depth, MAX_DEPTH)]) |level| {
-            if (level.node.id == id) break;
-        } else return false;
+    /// Keys that no control used, such as "mod+shift+z", "Delete" or
+    /// "ctrl+x ctrl+s" (see keys.zig). The focus can be anywhere, but while a
+    /// dialog is open only what is in it gets any. The first to ask gets them,
+    /// so ask for those of the whole window last. Keys that type something do
+    /// nothing while the user is in a field. Prefer `command`, which the user
+    /// can give other keys.
+    pub fn shortcut(ui: *Ui, wanted: []const u8) bool {
+        const host = ui.host;
+        const main = host.mainKey();
+        if (ui.input.pressed.len == 0) return false;
+        const is = keys.compare(wanted, ui.input.pressed, main) orelse {
+            ui.fail(error.InvalidShortcut);
+            return false;
+        };
+        if (is == .no or !host.keys.free(wanted, main)) return false;
+        if (keys.types(ui.input.pressed[0]) and host.viewer.core.editor != null) return false;
+        if (!ui.reachable()) return false;
+        if (is == .begins) host.waitFor(ui.input.pressed);
         ui.input.key = null;
-        return ui.take(true);
+        ui.input.pressed = &.{};
+        return ui.take(true) and is == .same;
+    }
+
+    /// The user wants this command: by the keys suggested here, or because the
+    /// keymap or an agent asked for it by name and no element has it as its
+    /// `action`. `Host.commands` lists every command that a frame has.
+    pub fn command(ui: *Ui, name: ?[]const u8, suggested: ?[]const u8) bool {
+        if (name) |n| {
+            for (ui.host.commands.items) |known| {
+                if (std.mem.eql(u8, known.name, n)) break;
+            } else ui.host.commands.append(ui.arena, .{ .name = n, .keys = ui.keysFor(n, suggested) }) catch |err| ui.fail(err);
+            if (ui.input.asked) |asked_for| if (std.mem.eql(u8, asked_for, n) and ui.reachable()) {
+                ui.input.asked = null;
+                return ui.take(true);
+            };
+        }
+        return if (suggested) |k| ui.shortcut(k) else false;
+    }
+
+    /// The keys that a command has now, to show beside it.
+    pub fn keysFor(ui: *const Ui, name: ?[]const u8, suggested: ?[]const u8) ?[]const u8 {
+        return ui.host.keys.keysFor(name, suggested, ui.host.mainKey());
+    }
+
+    /// No dialog is open, or this is in it.
+    fn reachable(ui: *const Ui) bool {
+        const id = ui.host.frame.?.scope orelse return true;
+        return for (ui.levels[0..@min(ui.depth, MAX_DEPTH)]) |level| {
+            if (level.node.id == id) break true;
+        } else false;
     }
 
     /// The user asked for a menu here or on something inside: with the right
@@ -845,6 +870,13 @@ pub const Host = struct {
     bar: ?struct { id: u32, axis: u1, grip: f32 } = null,
     /// The layers that a dialog, a menu and so on belong in.
     layers: Layers = .{},
+    /// The user's keys, and the app's own changes to them. Borrowed.
+    keys: keys.Keymap = .{},
+    /// Every `Ui.command` in the frame on screen, to list or to search.
+    /// `keys` is null if it has none. In the frame's memory.
+    commands: std.ArrayList(struct { name: []const u8, keys: ?[]const u8 }) = .empty,
+    /// The keys pressed so far of a sequence. See `begun`.
+    prefix: struct { len: usize = 0, at: [keys.MOST]struct { name: [24]u8, len: usize, modifiers: u32 } = undefined } = .{},
     /// See `Ui.opener`.
     opener: ?u32 = null,
     /// What asked for `Ui.dismissed` in the frame on screen.
@@ -955,6 +987,67 @@ pub const Host = struct {
         return .{ .input = ev };
     }
 
+    pub fn mainKey(self: *const Host) keys.Main {
+        return self.keys.main orelse self.view.main;
+    }
+
+    fn waitFor(self: *Host, pressed: []const keys.Press) void {
+        self.prefix.len = 0;
+        for (pressed) |p| {
+            const to = &self.prefix.at[self.prefix.len];
+            if (p.key.len > to.name.len) return;
+            to.* = .{ .name = undefined, .len = p.key.len, .modifiers = p.modifiers };
+            @memcpy(to.name[0..p.key.len], p.key);
+            self.prefix.len += 1;
+        }
+    }
+
+    /// The keys that wait for more, such as the first of "ctrl+x ctrl+s". Show
+    /// them, so that the user knows. Usually empty.
+    pub fn begun(self: *const Host, arena: Allocator) ![]const keys.Press {
+        const out = try arena.alloc(keys.Press, self.prefix.len);
+        for (out, self.prefix.at[0..self.prefix.len]) |*p, *from| p.* = .{ .key = try arena.dupe(u8, from.name[0..from.len]), .modifiers = from.modifiers };
+        return out;
+    }
+
+    /// What a key means to the keymap. Null if it is an ordinary one.
+    fn keyed(self: *Host, f: *embedded.Frame, e: *types.InputEvent, last: *[]const keys.Press) anyerror!?Input {
+        const name = e.key_name orelse return null;
+        const core = &self.viewer.core;
+        const press = self.keys.translated(.{ .key = name, .modifiers = e.modifiers orelse core.modifiers });
+        e.key_name = press.key;
+        e.modifiers = press.modifiers;
+        if (e.phase == .release or keys.modifierOnly(press.key)) return null;
+        const before = try self.begun(f.arena);
+        const all = try std.mem.concat(f.arena, keys.Press, &.{ before, &.{press} });
+        last.* = all;
+        self.prefix.len = 0;
+        var in: Input = .{ .result = .{ .handled = true }, .modifiers = press.modifiers };
+        // Letters are text in a field.
+        if (core.editor == null or !keys.types(all[0])) switch (self.keys.find(all, self.mainKey())) {
+            .nothing => {},
+            .more => {
+                self.waitFor(all);
+                self.handled = true;
+                return in;
+            },
+            .command => |to| if (to.len > 0) {
+                in = try self.dispatch(f, .{ .action = to });
+                self.handled = true;
+                return in;
+            },
+        };
+        if (before.len == 0) return null;
+        // The rest of a sequence is for no field or control, whatever it is.
+        core.modifiers = press.modifiers;
+        in.pressed = all;
+        var path: std.ArrayList(u32) = .empty;
+        if (core.focus_node) |id| try around(f.arena, f, id, &path);
+        in.path = path.items;
+        self.handled = true;
+        return in;
+    }
+
     /// Give an event to the frame on screen and get ready to build the next.
     pub fn begin(self: *Host, view: View, event: Event) !void {
         const same = view.width == self.view.width and view.height == self.view.height and view.stack == self.view.stack;
@@ -1029,12 +1122,16 @@ pub const Host = struct {
                     }
                 } else in.asked = name;
             },
-            .input => |e| {
+            .input => |given| {
+                var e = given;
+                var pressed: []const keys.Press = &.{};
+                if (e == .input and e.input.kind == .key) if (try self.keyed(f, &e.input, &pressed)) |done| return done;
                 if (e == .input) switch (e.input.kind) {
                     .pointer_down, .pointer_move, .pointer_up => self.pointer = .{ e.input.x orelse -1, e.input.y orelse -1 },
                     else => {},
                 };
                 const router = f.router(0);
+                if (e == .input and (e.input.kind == .pointer_down or e.input.kind == .click)) self.prefix.len = 0;
                 in.top = router.top(self.closers);
                 if (e == .input and (e.input.kind == .pointer_down or e.input.kind == .click)) {
                     const point: ?[2]f32 = if (e.input.target == null) .{ e.input.x orelse -1, e.input.y orelse -1 } else null;
@@ -1067,6 +1164,7 @@ pub const Host = struct {
                 };
                 if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
                     in.key = e.input.key_name;
+                    in.pressed = pressed;
                     in.repeat = e.input.phase == .repeat;
                     var path: std.ArrayList(u32) = .empty;
                     if (core.focus_node) |id| try around(f.arena, f, id, &path);
@@ -1177,6 +1275,7 @@ pub const Host = struct {
         }
         self.pass += 1;
         self.due = null;
+        self.commands = .empty;
         const ui = &self.ui;
         ui.* = .{ .arena = a, .host = self, .index = .init(a), .root = undefined, .input = ui.input };
         try ui.index.ensureTotalCapacity(expected + 16);

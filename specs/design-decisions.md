@@ -1302,6 +1302,12 @@ reorder). Define append semantics under loss/reorder for the mosh-style transpor
 The Tier 0 ANSI→render-tree mapping (cursor/grid/scrollback/attributes) and the Tier 1
 mixed plain-text + `VP`-frame stdout escaping/resync rules are unspecified.
 
+### Several viewers from one project (idea, 2026-12-26)
+
+One element tree has several useful views: pixels, a character grid, plain text, and the accessibility tree that agents
+read. Each could be a viewer of its own, either as modes of one `vp` command or as separate programs. They would also show
+how differently a client can be made. Not scheduled.
+
 ### Interactive primitives
 
 Which interactive behaviors should be viewer-built-ins vs app-level?

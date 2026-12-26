@@ -544,6 +544,11 @@ test "shortcuts know about fields and dialogs" {
     try app.step(&host, .none);
     try app.key(&host, "s", M.control);
     try app.key(&host, "S", M.meta);
+    try t.expectEqual(1, app.saved);
+    host.keys.main = .command;
+    try app.key(&host, "S", M.meta);
+    try app.key(&host, "s", M.control);
+    host.keys.main = null;
     try t.expectEqual(2, app.saved);
     try app.key(&host, "s", M.control | M.shift);
     try app.key(&host, "s", 0);
@@ -569,6 +574,93 @@ test "shortcuts know about fields and dialogs" {
     host.ui.arena = arena.allocator();
     try t.expectEqualStrings("Ctrl+Shift+Z", w.keysLabel(&host.ui, "mod+shift+z"));
     try t.expectEqualStrings("Ctrl++", w.keysLabel(&host.ui, "mod++"));
+}
+
+test "a keymap gives commands other keys, also several in a row" {
+    const M = types.Modifiers;
+    const Editor = struct {
+        field: u32 = 0,
+        text: [64]u8 = undefined,
+        len: usize = 0,
+        saved: u32 = 0,
+        made: u32 = 0,
+        zoomed: u32 = 0,
+
+        fn build(self: *@This(), ui: *Ui) void {
+            const field = w.fieldNode(ui, "title", .{ .name = "Title", .value = self.text[0..self.len] });
+            self.field = field.id;
+            if (ui.edited(field)) |new| {
+                self.len = new.len;
+                @memcpy(self.text[0..new.len], new);
+            }
+            if (w.button(ui, "save", .{ .label = "Save", .action = "file.save", .shortcut = "mod+s" })) self.saved += 1;
+            if (w.menu(ui, "file", .{ .label = "File" }, &.{.{ .label = "New", .action = "file.new", .shortcut = "mod+n" }})) |_| self.made += 1;
+            if (ui.command("view.zoom", "mod+k z")) self.zoomed += 1;
+        }
+
+        fn key(self: *@This(), host: *Host, name: []const u8, modifiers: u32) !void {
+            try host.begin(.{ .width = 300, .height = 300 }, .{ .input = .{ .input = .{ .kind = .key, .key_name = name, .phase = .press, .modifiers = modifiers } } });
+            while (try host.next()) |ui| self.build(ui);
+            _ = try host.finish();
+        }
+    };
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Editor = .{};
+    try app.key(&host, "Shift", M.shift);
+    try host.begin(.{ .width = 300, .height = 300 }, .{ .input = .{ .input = .{ .kind = .focus, .target = app.field } } });
+    while (try host.next()) |ui| app.build(ui);
+    _ = try host.finish();
+
+    // A suggested sequence, and what follows its start is not typed.
+    try app.key(&host, "k", M.control);
+    try t.expect(host.handled);
+    try t.expectEqual(1, host.prefix.len);
+    try app.key(&host, "Control", M.control);
+    try app.key(&host, "z", 0);
+    try t.expect(host.handled);
+    try t.expectEqual(1, app.zoomed);
+    try app.key(&host, "k", M.control);
+    try app.key(&host, "q", 0);
+    try t.expect(host.handled);
+    try t.expectEqual(0, host.prefix.len);
+    try app.key(&host, "z", 0);
+    try t.expectEqual(1, app.zoomed);
+
+    const user = [_]ui_mod.keys.Binding{
+        .{ .keys = "ctrl+x ctrl+s", .command = "file.save" },
+        .{ .keys = "ctrl+n" },
+        .{ .keys = "ctrl+b", .command = "file.new" },
+        .{ .keys = "v", .command = "view.zoom" },
+    };
+    host.keys.layers = &.{&user};
+    try app.key(&host, "x", M.control);
+    try app.key(&host, "s", M.control);
+    try app.key(&host, "s", M.control);
+    try t.expectEqual(2, app.saved);
+    try app.key(&host, "n", M.control);
+    try t.expect(!host.handled);
+    try t.expectEqual(0, app.made);
+    // The menu is closed.
+    try app.key(&host, "b", M.control);
+    try t.expectEqual(1, app.made);
+    // It is text in a field, and a command elsewhere.
+    try app.key(&host, "v", 0);
+    try t.expectEqual(1, app.zoomed);
+    try host.begin(.{ .width = 300, .height = 300 }, .{ .input = .{ .input = .{ .kind = .blur } } });
+    while (try host.next()) |ui| app.build(ui);
+    _ = try host.finish();
+    try app.key(&host, "v", 0);
+    try t.expectEqual(2, app.zoomed);
+
+    const want = [_]struct { []const u8, []const u8 }{ .{ "file.save", "ctrl+x ctrl+s" }, .{ "file.new", "ctrl+b" }, .{ "view.zoom", "v" } };
+    try t.expectEqual(want.len, host.commands.items.len);
+    for (want, host.commands.items) |x, got| {
+        try t.expectEqualStrings(x[0], got.name);
+        try t.expectEqualStrings(x[1], got.keys.?);
+    }
+    const save = semantics.find((try host.frame.?.snapshot()).nodes, .button, "Save").?;
+    try t.expectEqualStrings("Ctrl+X Ctrl+S", save.description.?);
 }
 
 test "areas get the wheel and pinches, and keys on screen type into the field" {

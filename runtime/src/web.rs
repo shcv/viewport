@@ -67,6 +67,7 @@ impl BrowserApp {
         self.app.event(Event { kind, text, target, x, y, modifiers, a, b, dx, dy, zoom })
     }
     pub fn set_less_motion(&mut self, yes: bool) { self.app.less_motion = yes; }
+    pub fn set_command_key(&mut self, yes: bool) { self.app.command_key = yes; }
     pub fn state(&self) -> String { self.app.state.clone() }
     pub fn backend(&self) -> String { format!("{:?} {}", self.app.device.gfx.info.backend, self.app.device.gfx.info.name) }
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(),String> { self.app.resize_view(width, height, scale) }

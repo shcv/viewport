@@ -190,6 +190,7 @@ impl Item {
             "combobox" => Role::ComboBox,
             "listbox" => Role::ListBox,
             "option" => Role::ListBoxOption,
+            "text" => Role::Label,
             "heading" => Role::Heading,
             "img" => Role::Image,
             "status" => Role::Status,
@@ -242,7 +243,8 @@ impl Snapshot {
             }
             let rect = item.bounds.rect(scale);
             n.set_bounds(rect);
-            n.set_label(item.name.as_str());
+            // The words of a label are its value.
+            if item.role == "text" { n.set_value(item.name.as_str()); } else { n.set_label(item.name.as_str()); }
             if let Some(c) = &item.collection { c.apply(&mut n, item, self); }
             if let Some(desc) = &item.description { n.set_description(desc.as_str()); }
             if let Some(value) = item.value.as_ref().filter(|_| !item.secret) { n.set_value(value.as_str()); }

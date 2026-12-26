@@ -200,6 +200,8 @@ export enum PreferenceCell {
   BOLD_TEXT = 197,
   /** {value: ordinal bucket -2..4 (0 = default), seq} — bucketed, never a raw float. */
   TEXT_SCALE = 198,
+  /** {value: 'control'|'command', seq} — what "mod" is in shortcuts. */
+  MAIN_MODIFIER = 199,
 }
 
 export const PREFERENCE_CELL_NAMES: Record<number, string> = {
@@ -210,4 +212,5 @@ export const PREFERENCE_CELL_NAMES: Record<number, string> = {
   [PreferenceCell.REDUCED_TRANSPARENCY]: 'reduced-transparency',
   [PreferenceCell.BOLD_TEXT]: 'bold-text',
   [PreferenceCell.TEXT_SCALE]: 'text-scale',
+  [PreferenceCell.MAIN_MODIFIER]: 'main-modifier',
 };

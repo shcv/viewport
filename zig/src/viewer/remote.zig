@@ -422,6 +422,15 @@ pub const Screen = struct {
         if (self.outbox.failed) |err| return err;
     }
 
+    /// What "mod" is in the app's shortcuts. Hosts on a Mac say Command.
+    pub fn setMain(self: *Screen, main: @import("../source/keys.zig").Main) !void {
+        self.bind();
+        self.outbox.listening = true;
+        defer self.outbox.listening = false;
+        try self.viewer.core.setPreference(remote.cells.main, .{ .string = @tagName(main) }, 0);
+        if (self.outbox.failed) |err| return err;
+    }
+
     // ── To the app ─────────────────────────────────────────────────
 
     /// Append an UPDATE with everything written since the last call, and any

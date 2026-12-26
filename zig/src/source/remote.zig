@@ -466,6 +466,7 @@ pub const cells = struct {
     pub const modifiers = @intFromEnum(slots.InputCell.modifier_state);
     pub const scheme = @intFromEnum(slots.PreferenceCell.color_scheme);
     pub const motion = @intFromEnum(slots.PreferenceCell.reduced_motion);
+    pub const main = @intFromEnum(slots.PreferenceCell.main_modifier);
 };
 
 const MAX_WRITES = 64;
@@ -517,8 +518,8 @@ pub const Session = struct {
         // Every look of the standard controls, so that a viewer needs to know
         // nothing about them.
         for (try (controls.Controls{ .arena = a }).styles()) |d| try self.sender.write(a, .{ .define = .{ .slot = d.slot, .value = d.value } }, &self.out);
-        var subs: [9]types.CellSubscription = undefined;
-        const wanted = [_]u32{ cells.focus, cells.pointer, cells.click, cells.key, cells.text, cells.scroll, cells.modifiers, cells.scheme, cells.motion };
+        var subs: [10]types.CellSubscription = undefined;
+        const wanted = [_]u32{ cells.focus, cells.pointer, cells.click, cells.key, cells.text, cells.scroll, cells.modifiers, cells.scheme, cells.motion, cells.main };
         for (&subs, wanted) |*s, slot| s.* = .{ .slot = slot };
         try self.sender.write(a, .{ .subscribe = .{ .subscriptions = &subs } }, &self.out);
         try self.step(.none, null);
@@ -599,7 +600,7 @@ pub const Session = struct {
         for (list, 1..) |u, next| {
             const v = u.value.raw;
             if (self.view_only) switch (u.slot) {
-                cells.pointer, cells.scroll, cells.scheme, cells.motion => {},
+                cells.pointer, cells.scroll, cells.scheme, cells.motion, cells.main => {},
                 else => continue,
             };
             switch (u.slot) {
@@ -637,6 +638,10 @@ pub const Session = struct {
                 },
                 cells.motion => if (string(v, "value")) |s| {
                     self.view.still = std.mem.eql(u8, s, "reduce");
+                    try self.step(.none, null);
+                },
+                cells.main => if (string(v, "value")) |s| {
+                    self.view.main = if (std.mem.eql(u8, s, "command")) .command else .control;
                     try self.step(.none, null);
                 },
                 else => {},

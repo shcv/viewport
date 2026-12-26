@@ -7,6 +7,7 @@ const wire = @import("../core/wire.zig");
 const encoding = @import("../core/encoding.zig");
 const embedded = @import("../viewer/embedded.zig");
 const interaction = @import("../viewer/interaction.zig");
+const widgets = @import("widgets.zig");
 const semantics = @import("../viewer/semantics.zig");
 const Screen = @import("../viewer/remote.zig").Screen;
 const remote = @import("remote.zig");
@@ -999,4 +1000,37 @@ test "two viewers of one app share its data, and each has its own place in it" {
     try t.expect(!semantics.find(nodes, .button, "Reset").?.disabled);
     try t.expectEqual([2]f32{ 0, 0 }, place(&two.screen));
     try t.expectEqual([2]f32{ 640, 640 }, place(&one.screen));
+}
+
+test "the viewer says what the main modifier is" {
+    const M = types.Modifiers;
+    const Saver = struct {
+        saved: u32 = 0,
+
+        fn build(ctx: *anyopaque, ui: *ui_mod.Ui) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (widgets.button(ui, "save", .{ .label = "Save", .action = "file.save", .shortcut = "mod+s" })) self.saved += 1;
+        }
+
+        fn press(link: *Link, modifiers: u32) !void {
+            _ = try link.screen.input(.{ .input = .{ .kind = .key, .key_name = "s", .phase = .press, .modifiers = modifiers } });
+            try link.answer();
+        }
+
+        fn hint(link: *Link) ![]const u8 {
+            return semantics.find((try link.screen.snapshot()).nodes, .button, "Save").?.description.?;
+        }
+    };
+    var app: Saver = .{};
+    const link = try Link.create(&app, Saver.build);
+    defer link.destroy();
+    try Saver.press(link, M.control);
+    try t.expectEqual(1, app.saved);
+    try t.expectEqualStrings("Ctrl+S", try Saver.hint(link));
+    try link.screen.setMain(.command);
+    try link.answer();
+    try t.expectEqualStrings("Cmd+S", try Saver.hint(link));
+    try Saver.press(link, M.control);
+    try Saver.press(link, M.meta);
+    try t.expectEqual(2, app.saved);
 }

@@ -4,13 +4,15 @@
 const std = @import("std");
 const types = @import("../core/types.zig");
 const interaction = @import("interaction.zig");
+const text_runs = @import("../core/text_runs.zig");
 const has = interaction.hasState;
 const Node = types.RenderNode;
 
 pub const Item = struct {
     id: u32,
     parent: ?u32,
-    role: types.Role,
+    /// Null for plain text, which is "text" in JSON.
+    role: ?types.Role,
     collection: ?types.CollectionInfo = null,
     activatable: bool = false,
     surface: bool = false,
@@ -71,9 +73,9 @@ pub fn encode(a: std.mem.Allocator, items: []const Item) ![]const u8 {
                     }
                     try w.writeByte('}');
                 },
-                types.Role => {
+                ?types.Role => {
                     try w.writeAll(label);
-                    try w.print("\"{t}\"", .{v});
+                    try w.print("\"{s}\"", .{if (v) |role| @tagName(role) else "text"});
                 },
                 i32 => try w.print(label ++ "{d}", .{v}),
                 ?u32 => if (v) |n| try w.print(label ++ "{d}", .{n}),
@@ -100,22 +102,26 @@ fn string(w: *std.Io.Writer, text: []const u8) !void {
 /// Add what is in one layer.
 pub fn collect(a: std.mem.Allocator, root: *Node, inert: bool, items: *std.ArrayList(Item)) !void {
     const first = items.items.len;
-    try visit(a, root, null, false, items);
+    try visit(a, root, null, "", false, items);
     if (inert) for (items.items[first..]) |*item| {
         item.inert = item.parent == null;
     };
 }
 
-pub fn find(items: []const Item, role: types.Role, name: []const u8) ?Item {
+pub fn find(items: []const Item, role: ?types.Role, name: []const u8) ?Item {
     for (items) |item| {
         if (item.role == role and std.mem.eql(u8, item.name, name)) return item;
     }
     return null;
 }
 
-fn firstText(n: *const Node) ?[]const u8 {
-    if (n.props.content) |content| return content;
-    for (n.children.items) |child| if (firstText(child)) |label| return label;
+fn content(a: std.mem.Allocator, n: *const Node) !?[]const u8 {
+    return if (n.extra.runs != null) try text_runs.textOf(a, n) else n.props.content;
+}
+
+fn firstText(a: std.mem.Allocator, n: *const Node) !?[]const u8 {
+    if (try content(a, n)) |words| return words;
+    for (n.children.items) |child| if (try firstText(a, child)) |label| return label;
     return null;
 }
 
@@ -134,12 +140,33 @@ fn raised(n: *const Node) bool {
     return n.layer() != 0 and !n.flags().pass_through;
 }
 
-fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *std.ArrayList(Item)) std.mem.Allocator.Error!void {
+/// Text that is only there to be read. Not what the element around it, or the
+/// item before it, says already.
+fn plainText(a: std.mem.Allocator, n: *const Node, parent: ?u32, around: []const u8, items: []const Item) !?[]const u8 {
+    if (n.node_type != .text) return null;
+    const words = std.mem.trim(u8, n.extra.text_alt orelse try content(a, n) orelse return null, " \t\r\n");
+    if (words.len == 0 or std.mem.eql(u8, words, around)) return null;
+    if (items.len > 0) {
+        const last = items[items.len - 1];
+        if (last.parent == parent) for ([_]?[]const u8{ last.name, last.description, last.value }) |said| {
+            if (said) |s| if (std.mem.eql(u8, words, s)) return null;
+        };
+    }
+    return words;
+}
+
+fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, around: []const u8, disabled: bool, out: *std.ArrayList(Item)) std.mem.Allocator.Error!void {
     var parent = ancestor;
+    var name = around;
     const suppressed = disabled or interaction.disabled(n);
     if (roleFor(n)) |role| {
         const p = &n.props;
-        const label = p.name orelse n.extra.text_alt orelse firstText(n) orelse p.placeholder orelse "";
+        const label = p.name orelse n.extra.text_alt orelse try firstText(a, n) orelse p.placeholder orelse "";
+        // A label just before its field is the field's name.
+        if (out.items.len > 0) {
+            const last = out.items[out.items.len - 1];
+            if (last.role == null and last.parent == ancestor and std.mem.eql(u8, last.name, label)) _ = out.pop();
+        }
         try out.append(a, .{
             .id = n.id,
             .parent = ancestor,
@@ -167,14 +194,33 @@ fn visit(a: std.mem.Allocator, n: *Node, ancestor: ?u32, disabled: bool, out: *s
             .raised = raised(n),
         });
         parent = n.id;
+        name = label;
         switch (role) {
             .group, .tablist, .listbox, .menu, .dialog, .grid, .rowgroup, .row, .tree, .treeitem, .list, .listitem, .gridcell, .rowheader, .columnheader => {},
             else => return,
         }
-    }
+    } else if (try plainText(a, n, ancestor, around, out.items)) |words| try out.append(a, .{
+        .id = n.id,
+        .parent = ancestor,
+        .role = null,
+        .name = words,
+        .description = n.props.description,
+        .value = null,
+        .action = null,
+        .bounds = n.computed_layout orelse .{},
+        .tab_index = -1,
+        .disabled = suppressed,
+        .invalid = false,
+        .checked = false,
+        .selected = false,
+        .toggle = false,
+        .expanded = false,
+        .read_only = false,
+        .multiline = false,
+    });
     for (n.children.items) |child| {
         if (n.node_type == .canvas and child.id == 0) continue;
-        try visit(a, child, parent, suppressed, out);
+        try visit(a, child, parent, name, suppressed, out);
     }
 }
 
@@ -222,4 +268,39 @@ test "encoded items hold what the plain JSON does, and the hash follows any chan
     item.checked = true;
     const after = try std.json.parseFromSliceLeaky(Json, a, try encode(a, &.{item}), .{});
     try t.expect(hash != after.array.items[0].object.get("hash").?.integer);
+}
+
+test "plain text is there to be read, once" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const embedded = @import("embedded.zig");
+    var v = try embedded.Viewer.init(a);
+    const word = struct {
+        fn node(id: u32, props: types.NodeProps) types.VNode {
+            return .{ .id = id, .node_type = .text, .props = props, .children = &.{} };
+        }
+    }.node;
+    var label = [_]types.VNode{word(11, .{ .content = "OK" })};
+    var cells = [_]types.VNode{ word(21, .{ .content = "Bolt" }), word(22, .{ .content = "in stock" }) };
+    var kids = [_]types.VNode{
+        word(2, .{ .runs = &.{ .{ .text = "3 parts " }, .{ .text = "chosen" } } }),
+        word(3, .{ .content = " " }),
+        word(4, .{ .content = "Width" }),
+        .{ .id = 5, .node_type = .input, .props = .{ .name = "Width", .description = "Too wide" }, .children = &.{} },
+        word(6, .{ .content = "Too wide" }),
+        .{ .id = 10, .node_type = .box, .props = .{ .role = .button }, .children = &label },
+        .{ .id = 20, .node_type = .box, .props = .{ .role = .row }, .children = &cells },
+    };
+    var f = v.begin(a, null, 300, 200);
+    try f.layoutRoot(.{ .id = 1, .node_type = .box, .props = .{}, .children = &kids });
+    const items = (try f.snapshot()).nodes;
+    const want = [_]struct { ?types.Role, []const u8 }{ .{ null, "3 parts chosen" }, .{ .textbox, "Width" }, .{ .button, "OK" }, .{ .row, "Bolt" }, .{ null, "in stock" } };
+    try t.expectEqual(want.len, items.len);
+    for (want, items) |w, got| {
+        try t.expectEqual(w[0], got.role);
+        try t.expectEqualStrings(w[1], got.name);
+    }
+    try t.expectEqual(@as(?u32, 20), items[4].parent);
 }

@@ -107,8 +107,8 @@ pub const Drawing = struct {
     pub fn build(d: *Drawing, ui: *Ui) void {
         const stacked = ui.host.view.width < 760;
         _ = ui.begin("bar", .box, .{ .direction = .row, .wrap = true, .gap = 8, .@"align" = .center, .padding = .{ .sides = .{ 0, 0, 10, 0 } } });
-        if (w.button(ui, "undo", .{ .label = "Undo", .icon = .undo, .icon_only = true, .disabled = d.done == 0, .shortcut = "mod+z" })) d.undo();
-        if (w.button(ui, "redo", .{ .label = "Redo", .icon = .redo, .icon_only = true, .disabled = d.done == d.steps, .shortcut = "mod+shift+z" })) d.redo();
+        if (w.button(ui, "undo", .{ .label = "Undo", .icon = .undo, .icon_only = true, .disabled = d.done == 0, .action = "edit.undo", .shortcut = "mod+z" })) d.undo();
+        if (w.button(ui, "redo", .{ .label = "Redo", .icon = .redo, .icon_only = true, .disabled = d.done == d.steps, .action = "edit.redo", .shortcut = "mod+shift+z" })) d.redo();
         if (w.button(ui, "out", .{ .label = "Zoom out", .icon = .minus, .icon_only = true })) d.zoom(ui, 0.8);
         if (w.button(ui, "in", .{ .label = "Zoom in", .icon = .plus, .icon_only = true })) d.zoom(ui, 1.25);
         if (w.button(ui, "fit", .{ .label = "Fit", .icon = .fit, .icon_only = true })) d.navigation.reset();
