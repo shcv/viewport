@@ -7,6 +7,7 @@ const Ui = vp.ui.Ui;
 const Node = vp.ui.Node;
 const Token = vp.slots.TokenSlot;
 const Drawing = @import("drawing.zig").Drawing;
+const neon = @import("neon.zig");
 
 pub const Text = struct {
     bytes: [256]u8 = undefined,
@@ -48,6 +49,7 @@ pub const Gallery = struct {
     allocator: std.mem.Allocator,
     page: usize = 0,
     dark: bool = false,
+    neon: bool = false,
     text_size: f32 = 100,
     appearance: bool = false,
     shortcuts: bool = false,
@@ -130,7 +132,7 @@ pub const Gallery = struct {
     }
 
     pub fn build(g: *Gallery, ui: *Ui) void {
-        _ = ui.begin("app", .box, .{ .direction = .column, .flex = 1, .background = .token(Token.surface) });
+        const app = ui.begin("app", .box, .{ .direction = .column, .flex = 1, .background = .token(Token.surface) });
         g.header(ui);
         const page = ui.begin(pages[g.page], .box, .{ .direction = .column, .flex = 1, .padding = .{ .uniform = 16 } });
         page.props.name = pages[g.page];
@@ -151,6 +153,7 @@ pub const Gallery = struct {
         if (g.shortcuts) g.shortcutsDialog(ui);
         if (g.deleting) g.confirmDelete(ui);
         g.files(ui);
+        if (g.neon) neon.apply(ui, app);
     }
 
     fn header(g: *Gallery, ui: *Ui) void {
@@ -669,6 +672,10 @@ pub const Gallery = struct {
         ui.look(ui.last()).flex = 1;
         ui.end();
         if (w.checkbox(ui, "dark", .{ .label = "Dark theme", .checked = g.dark })) g.dark = !g.dark;
+        if (w.checkbox(ui, "neon", .{ .label = "Neon style", .checked = g.neon })) {
+            g.neon = !g.neon;
+            neon.turn(ui, g.neon) catch |err| ui.fail(err);
+        }
         if (w.button(ui, "done", .{ .label = "Done", .primary = true }) or ui.dismissed(box)) {
             g.appearance = false;
             ui.refresh();
@@ -742,8 +749,9 @@ test "every page builds at every width without conflicts" {
     defer g.deinit();
     var host = try vp.ui.Host.init(t.allocator);
     defer host.deinit();
-    for ([_]f32{ 320, 700, 1280 }) |width| for (0..pages.len) |page| {
-        g.page = page;
+    for ([_]f32{ 320, 700, 1280 }) |width| for (0..2 * pages.len) |i| {
+        g.page = i % pages.len;
+        g.neon = i >= pages.len;
         try host.begin(.{ .width = width, .height = 640 }, .none);
         while (try host.next()) |ui| g.build(ui);
         try t.expectEqual(0, (try host.finish()).issues.items.len);
