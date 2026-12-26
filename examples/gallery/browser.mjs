@@ -237,9 +237,19 @@ try {
     await said("Saved Parts.tsv");
     assert.equal((await state()).unsaved, false);
     const choose = async files => {
-      const [chooser] = await Promise.all([page.waitForEvent("filechooser"), key("Control+o")]);
-      await chooser.setFiles(files);
+      await key("Control+o");
+      await page.locator("input[type=file]").setInputFiles(files);
+      assert.equal(await page.evaluate(() => window.picking), true);
     };
+    // A busy headless browser sometimes loses its own dialog. So this checks
+    // that the page asks for one while it may, and hands over the file itself.
+    await page.evaluate(() => {
+      const click = HTMLInputElement.prototype.click;
+      HTMLInputElement.prototype.click = function () {
+        if (this.type !== "file") return click.call(this);
+        window.picking = navigator.userActivation.isActive;
+      };
+    });
     await choose({ name: "bad.tsv", mimeType: "text/plain", buffer: Buffer.from("no parts") });
     await said("bad.tsv is not a list of parts");
     await choose({ name: "my list.tsv", mimeType: "text/plain", buffer: Buffer.from("Håndtak 🌱\tGear\t3\t7.5\ttrue\nBolt\tBolt\t1\t2\tfalse\n") });
