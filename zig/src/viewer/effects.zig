@@ -45,12 +45,16 @@ pub const Effects = struct {
     follows: bool = false,
     /// Elements that are, or just were, hovered or pressed.
     states: std.AutoArrayHashMapUnmanaged(u32, State) = .empty,
+    /// What each source reads, in the order of `map`.
+    needs: std.ArrayList(Needs) = .empty,
 
+    pub const Needs = struct { time: bool = false, pointer: bool = false };
     const State = struct { hover: f32 = 0, press: f32 = 0, at: f64, seen: bool = true, resting: bool = false };
 
     pub fn deinit(self: *Effects) void {
         for (self.map.values()) |s| self.allocator.free(s.source[0..s.len]);
         self.map.deinit(self.allocator);
+        self.needs.deinit(self.allocator);
         self.states.deinit(self.allocator);
     }
 
@@ -59,20 +63,29 @@ pub const Effects = struct {
         if (id == 0) return error.InvalidId;
         if (self.map.get(id)) |old| if (std.mem.eql(u8, old.source[0..old.len], source)) return;
         try self.map.ensureUnusedCapacity(self.allocator, 1);
+        try self.needs.ensureUnusedCapacity(self.allocator, 1);
         const own = try self.allocator.dupe(u8, source);
         self.remove(id);
         self.revision +%= 1;
         self.map.putAssumeCapacity(id, .{ .source = own.ptr, .len = own.len, .id = id, .revision = self.revision });
+        self.needs.appendAssumeCapacity(.{ .time = mentions(source, "time"), .pointer = mentions(source, "pointer") });
     }
 
     pub fn remove(self: *Effects, id: u32) void {
-        if (self.map.fetchSwapRemove(id)) |old| self.allocator.free(old.value.source[0..old.value.len]);
+        const i = self.map.getIndex(id) orelse return;
+        const old = self.map.values()[i];
+        self.allocator.free(old.source[0..old.len]);
+        self.map.swapRemoveAt(i);
+        _ = self.needs.swapRemove(i);
     }
 
-    /// Whether its source has this word, so it may depend on that input.
-    pub fn uses(self: *const Effects, id: u32, word: []const u8) bool {
-        const s = self.map.get(id) orelse return false;
-        var rest = s.source[0..s.len];
+    /// The inputs that its source mentions, so it may depend on them.
+    pub fn uses(self: *const Effects, id: u32) Needs {
+        return self.needs.items[self.map.getIndex(id) orelse return .{}];
+    }
+
+    fn mentions(source: []const u8, word: []const u8) bool {
+        var rest = source;
         while (std.mem.indexOf(u8, rest, word)) |i| {
             const before = i > 0 and isName(rest[i - 1]);
             rest = rest[i + word.len ..];
@@ -131,10 +144,10 @@ test "what an effect uses, and how a hover shows" {
     var all: Effects = .{ .allocator = t.allocator };
     defer all.deinit();
     try all.set(256, "fn effect(p: Pixel) -> vec4f { let runtime = 1.0; return vec4f(p.pointer, runtime, 1.0); }");
-    try t.expect(all.uses(256, "pointer") and !all.uses(256, "time") and !all.uses(1, "pointer"));
+    try t.expect(all.uses(256).pointer and !all.uses(256).time and !all.uses(1).pointer);
     const first = all.map.get(256).?.revision;
     try all.set(256, "fn effect(p: Pixel) -> vec4f { return vec4f(p.time); }");
-    try t.expect(all.uses(256, "time") and all.map.get(256).?.revision != first);
+    try t.expect(all.uses(256).time and all.map.get(256).?.revision != first);
 
     _ = try all.progress(5, true, false, 1000, null);
     all.sweep();

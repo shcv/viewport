@@ -142,6 +142,8 @@ pub const GlyphPrimitive = struct {
     /// Set for glyphs added to the atlas while the scene is built. The atlas
     /// may still grow, so `uv` is filled in at the end.
     atlas_key: ?atlas_mod.Key = null,
+    /// Where that is, if it is known already.
+    region: ?atlas_mod.PixelRect = null,
     color: Color,
     clip: ClipRect,
     /// It is being scaled, so it need not lie on whole pixels.
@@ -436,6 +438,8 @@ const Builder = struct {
                 const key = glyph.atlas_key orelse continue;
                 if (self.atlas.lookupUvFor(key) == null) continue;
                 var own = glyph;
+                // It may be elsewhere by now.
+                own.region = null;
                 if (own.paint != 0) own.paint += @intCast(paints);
                 try layer.glyphs.append(self.scene.allocator, own);
             }
@@ -847,41 +851,28 @@ const Builder = struct {
     /// method's doc comment) and emit one `GlyphPrimitive` sampling that
     /// region. Returns the total advance, like `buildGlyphRun` does.
     fn buildGlyphRunPlatform(self: *Builder, stack: *const TextStack, text: []const u8, x: f32, y: f32, shape_opts: text_stack_mod.ShapeOptions, color: Color, opts: RunOpts, clip: ClipRect) !f32 {
-        const size = shape_opts.size;
-        const glyphs = try stack.shapeLine(self.ctx.arena, text, shape_opts);
-        const metrics = stack.measureLine("", shape_opts);
         const k = self.scale;
+        const drawn_size = (shape_opts.size orelse DEFAULT_SIZE) * k;
         // Glyphs are placed on whole target pixels, then expressed in layout
         // units, so the scaled instance lands exactly on those pixels.
-        const baseline = if (metrics.baseline) |b| @round((y + b) * k) else @round(y * k) + font.ASCENT_PAD * font.scaleFor(size) * k;
-        const drawn_size = (size orelse DEFAULT_SIZE) * k;
-        var pen_x = x;
-        for (glyphs) |g| {
-            defer pen_x += g.advance;
-            const at = text_stack_mod.SubpixelVariant.split((pen_x + g.x_offset) * k);
-            const key = atlas_mod.Key.forGlyphId(g.glyph_id, @intFromEnum(at.variant), drawn_size, shape_opts.look());
-            const r = self.atlas.regions.get(key) orelse miss: {
-                const bitmap = stack.rasterizeGlyph(self.ctx.arena, g.glyph_id, .{ .size = drawn_size, .weight = shape_opts.weight, .italic = shape_opts.italic, .family = shape_opts.family }, at.variant) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    error.RasterizeFailed => continue,
-                };
-                break :miss self.atlas.insert(key, bitmap.width, bitmap.height, bitmap.bitmap, bitmap.bearing_x, bitmap.bearing_y) catch |err| switch (err) {
-                    error.InvalidGlyphSize => continue,
-                    else => return err,
-                };
-            };
-            if (r.w == 0 or r.h == 0) continue;
-            try self.scene.pushGlyph(.{
-                .x = (at.pixel + r.bearing_x) / k,
-                .y = (baseline - r.bearing_y + @round(g.y_offset * k)) / k,
-                .w = @as(f32, @floatFromInt(r.w)) / k,
-                .h = @as(f32, @floatFromInt(r.h)) / k,
-                .uv = .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 },
-                .atlas_key = key,
-                .color = color,
-                .clip = clip,
-            });
-        }
+        const left = @floor(x * k);
+        const run = try self.lettersOf(stack, text, x * k - left, shape_opts);
+        const baseline = if (run.baseline) |b| @round((y + b) * k) else @round(y * k) + font.ASCENT_PAD * font.scaleFor(shape_opts.size) * k;
+        const layer = try self.scene.lastLayer();
+        try layer.glyphs.ensureUnusedCapacity(self.scene.allocator, run.letters.len);
+        for (run.letters) |l| layer.glyphs.appendAssumeCapacity(.{
+            .x = (left + l.x) / k,
+            .y = (baseline + l.y) / k,
+            .w = @as(f32, @floatFromInt(l.at.w)) / k,
+            .h = @as(f32, @floatFromInt(l.at.h)) / k,
+            .uv = .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 },
+            .atlas_key = l.key,
+            .region = l.at,
+            .color = color,
+            .clip = clip,
+            .paint = self.scene.paint,
+        });
+        const pen_x = x + run.advance;
         const thickness = @max(1, @round(drawn_size / 14)) / k;
         if (opts.underline) {
             try self.scene.pushRect(.{ .x = x, .y = (baseline + @round(drawn_size * 0.12)) / k, .w = pen_x - x, .h = thickness, .color = color, .clip = clip });
@@ -890,6 +881,47 @@ const Builder = struct {
             try self.scene.pushRect(.{ .x = x, .y = (baseline - @round(drawn_size * 0.27)) / k, .w = pen_x - x, .h = thickness, .color = color, .clip = clip });
         }
         return pen_x - x;
+    }
+
+    /// The letters of a text that begins this far into a pixel.
+    fn lettersOf(self: *Builder, stack: *const TextStack, text: []const u8, phase: f32, o: text_stack_mod.ShapeOptions) !Atlas.Run {
+        const k = self.scale;
+        const look = [_]u32{ @bitCast(phase), @bitCast(k), @bitCast(o.size orelse -1), @bitCast(o.line_height orelse -1), o.family, o.look() };
+        const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(&look)), text);
+        if (self.atlas.keep_runs) if (self.atlas.findRun(hash)) |known| return known;
+
+        const glyphs = try stack.shapeLine(self.ctx.arena, text, o);
+        const drawn_size = (o.size orelse DEFAULT_SIZE) * k;
+        var letters: std.ArrayList(Atlas.Run.Letter) = .empty;
+        try letters.ensureTotalCapacity(self.ctx.arena, glyphs.len);
+        var pen: f32 = 0;
+        var whole = true;
+        for (glyphs) |g| {
+            defer pen += g.advance;
+            const at = text_stack_mod.SubpixelVariant.split(phase + (pen + g.x_offset) * k);
+            const key = atlas_mod.Key.forGlyphId(g.glyph_id, @intFromEnum(at.variant), drawn_size, o.look());
+            const r = self.atlas.regions.get(key) orelse miss: {
+                const bitmap = stack.rasterizeGlyph(self.ctx.arena, g.glyph_id, .{ .size = drawn_size, .weight = o.weight, .italic = o.italic, .family = o.family }, at.variant) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.RasterizeFailed => {
+                        whole = false;
+                        continue;
+                    },
+                };
+                break :miss self.atlas.insert(key, bitmap.width, bitmap.height, bitmap.bitmap, bitmap.bearing_x, bitmap.bearing_y) catch |err| switch (err) {
+                    error.InvalidGlyphSize => {
+                        whole = false;
+                        continue;
+                    },
+                    else => return err,
+                };
+            };
+            if (r.w == 0 or r.h == 0) continue;
+            letters.appendAssumeCapacity(.{ .x = at.pixel + r.bearing_x, .y = @round(g.y_offset * k) - r.bearing_y, .key = key, .at = r });
+        }
+        const run: Atlas.Run = .{ .letters = letters.items, .advance = pen, .baseline = stack.measureLine("", o).baseline, .scene = 0 };
+        if (self.atlas.keep_runs and whole) try self.atlas.insertRun(hash, run);
+        return run;
     }
 
     fn buildInput(self: *Builder, node: *RenderNode, rect: ComputedLayout, clip: ClipRect) !void {
@@ -1003,7 +1035,7 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
             m.uv = uv;
         };
         for (layer.glyphs.items) |*g| {
-            if (g.atlas_key) |key| g.uv = atlas.lookupUvFor(key).?;
+            if (g.region) |at| g.uv = atlas.uvOf(at) else if (g.atlas_key) |key| g.uv = atlas.lookupUvFor(key).?;
         }
     }
     return scene;
@@ -1126,4 +1158,59 @@ test "bold text emits two offset glyph quads per character" {
     const g1 = scene.layers.items[0].glyphs.items[1];
     try testing.expectEqual(g0.y, g1.y);
     try testing.expectEqual(g0.x + 1, g1.x);
+}
+
+test "letters kept from earlier scenes are those of a fresh one" {
+    const Toy = struct {
+        fn measure(_: *anyopaque, text: []const u8, o: text_stack_mod.ShapeOptions) text_stack_mod.LineMetrics {
+            return .{ .width = @as(f32, @floatFromInt(text.len)) * (o.size orelse 14) * 0.53, .line_height = 18, .baseline = 13.4 };
+        }
+        fn shape(_: *anyopaque, a: Allocator, text: []const u8, o: text_stack_mod.ShapeOptions) Allocator.Error![]text_stack_mod.ShapedGlyph {
+            const out = try a.alloc(text_stack_mod.ShapedGlyph, text.len);
+            for (out, text, 0..) |*g, ch, i| g.* = .{ .glyph_id = ch, .cluster = @intCast(i), .x_offset = 0, .y_offset = if (ch == 'e') 0.6 else 0, .advance = (o.size orelse 14) * 0.53 };
+            return out;
+        }
+        fn raster(_: *anyopaque, a: Allocator, id: u32, _: text_stack_mod.ShapeOptions, variant: text_stack_mod.SubpixelVariant) text_stack_mod.TextStack.RasterizeError!text_stack_mod.RasterizedGlyph {
+            const side: u32 = if (id == ' ') 0 else 3 + id % 5 + @intFromEnum(variant);
+            const bitmap = try a.alloc(u8, side * side);
+            @memset(bitmap, 200);
+            return .{ .width = side, .height = side, .bitmap = bitmap, .bearing_x = 0.25, .bearing_y = 7 };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var core = try ViewerCore.init(testing.allocator, noopEmit, null);
+    defer core.deinit();
+    var atlas = try Atlas.build(testing.allocator, 128);
+    defer atlas.deinit();
+    var nothing: u8 = 0;
+    const stack: TextStack = .{ .kind = .platform, .ptr = &nothing, .measureLineFn = Toy.measure, .shapeLineFn = Toy.shape, .rasterizeGlyphFn = Toy.raster };
+    var random = std.Random.DefaultPrng.init(11);
+    const r = random.random();
+    const words = [_][]const u8{ "Wide shelf", "Lamp", "north east", "12.5", "" };
+    for (0..400) |round| {
+        const root = try makeNode(a, 1, .text, .{ .content = words[r.uintLessThan(usize, words.len)], .size = @floatFromInt(10 + r.uintLessThan(u32, 4)), .weight = if (r.boolean()) .bold else .normal, .decoration = if (r.boolean()) .underline else null });
+        root.computed_layout = .{ .x = r.float(f32) * 90, .y = r.float(f32) * 90, .width = 300, .height = 40 };
+        const scale = ([_]f32{ 1, 1.25, 2 })[r.uintLessThan(usize, 3)];
+        // Now and then all is forgotten, as with new fonts.
+        if (round % 97 == 0) atlas.invalidate = true;
+        _ = try buildSceneScaled(a, &core, root, &atlas, &stack, scale);
+        const kept = try buildSceneScaled(a, &core, root, &atlas, &stack, scale);
+        atlas.keep_runs = false;
+        const fresh = try buildSceneScaled(a, &core, root, &atlas, &stack, scale);
+        atlas.keep_runs = true;
+        const x = kept.layers.items[0];
+        const y = fresh.layers.items[0];
+        try testing.expectEqualDeep(y.glyphs.items, x.glyphs.items);
+        try testing.expectEqualDeep(y.rects.items, x.rects.items);
+    }
+    try testing.expect(atlas.runs.count() > 3);
+    // Texts that are no longer drawn do not stay forever.
+    const revision = atlas.revision;
+    for (0..70) |_| try atlas.begin(&nothing);
+    atlas.most_runs = 0;
+    try atlas.begin(&nothing);
+    try testing.expectEqual(0, atlas.runs.count());
+    try testing.expectEqual(revision, atlas.revision);
 }

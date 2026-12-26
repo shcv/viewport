@@ -976,6 +976,15 @@ test "motion runs the app only for what it asked" {
     // Another color, but nothing for the app.
     try t.expectEqual(0, try m.step(&host, 2, .{ .kind = "move", .x = button.x + 5, .y = button.y + 5 }));
     try t.expect(host.replayed and !host.same and host.viewer.core.hover_node == root.children.items[0].id);
+    // What it says then is what it would work out afresh.
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try host.state(a, &host.frame.?);
+    try t.expect(host.said.pass == host.shown);
+    const kept = try host.state(a, &host.frame.?);
+    host.said.pass = 0;
+    try t.expectEqualStrings(try host.state(a, &host.frame.?), kept);
     // Nothing at all, once the color has changed.
     try t.expectEqual(0, try m.step(&host, 500, .{ .kind = "frame" }));
     try t.expectEqual(0, try m.step(&host, 501, .{ .kind = "move", .x = button.x + 7, .y = button.y + 5 }));

@@ -58,12 +58,14 @@ pub const Snapshot = struct {
     caret: ?Rect = null,
     composing: bool = false,
     arena: Allocator,
+    /// `nodes` as JSON, if it is known already.
+    encoded: ?[]const u8 = null,
 
     pub fn jsonStringify(self: Snapshot, jw: anytype) !void {
         try jw.beginObject();
         try jw.objectField("nodes");
         try jw.beginWriteRaw();
-        try jw.writer.writeAll(semantics.encode(self.arena, self.nodes) catch return error.WriteFailed);
+        try jw.writer.writeAll(self.encoded orelse semantics.encode(self.arena, self.nodes) catch return error.WriteFailed);
         jw.endWriteRaw();
         inline for (.{ "focus", "hover", "pressed", "scope", "selection", "caret", "composing" }) |name| {
             try jw.objectField(name);
@@ -287,12 +289,18 @@ pub const Frame = struct {
     }
 
     pub fn snapshot(self: *const Frame) !Snapshot {
-        const core = &self.viewer.core;
         var items: std.ArrayList(semantics.Item) = .empty;
         const router_now = self.router(0);
         for (self.layers.items, 0..) |layer, i| try semantics.collect(self.arena, layer.root, !router_now.reachable(i), &items);
+        return self.snapshotOf(items.items, null);
+    }
+
+    /// The same with elements that are known already.
+    pub fn snapshotOf(self: *const Frame, nodes: []const semantics.Item, encoded: ?[]const u8) !Snapshot {
+        const core = &self.viewer.core;
         var state: Snapshot = .{
-            .nodes = items.items,
+            .nodes = nodes,
+            .encoded = encoded,
             .focus = core.focus_node,
             .hover = core.hover_node,
             .pressed = core.pressed_node orelse core.keyboard_pressed,
@@ -375,8 +383,9 @@ pub const Frame = struct {
         const animator = &v.animator;
         // Precise enough for an hour, then it starts again.
         const seconds: f32 = if (animator.still) 0 else @floatCast(@mod(animator.now orelse 0, 3600_000) / 1000);
-        if (!animator.still and animator.now != null and v.effects.uses(p.slot, "time")) animator.busy = true;
-        if (v.effects.uses(p.slot, "pointer")) v.effects.follows = true;
+        const needs = v.effects.uses(p.slot);
+        if (!animator.still and animator.now != null and needs.time) animator.busy = true;
+        if (needs.pointer) v.effects.follows = true;
         const pointer = effects.Effects.pointer(v.core.pointer);
         const next: effects.Paint = .{
             .box = instances.scaleBox(p.box.x, p.box.y, p.box.width, p.box.height, scale),

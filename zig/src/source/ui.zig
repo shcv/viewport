@@ -25,6 +25,7 @@ const styles = @import("style.zig");
 const Path = @import("path.zig").Path;
 const embedded = @import("../viewer/embedded.zig");
 const interaction = @import("../viewer/interaction.zig");
+const semantics = @import("../viewer/semantics.zig");
 const layout = @import("../viewer/layout.zig");
 const TextStack = @import("../viewer/text_stack.zig").TextStack;
 pub const Node = types.RenderNode;
@@ -1068,6 +1069,8 @@ pub const Host = struct {
     interests: []const Interest = &.{},
     strokes: []const Stroke = &.{},
     trail: Trail = .{},
+    /// What `state` last said about the elements, as JSON, and in which build.
+    said: struct { pass: u64 = 0, nodes: std.ArrayList(u8) = .empty } = .{},
     /// The points in between of the event last read.
     between: std.ArrayList([3]f32) = .empty,
     ui: Ui = undefined,
@@ -1095,6 +1098,7 @@ pub const Host = struct {
         self.opened.deinit(self.allocator);
         self.trail.points.deinit(self.allocator);
         self.between.deinit(self.allocator);
+        self.said.nodes.deinit(self.allocator);
         for (&self.arenas) |*a| a.deinit();
         self.files.deinit();
         self.viewer.deinit();
@@ -1525,8 +1529,17 @@ pub const Host = struct {
     /// `ui`, `cursor`, `wake`, `issues`, `unsaved` and `requests`. Call it after
     /// `Frame.drawList`. What `files.data` holds goes with the requests.
     pub fn state(self: *Host, arena: Allocator, frame: *embedded.Frame) ![]u8 {
+        // Drawing a frame again says nothing new about its elements.
+        var now = if (self.replayed and self.said.pass == self.shown) try frame.snapshotOf(&.{}, self.said.nodes.items) else try frame.snapshot();
+        if (now.encoded == null) {
+            now.encoded = try semantics.encode(arena, now.nodes);
+            self.said.pass = 0;
+            self.said.nodes.clearRetainingCapacity();
+            try self.said.nodes.appendSlice(self.allocator, now.encoded.?);
+            self.said.pass = self.shown;
+        }
         return std.json.Stringify.valueAlloc(arena, .{
-            .ui = try frame.snapshot(),
+            .ui = now,
             .cursor = frame.router(0).cursor().name(),
             .wake = self.wait(),
             .issues = frame.issues.items,

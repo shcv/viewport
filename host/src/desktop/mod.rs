@@ -8,6 +8,7 @@ use super::Event;
 use accesskit_winit::{Adapter, Event as AccessEvent, WindowEvent as AccessEventKind};
 use arboard::Clipboard;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::{sync::Arc, time::{Duration, Instant}};
 pub use winit;
 use winit::{
@@ -125,6 +126,34 @@ struct State {
     trail: bool,
 }
 
+impl State {
+    /// Most frames say the same about the elements as the last one. Then these
+    /// are not read again. Looking for where they end would take as long as
+    /// reading them, so this compares the text up to there.
+    fn read(text: &str, last: State, told: &mut Told) -> serde_json::Result<State> {
+        let Told { text: old, nodes } = told;
+        if nodes.end > 0 && text.as_bytes().get(..nodes.end) == Some(&old.as_bytes()[..nodes.end]) {
+            let rest = [&text[..nodes.start], "[]", &text[nodes.end..]].concat();
+            let mut state: State = serde_json::from_str(&rest)?;
+            state.ui.nodes = last.ui.nodes;
+            return Ok(state);
+        }
+        #[derive(Deserialize)]
+        struct Outer<'a> { #[serde(borrow)] ui: Inner<'a> }
+        #[derive(Deserialize)]
+        struct Inner<'a> { #[serde(borrow)] nodes: &'a RawValue }
+        let state = serde_json::from_str(text)?;
+        let list = serde_json::from_str::<Outer>(text)?.ui.nodes.get();
+        let start = list.as_ptr() as usize - text.as_ptr() as usize;
+        *told = Told { text: text.to_owned(), nodes: start..start + list.len() };
+        Ok(state)
+    }
+}
+
+/// The state that the elements were last read from, and where they are in it.
+#[derive(Default)]
+struct Told { text: String, nodes: std::ops::Range<usize> }
+
 const BLINK: Duration = Duration::from_millis(530);
 /// How long a finger rests on something to ask for its menu.
 const HOLD: Duration = Duration::from_millis(500);
@@ -159,6 +188,7 @@ struct Surface<A> {
     adapter: Adapter,
     window: Arc<Window>,
     state: State,
+    told: Told,
     clipboard: Option<Clipboard>,
     mouse: Point,
     touch: contacts::Contacts,
@@ -188,7 +218,8 @@ struct Surface<A> {
 
 impl<A: Application> Surface<A> {
     fn publish(&mut self) -> Result<(), String> {
-        self.state = serde_json::from_str(self.app.state()).map_err(|e| format!("invalid semantic snapshot: {e}"))?;
+        let last = std::mem::take(&mut self.state);
+        self.state = State::read(self.app.state(), last, &mut self.told).map_err(|e| format!("invalid semantic snapshot: {e}"))?;
         self.wake = self.state.wake.filter(|ms| *ms > 0.).map(|ms| Instant::now() + Duration::from_secs_f64((ms / 1000.).min(1e6)));
         let ui = &self.state.ui;
         let window = &self.window;
@@ -491,7 +522,7 @@ where
             let app = open(window.clone(), Waker(self.proxy.clone()))?;
             let scale = window.scale_factor();
             let mut s = Surface {
-                app, adapter, window, scale, state: State::default(), clipboard: Clipboard::new().ok(),
+                app, adapter, window, scale, state: State::default(), told: Told::default(), clipboard: Clipboard::new().ok(),
                 mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
                 focused: false, caret_on: true, blink: None, wake: None, hold: None, ime: false,
                 proxy: self.proxy.clone(), asked: 0, closing: false, motion: None, trail: Vec::new(), idle: false, drawing: false, lively: false,
@@ -626,6 +657,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elements_are_read_again_only_if_they_changed() {
+        let text = |name: &str, cursor: &str| format!(r#"{{"ui":{{"nodes":[{{"id":7,"role":"button","name":"{name}"}}],"focus":7}},"cursor":"{cursor}"}}"#);
+        let mut told = Told::default();
+        let first = State::read(&text("Add", "default"), State::default(), &mut told).unwrap();
+        assert_eq!(first.ui.nodes.len(), 1);
+        let place = first.ui.nodes.as_ptr();
+        let second = State::read(&text("Add", "pointer"), first, &mut told).unwrap();
+        assert_eq!((second.ui.nodes.as_ptr(), second.cursor.as_str(), second.ui.focus), (place, "pointer", Some(7)));
+        // One more element begins with the same text, up to the end of the list.
+        let more = text("Add", "text").replace("}],", "},{\"id\":9}],");
+        let third = State::read(&more, second, &mut told).unwrap();
+        assert!(third.ui.nodes.len() == 2 && third.ui.item(9).is_some());
+        let fourth = State::read(&text("Remove", "text"), third, &mut told).unwrap();
+        assert_eq!(fourth.ui.nodes.len(), 1);
+        assert!(State::read("{}", fourth, &mut told).is_err());
+    }
 
     #[test]
     fn motion_is_joined_but_never_out_of_order() {

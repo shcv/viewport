@@ -141,6 +141,12 @@ pub const Atlas = struct {
     /// The shapes of the last few scenes, by hash. The coverage of older ones
     /// makes room for that of new ones, for shapes that change all the time.
     shapes: std.AutoHashMapUnmanaged(u64, Drawn) = .empty,
+    /// The letters of texts drawn lately, by hash. See `Run`.
+    runs: std.AutoHashMapUnmanaged(u64, Run) = .empty,
+    /// How many runs there may be before old ones are dropped.
+    most_runs: u32 = 1024,
+    /// Off to work out each text again, for tests.
+    keep_runs: bool = true,
     spare_tiles: std.ArrayList(PixelRect) = .empty,
     tiles: u32 = 0,
     scene: u32 = 0,
@@ -163,6 +169,19 @@ pub const Atlas = struct {
     const max_tiles = 2400;
     /// With the pixel around it.
     pub const tile_size = 34;
+
+    /// A text in one style, shaped and with its letters in the atlas. The same
+    /// text gives the same letters, so nothing has to be tracked to keep it.
+    pub const Run = struct {
+        letters: []const Letter,
+        /// In layout units.
+        advance: f32,
+        baseline: ?f32,
+        scene: u32,
+
+        /// In target pixels, from the whole pixel of the start and the baseline.
+        pub const Letter = struct { x: f32, y: f32, key: Key, at: PixelRect };
+    };
 
     const Drawn = struct { pieces: []const Piece, scene: u32 };
 
@@ -238,6 +257,8 @@ pub const Atlas = struct {
         var it = self.shapes.valueIterator();
         while (it.next()) |shape| self.allocator.free(shape.pieces);
         self.shapes.deinit(self.allocator);
+        self.dropRuns(null);
+        self.runs.deinit(self.allocator);
         self.spare_tiles.deinit(self.allocator);
     }
 
@@ -247,6 +268,10 @@ pub const Atlas = struct {
         if (self.invalidate or self.source != source and self.revision > 1) try self.reset();
         self.source = source;
         self.scene +%= 1;
+        if (self.runs.count() > self.most_runs) {
+            self.dropRuns(60);
+            self.most_runs = @max(1024, 2 * self.runs.count());
+        }
         var it = self.shapes.iterator();
         while (it.next()) |shape| if (self.scene -% shape.value_ptr.scene > 4) {
             for (shape.value_ptr.pieces) |piece| if (piece.key) |key| {
@@ -263,8 +288,34 @@ pub const Atlas = struct {
         var fresh = try build(self.allocator, self.width);
         fresh.revision = self.revision +% 1;
         fresh.source = self.source;
+        fresh.keep_runs = self.keep_runs;
         self.deinit();
         self.* = fresh;
+    }
+
+    /// Those not drawn in this many scenes, or all.
+    fn dropRuns(self: *Atlas, age: ?u32) void {
+        var it = self.runs.iterator();
+        while (it.next()) |e| if (age == null or self.scene -% e.value_ptr.scene > age.?) {
+            self.allocator.free(e.value_ptr.letters);
+            // Removing by pointer leaves the others where they are.
+            self.runs.removeByPtr(e.key_ptr);
+        };
+    }
+
+    pub fn findRun(self: *Atlas, hash: u64) ?Run {
+        const run = self.runs.getPtr(hash) orelse return null;
+        run.scene = self.scene;
+        return run.*;
+    }
+
+    /// Copies the letters.
+    pub fn insertRun(self: *Atlas, hash: u64, run: Run) !void {
+        try self.runs.ensureUnusedCapacity(self.allocator, 1);
+        var own = run;
+        own.letters = try self.allocator.dupe(Run.Letter, run.letters);
+        own.scene = self.scene;
+        self.runs.putAssumeCapacityNoClobber(hash, own);
     }
 
     /// Remember how to draw a shape. Takes ownership of the pieces.
@@ -352,7 +403,10 @@ pub const Atlas = struct {
 
     /// `insertGlyph`'s region, normalized to [0,1] UV space.
     pub fn lookupUvFor(self: *const Atlas, key: Key) ?UvRect {
-        const r = self.regions.get(key) orelse if (key.len <= 4) self.fallback else return null;
+        return self.uvOf(self.regions.get(key) orelse if (key.len <= 4) self.fallback else return null);
+    }
+
+    pub fn uvOf(self: *const Atlas, r: PixelRect) UvRect {
         const w: f32 = @floatFromInt(self.width);
         const h: f32 = @floatFromInt(self.height);
         return .{

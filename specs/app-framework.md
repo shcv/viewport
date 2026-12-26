@@ -353,7 +353,8 @@ clearer model, and looks that can later be sent once, not speed.
 Rejected: presence bits with packed values, because components set properties after making an element, which would
 move the others; and one struct per kind of element, because any kind can have most of the look.
 
-**Not done:** keeping layout for unchanged subtrees between frames. Wait for a real screen that needs it.
+**Not done:** keeping layout for unchanged subtrees between frames. Wait for a real screen that needs it. See "Keeping what
+did not change" for what is kept.
 
 **State.** Files: `zig/src/source/ui.zig` (core), `widgets.zig` (button, checkbox, field, tabs, number field, list,
 select, menu, dialog, tooltip), `zig/src/viewer/place.zig` (placement), `zig/src/viewer/gpu/animator.zig`,
@@ -674,6 +675,49 @@ so there is no second list that can get out of date:
 
 Rejected: a separate list of events that an app listens for. It repeats what the code already says, and an entry left out
 is a mistake that nothing reports.
+
+### Keeping what did not change (2026-12-26)
+
+An app describes its whole page each time it runs. These parts of the work after that are kept from before:
+
+| Kept | While | Why it cannot get old |
+|---|---|---|
+| The whole frame | only time passed, or motion that nobody asked about | the app did not run |
+| The letters of a text, shaped and in the atlas (`Atlas.Run`) | it is drawn at least every few scenes | a text in a style always gives the same letters |
+| The description for screen readers, as text | the frame is drawn again | the same elements |
+| The same, read by the window | its bytes are equal | they are compared |
+
+One frame of motion over the gallery's table in a desktop window, in microseconds, without the wait for the screen:
+
+| | Debug build before | after | Optimized, after |
+|---|---|---|---|
+| App, layout and draw list | 806 | 495 | 117 |
+| Reading the description | 1266 | 20 | 2 |
+| Draw call | 420 | 435 | 86 |
+
+The app's own code is about a tenth of its line. So skipping the app's code for parts of a page, as React does, would save
+the least and has the most to go wrong, and is not done. Next, if a real screen needs it: wrapping of text and layout, which
+are now about half of the first line, and sending screen readers only the elements that changed.
+
+Rejected: comparing each element with the one before to see what to draw again. What an element draws depends on much more
+than itself (states, colors, clips, transitions), and a dependency left out shows old content.
+
+### Open: numbers that follow a cell (raised 2026-12-26)
+
+A bar could follow a slider, or a header fade with scrolling, without a round trip to the app. The cells for this exist:
+a slot can hold an expression over other slots, without loops, time or side effects, and cycles are refused when it is
+defined (protocol.md §3.3). Subscriptions already have a rate, a debounce and a joining policy (§6.0). Missing are:
+
+1. *Numbers.* Only colors can name a slot. Width, height, offset, opacity and an effect's values cannot.
+2. *Inputs as numbers.* The pointer and scroll cells hold objects, which an expression cannot read.
+3. *Values of controls.* A slider's value is not in a cell.
+
+Proposed limits, so that this does not become scripting in the viewer: cells still set only values and never what
+elements there are; the vocabulary stays closed; no cell remembers anything. A debounce needs a memory and a clock, so it
+belongs to a subscription, not to an expression. Changing a size this way needs layout, while offset, opacity and effect
+values do not, so start with those and one bar.
+
+It gains the most for remote apps. An app in the same process already answers within the frame.
 
 ### Files, and closing the window (2026-12-26)
 
