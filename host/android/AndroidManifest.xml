@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.viewport.app" android:versionCode="1" android:versionName="1.0-dev">
+  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36"/>
+  <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
+  <application android:label="Viewport" android:allowBackup="false"
+      android:theme="@android:style/Theme.Material.Light.NoActionBar"
+      android:usesCleartextTraffic="false" android:hardwareAccelerated="true"
+      android:enableOnBackInvokedCallback="false">
+    <activity android:name=".App" android:exported="true"
+        android:windowSoftInputMode="adjustResize"
+        android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode|density">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

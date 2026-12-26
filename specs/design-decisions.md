@@ -119,7 +119,7 @@ carries its own style or references a slot.
 **Rationale:** Eliminates the entire CSS resolution engine. ~40-50 properties vs CSS's
 500+. The cost is verbosity for large trees, which is mitigated by slot references.
 
-The Zig viewer shares looks between elements in this way since 2026-12-24 (app-framework.md §13). It does not yet
+The Zig viewer shares looks between elements in this way since 2026-12-24 (app-framework.md §10). It does not yet
 apply `style` slots from the wire.
 
 ### Layout: Flexbox + Grid only
@@ -736,13 +736,13 @@ than character grid diffs. Reconnection gives current state, not replay.
 
 ### Application framework direction (adopted 2026-12-23)
 
-**Decision:** Viewport aims to be a good framework for building applications, and A large desktop application
-is its first real one. For now the application's needs set priorities: app-drawn areas, text editing
-and desktop controls come before further wire-format work. Viewport owns the
+**Decision:** Viewport aims to be a good framework for building applications. For now large desktop
+applications set priorities: app-drawn areas, text editing and desktop controls come before further
+wire-format work. Viewport does not name or contain its applications (2026-12-26). Viewport owns the
 interface around a drawing; the app owns what is drawn. See `app-framework.md`.
 
-**Rationale:** The main risk to the project is that nothing real uses it. The application needs one
-interface for desktop and browser, and can embed the viewer without the unfinished wire format.
+**Rationale:** The main risk to the project is that nothing real uses it. Many applications
+need one interface for desktop and browser, and can embed the viewer without the unfinished wire format.
 
 **Rejected:** putting plan drawing or 3D features in the protocol, which would make Viewport a
 graphics engine and cost it its thinness; and keeping canvas deferred, which rules out drawing apps.
@@ -781,7 +781,7 @@ contains only graphics. Other language choices stay open. See `app-framework.md`
 **Rationale:** Several browsers still lack WebGPU, so WebGL2 is required. wgpu covers both from one
 interface, and also gives Metal on Mac.
 
-**Rejected:** OpenGL plus WebGL2 (kept as the fallback plan; the application would need porting again for a
+**Rejected:** OpenGL plus WebGL2 (kept as the fallback plan; apps would need porting again for a
 good Mac version); WebGPU only (missing in some browsers); moving everything to Rust now (dependency
 management and build times).
 
@@ -790,7 +790,7 @@ management and build times).
 **Decision:** Apps name faces and may push font packages. The viewer chooses the actual font and always
 has a built-in one. The user's settings win, then the app's face, then the viewer's default. A face
 marked exact is skipped by general font settings, but a user can still replace it by name. See
-`app-framework.md` §10.
+`app-framework.md` §8.
 
 **Rationale:** Thin viewers need nothing installed, rich viewers can follow local taste and
 accessibility needs, and icons survive a general font change. Nobody has to work around the system.
@@ -803,7 +803,7 @@ like CSS's `!important` (each side escalates); locking exact faces (users would 
 **Decision:** Sizes are cells, and each may have several sources (content, container, another element, a
 value) that narrow its range, as propagators do. The designer picks the direction. The graph must have no
 loops, and that is checked from the tree and rules alone, before layout and preferably at build time.
-Contradictions are reported. See `app-framework.md` §11.
+Contradictions are reported. See `app-framework.md` §9.
 
 **Rationale:** Predictable, fast, and conflicts can be explained. It suits text, whose height depends on
 its width. Several sources allow "at least this, but no less than that" without extra elements.
@@ -815,7 +815,7 @@ wrapped text); numeric priorities (the same escalation as `!important`).
 ### Text engine: Rust, prepared once and wrapped with arithmetic (adopted 2026-12-23)
 
 **Decision:** One engine for every platform, built on HarfRust and Zeno, behind a C function table. Inter
-is the built-in font. See `app-framework.md` §10.
+is the built-in font. See `app-framework.md` §8.
 
 **Rationale:** The same line breaks everywhere, fast resizing, and memory safety for pushed fonts.
 
@@ -1054,7 +1054,7 @@ Compared with CBOR on the 14 golden messages (2026-12-23). All 14 came back unch
 - Speed in Zig: encoding took 3.4 µs against 5.1, decoding 4.3 against 5.6, or 5.7 with full validation.
   This compares a hand-written Isoform codec with ours, not the formats themselves.
 
-The 24-byte frame header would stay. The embedded viewer does not use an encoding, so the application is not
+The 24-byte frame header would stay. The embedded viewer does not use an encoding, so embedded apps are not
 blocked by this.
 
 **The element set as an Isoform schema (2026-12-24, measured beside CBOR before the switch).** The two codecs give the same bytes for the shared test messages, and Isoform's own tool reads and writes
@@ -1325,7 +1325,7 @@ Open questions:
   See `specs/research/input-scaling.org`.
 
 Settled 2026-12-24: selects, menus, dialogs and tooltips are app components made of the properties `layer`, `place` and `flags`. The viewer
-places the layer, isolates input and animates (protocol.md §4.5 and §4.6, app-framework.md §13).
+places the layer, isolates input and animates (protocol.md §4.5 and §4.6, app-framework.md §10).
 
 ### Layout engine selection
 

@@ -616,19 +616,11 @@ in design-decisions.md, analysis in `specs/research/`:
 
 ### 8.3 Direction set 2026-12-23 (application framework)
 
-A large desktop application becomes Viewport's first real application and sets priorities. This supersedes
-the open items in §8.2 and ends the deferral of canvas in §2 for app-drawn areas. The boundary,
-missing capabilities, demo and order are in `app-framework.md`. Where controls
-live is settled (§4 there). Graphics use wgpu
-everywhere (§5 there). The cross-platform rendering proof passed on 2026-12-23 (§5 there).
-Display scaling and a shared text engine work in the demo (§10 there).
-Named faces and width rules work in Zig (§10 and §11 there).
-The common controls, text editing, keyboard focus, height rules, a C interface and hosts for desktop
-and browsers were built the same day (§3 there). Apps can draw their own 3D view (§5 there).
-The first Zig GPU backend and GLFW window (Phase 4 above) were removed; `gfx/` and `host/` replace them.
-The application's real core now edits, undoes and saves, on desktop and in browsers (§12 there).
-**Next step:** the demo on a phone, a Windows screen reader and Japanese input, then the comparison with
-GPUI (§7 there).
+Large desktop applications set priorities. This supersedes the open items in §8.2 and ends the deferral of canvas in
+§2 for app-drawn areas. The boundary, controls, graphics, text, sizes and components are in `app-framework.md`, with
+what is not done at its end, and apps apart from their viewer in `remote.md`. The first Zig GPU backend and GLFW window
+(Phase 4 above) were removed; `gfx/` and `host/` replace them.
+**Next step:** a phone, a Windows screen reader and Japanese input (§7 there).
 
 ## 9. How this project is worked
 

@@ -14,6 +14,7 @@ build() { # Not in parallel: the builds share a target directory.
     "$@" >"$logs/build.log" 2>&1 || { tail -c 3000 "$logs/build.log"; echo "FAIL  $*"; exit 1; }
 }
 if [ -z "${SKIP_BUILD:-}" ]; then
+    build examples/gallery/build.sh --web
     build examples/c/build.sh --web
     build examples/painter/build.sh --web
 fi
@@ -25,7 +26,7 @@ run() { # label, browser, backend, test
         echo "FAIL  $1"; tail -c 1500 "$logs/$1.log"; : >"$logs/failed"
     fi
 }
-for app in examples/c examples/painter; do
+for app in examples/c examples/painter examples/gallery; do
     name=$(echo "$app" | tr / -)
     run "$name-webgl" chromium webgl "$app/browser.mjs" &
     run "$name-webgpu" chromium webgpu "$app/browser.mjs" &

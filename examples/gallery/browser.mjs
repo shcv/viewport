@@ -1,0 +1,295 @@
+// Run examples/gallery/build.sh --web first. Uses the app like a person with
+// a mouse, a keyboard, touch or a screen reader would.
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { launch } from "../../host/tests/browser.mjs";
+
+const root = process.env.CARGO_TARGET_DIR
+  ? pathToFileURL(resolve(process.env.CARGO_TARGET_DIR, "gallery-web") + "/")
+  : new URL("../../target/gallery-web/", import.meta.url);
+const { url, browser, backend, useFirefox, close } = await launch(
+  root, /^(index\.html|app\.js|viewport\.js|viewport_runtime\.js|viewport_runtime_bg\.wasm)$/,
+);
+try {
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 800 }, hasTouch: true, reducedMotion: "reduce",
+    permissions: useFirefox ? [] : ["clipboard-read", "clipboard-write"],
+  });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", e => { if (e.type() === "error") errors.push(e.text()); });
+  page.setDefaultTimeout(10000);
+  try {
+    await page.goto(url + "/?backend=" + backend);
+    await page.waitForFunction(() => typeof window.viewport?.snapshot === "function");
+    const state = () => page.evaluate(() => window.viewport.snapshot());
+    const by = (role, name) => page.getByRole(role, { name, exact: true });
+    const key = k => page.keyboard.press(k);
+    const focused = () => page.evaluate(() => document.activeElement.getAttribute("aria-label") ?? document.activeElement.textContent);
+    const rest = () => page.waitForFunction(() => window.viewport.snapshot().wake == null);
+    const pixels = async clip => {
+      await rest();
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      return page.screenshot({ clip });
+    };
+    const open = name => by("tab", name).click();
+    const sound = async () => assert.deepEqual((await state()).issues, []);
+    await sound();
+
+    // Controls: they work, and disabled ones do not.
+    await by("button", "Press me").click();
+    await key("Control+Enter");
+    await page.getByText("Pressed 2 times").waitFor({ state: "attached" });
+    await by("tab", "Day").focus();
+    await key("ArrowRight");
+    assert.equal(await by("tab", "Week").getAttribute("aria-selected"), "true");
+    await by("radio", "Medium").focus();
+    await key("ArrowRight");
+    assert.equal(await by("radio", "Large").getAttribute("aria-checked"), "true");
+    await by("button", "Bold").click();
+    assert.equal(await by("button", "Bold").getAttribute("aria-pressed"), "true");
+    assert(await by("textbox", "Name, disabled").isDisabled());
+    assert.equal(await by("textbox", "Name, invalid").getAttribute("aria-invalid"), "true");
+    const kind = by("combobox", "Kind");
+    await kind.focus();
+    await key("Enter");
+    assert.equal(await kind.getAttribute("aria-expanded"), "true");
+    assert.equal(await page.getByRole("option").count(), 5);
+    await key("ArrowDown");
+    await key("Enter");
+    await rest();
+    if (!useFirefox) {
+      const session = await page.context().newCDPSession(page);
+      const { nodes } = await session.send("Accessibility.getFullAXTree");
+      const seen = (role, name) => nodes.find(n => n.role?.value === role && n.name?.value === name);
+      assert.equal(seen("combobox", "Kind")?.value?.value, "Panel");
+      assert.equal(seen("slider", "Volume")?.value?.value, 40);
+      await session.detach();
+    }
+
+    // A dialog holds the focus and gives it back. The text gets larger.
+    const appearance = by("button", "Appearance");
+    const dialog = by("dialog", "Appearance");
+    const size = dialog.getByRole("slider", { name: "Text size" });
+    await appearance.click();
+    assert.equal(await dialog.getAttribute("aria-modal"), "true");
+    assert.equal(await focused(), "Text size");
+    const width = async () => (await state()).ui.nodes.find(n => n.name === "Viewport gallery").bounds.width;
+    const [narrow, light] = [await width(), await pixels({ x: 0, y: 60, width: 200, height: 200 })];
+    await key("End");
+    assert.equal(await size.getAttribute("aria-valuetext"), "150%");
+    assert(await width() > narrow * 1.4);
+    await sound();
+    await size.fill("100");
+    await key("Shift+Tab"); // It goes round.
+    assert.equal(await focused(), "Done");
+    await by("checkbox", "Dark theme").click();
+    await key("Escape");
+    assert.equal(await dialog.count(), 0);
+    assert.equal(await focused(), "Appearance", "closing returns the focus");
+    assert(!(await pixels({ x: 0, y: 60, width: 200, height: 200 })).equals(light));
+    await key("Control+,");
+    await by("checkbox", "Dark theme").click();
+    await by("button", "Done").click();
+
+    // Text: undo, the clipboard, whole characters, and leaving the window.
+    await open("Form");
+    const name = by("textbox", "Name");
+    await name.click();
+    await page.keyboard.type("a\u0301🌱");
+    await key("Backspace");
+    assert.equal(await name.inputValue(), "a\u0301");
+    await key("Backspace");
+    assert.equal(await name.inputValue(), "");
+    if (!useFirefox) {
+      const session = await page.context().newCDPSession(page);
+      await session.send("Input.imeSetComposition", { text: "にわ", selectionStart: 2, selectionEnd: 2 });
+      assert((await state()).ui.composing);
+      await session.send("Input.insertText", { text: "庭" });
+      assert.equal(await name.inputValue(), "庭");
+      assert(!(await state()).ui.composing);
+      await key("Control+z");
+      assert.equal(await name.inputValue(), "");
+      await session.detach();
+    }
+    await name.fill("Long bolt");
+    if (!useFirefox) {
+      await key("Control+a");
+      await key("Control+c");
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "Long bolt");
+      await key("Control+x");
+      assert.equal(await name.inputValue(), "");
+      await key("Control+v");
+      await page.waitForFunction(() => document.activeElement.value === "Long bolt");
+    }
+    await key("End");
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.keyboard.type("!");
+    assert.equal(await name.inputValue(), "Long bolt!");
+    // Leave the field and return. Its history is still there.
+    await by("combobox", "Kind").focus();
+    await name.focus();
+    await key("Control+z");
+    assert.equal(await name.inputValue(), "Long bolt");
+
+    // A form: it says what is wrong once, and goes to the first problem.
+    await name.fill("");
+    assert.notEqual(await name.getAttribute("aria-invalid"), "true");
+    await by("tab", "Delivery").click();
+    await by("button", "Add part").click();
+    assert.equal(await by("tab", "Part").getAttribute("aria-selected"), "true");
+    assert.equal(await focused(), "Name");
+    assert.equal(await name.getAttribute("aria-invalid"), "true");
+    await name.fill("Special gear");
+    assert.notEqual(await name.getAttribute("aria-invalid"), "true");
+    const length = by("textbox", "Length");
+    await length.fill("8' 1 1/8\"");
+    await key("Tab");
+    assert.equal(await length.inputValue(), "8' 1 1/8\"");
+    await name.focus();
+    await key("Enter");
+
+    // The table has it, among thousands that are not built.
+    const table = by("grid", "Parts");
+    await table.waitFor();
+    await page.getByText("Added Special gear").waitFor({ state: "attached" });
+    await page.getByText("2001 of 2001 parts", { exact: false }).first().waitFor({ state: "attached" });
+    assert(await page.getByRole("row").count() < 60);
+    await by("textbox", "Find parts").fill("special");
+    await page.getByText("1 of 2001 parts", { exact: false }).first().waitFor({ state: "attached" });
+    await page.getByRole("gridcell", { name: "8' 1 1/8\"" }).waitFor({ state: "attached" });
+    const cell = page.getByRole("gridcell", { name: "Special gear" });
+    await cell.dblclick();
+    await key("Control+a");
+    await page.keyboard.type("Special wheel");
+    await key("Enter");
+    await page.getByRole("gridcell", { name: "Special wheel" }).waitFor({ state: "attached" });
+    await page.getByRole("gridcell", { name: "Special wheel" }).click({ button: "right" });
+    await by("menuitem", "Delete…").click();
+    const sure = by("dialog", "Delete this part?");
+    await sure.waitFor();
+    assert.equal(await focused(), "Cancel");
+    await sure.getByRole("button", { name: "Delete" }).click();
+    await page.getByText("0 of 2000 parts", { exact: false }).first().waitFor({ state: "attached" });
+    await sound();
+
+    // An area that the app draws. Its blocks have names and places.
+    await open("Drawing");
+    const area = page.getByRole("group", { name: "Blocks" });
+    const block = n => area.getByRole("button", { name: n });
+    const spot = n => block(n).getAttribute("aria-description");
+    const middle = async n => {
+      const r = await block(n).boundingBox();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    };
+    const drag = async ([x, y], dx, dy) => {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + dx, y + dy, { steps: 6 });
+    };
+    assert.equal(await spot("Mixer"), "280 from the left, 240 from the top");
+    const [undo, redo, fit] = ["Undo", "Redo", "Fit"].map(n => by("button", n));
+    assert(await undo.isDisabled());
+    const old = await pixels(await area.boundingBox());
+    // A drag is one step, and Escape gives it up.
+    await drag(await middle("Mixer"), -80, 30);
+    await page.mouse.up();
+    const moved = await spot("Mixer");
+    assert.notEqual(moved, "280 from the left, 240 from the top");
+    assert(!(await pixels(await area.boundingBox())).equals(old));
+    await undo.click();
+    assert.equal(await spot("Mixer"), "280 from the left, 240 from the top");
+    assert(await undo.isDisabled());
+    await redo.click();
+    assert.equal(await spot("Mixer"), moved);
+    await key("Control+z");
+    await drag(await middle("Mixer"), 60, 30);
+    assert.notEqual(await spot("Mixer"), "280 from the left, 240 from the top");
+    await key("Escape");
+    await page.mouse.up();
+    assert.equal(await spot("Mixer"), "280 from the left, 240 from the top");
+    assert(await undo.isDisabled());
+    // The keyboard, and assistive technology.
+    await block("Input").evaluate(el => el.click());
+    assert.equal(await block("Input").getAttribute("aria-pressed"), "true");
+    await key("ArrowRight");
+    assert.equal(await spot("Input"), "60 from the left, 160 from the top");
+    assert.equal(await by("textbox", "Left").inputValue(), "60");
+    await by("textbox", "Left").fill("100");
+    await key("Enter");
+    assert.equal(await spot("Input"), "100 from the left, 160 from the top");
+    // Pan and zoom leave the blocks where they are on the page.
+    const box = await block("Input").boundingBox();
+    const corner = await area.boundingBox();
+    const empty = [corner.x + 30, corner.y + 30];
+    await drag(empty, 40, 25);
+    await page.mouse.up();
+    const panned = await block("Input").boundingBox();
+    assert(Math.abs(panned.x - box.x - 40) < 1.5 && Math.abs(panned.y - box.y - 25) < 1.5);
+    await fit.click();
+    await page.mouse.move(...empty);
+    await page.mouse.wheel(0, -240);
+    await page.waitForFunction(w => window.viewport.snapshot().ui.nodes.find(n => n.name === "Input" && n.role === "button").bounds.width > w * 1.2, box.width);
+    const zoomed = await block("Input").boundingBox();
+    const factor = zoomed.width / box.width;
+    assert(Math.abs(zoomed.x - (empty[0] + (box.x - empty[0]) * factor)) < 2, "it zooms about the pointer");
+    await fit.click();
+    if (!useFirefox) {
+      // A second finger turns a drag into a pinch, and nothing has moved.
+      const session = await page.context().newCDPSession(page);
+      const touch = (type, ...touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
+      const [x, y] = await middle("Input");
+      const [a, b] = [{ x, y, id: 3 }, { x: x + 140, y, id: 4 }];
+      await touch("touchStart", a);
+      a.x -= 15;
+      await touch("touchMove", a);
+      await touch("touchStart", a, b);
+      b.x += 60;
+      await touch("touchMove", a, b);
+      await touch("touchEnd");
+      await session.detach();
+      await page.waitForFunction(w => window.viewport.snapshot().ui.nodes.find(n => n.name === "Input" && n.role === "button").bounds.width > w * 1.2, box.width);
+      assert.equal(await spot("Input"), "100 from the left, 160 from the top");
+      await fit.click();
+    }
+    // The divider, beside and then below the drawing.
+    const split = by("separator", "Drawing and properties");
+    assert.equal(await split.getAttribute("aria-orientation"), "vertical");
+    const wide = async () => (await area.boundingBox()).width;
+    const first = await wide();
+    await split.focus();
+    await key("Shift+ArrowLeft");
+    assert(await wide() < first);
+    const grip = await split.boundingBox();
+    await drag([grip.x + grip.width / 2, grip.y + 100], -120, 0);
+    await page.mouse.up();
+    assert(await wide() < first - 100);
+
+    // A phone, whose keyboard covers most of the page.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForFunction(() => window.viewport.snapshot().ui.nodes.find(n => n.role === "separator")?.bounds.height === 12);
+    assert.equal(await split.getAttribute("aria-orientation"), "horizontal");
+    await sound();
+    await open("Form");
+    const quantity = by("textbox", "Quantity");
+    await quantity.tap();
+    assert.equal(await quantity.getAttribute("inputmode"), "decimal");
+    await page.setViewportSize({ width: 390, height: 320 });
+    await page.waitForFunction(() => {
+      const n = window.viewport.snapshot().ui.nodes.find(n => n.name === "Quantity" && n.role === "textbox");
+      return n && n.bounds.y >= 80 && n.bounds.y + n.bounds.height <= 320;
+    });
+    assert.equal(await focused(), "Quantity");
+    await sound();
+    assert.deepEqual(errors, []);
+    console.log("PASS  gallery: controls, dialog, text, form, table, drawing, touch and narrow layout");
+  } catch (e) {
+    console.error(errors.join("\n"));
+    if (process.env.FAILURE_PNG) await page.screenshot({ path: process.env.FAILURE_PNG });
+    throw e;
+  }
+} finally {
+  await close();
+}

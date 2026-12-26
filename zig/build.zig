@@ -122,6 +122,22 @@ pub fn build(b: *std.Build) void {
     const run_t = b.addRunArtifact(t);
     test_step.dependOn(&run_t.step);
 
+    // The example app has tests of its own.
+    const gallery_t = b.addTest(.{
+        .name = "gallery",
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("../examples/gallery/gallery.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "viewport", .module = viewport_mod },
+            },
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(gallery_t).step);
+
     // ── Example / smoke test binary ─────────────────────────────────
 
     const exe = b.addExecutable(.{

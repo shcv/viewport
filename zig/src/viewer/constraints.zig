@@ -1,4 +1,4 @@
-// constraints.zig — Size rules between elements (specs/app-framework.md §11).
+// constraints.zig — Size rules between elements (specs/app-framework.md §9).
 //
 // Each axis has two cells per element: its *natural* size (what its content needs)
 // and its *final* size (natural, narrowed by its rules). A cell may have

@@ -6,7 +6,8 @@ pixels, so the same output can be drawn, read as text, used by a screen reader a
 - **Start here:** [`specs/roadmap.md`](specs/roadmap.md)
 - **Protocol:** [`specs/protocol.md`](specs/protocol.md)
 - **Building apps:** [`specs/app-framework.md`](specs/app-framework.md), the C headers in
-  [`include/`](include) and an example in [`examples/c`](examples/c)
+  [`include/`](include), and examples: [`examples/gallery`](examples/gallery) (every control, in Zig) and
+  [`examples/c`](examples/c)
 
 The protocol is not stable yet.
 

@@ -5,11 +5,13 @@
 
 ## 1. Direction (adopted)
 
-Viewport should be a good framework for building real applications, not only a protocol. **A large desktop application is its first real application and sets priorities for now.** App-drawn areas, text editing and
-desktop controls come before further wire-format work.
+Viewport should be a good framework for building real applications, not only a protocol. **Large desktop
+applications set priorities for now**: programs for drawing, design and engineering, with one interface for
+desktop and browser and no Electron. App-drawn areas, text editing and desktop controls come before further
+wire-format work. Such an app embeds the viewer and calls it directly.
 
-The application needs one interface for desktop and browser, without Qt's window layer or Electron. It
-embeds the viewer and calls it directly, so the unfinished wire format does not block it.
+**Viewport does not name or contain its applications.** What one of them needs arrives here as a general
+feature with a neutral example, or not at all.
 
 This narrows an earlier position. The roadmap (§2) deferred canvas because chasing capability would
 cost Viewport its thinness. App-drawn areas are now in scope, but the content drawn in them is not.
@@ -18,14 +20,17 @@ cost Viewport its thinness. App-drawn areas are now in scope, but the content dr
 
 | Viewport owns | The application owns |
 |---|---|
-| Windows, input, focus, clipboard, cursors | House model, undo, files, sync |
-| Layout, controls, popups, text and text editing | Plan drawing, snapping, selection handles |
+| Windows, input, focus, clipboard, cursors | Its data, undo, files, sync |
+| Layout, controls, popups, text and text editing | Drawing, snapping, selection handles |
 | Themes, icons at any scale | 3D scenes, shaders, photo rendering |
 | Accessibility tree, text projection, automation | Descriptions of what its drawings contain |
 | Placing an app-drawn area among other content | Everything inside that area |
 
 Rules:
 
+1. No CAD or 3D concepts enter the protocol. If only one application could use a feature, it belongs there.
+2. An app's core need not know Viewport. It can run in a process or browser worker of its own, so that the
+   interface answers during slow work.
 3. Pointer movement inside an app-drawn area goes straight to the embedded app, without the
    subscription layer's rate limits.
 4. A drawing must supply text, and may supply a list of named objects with roles, bounds and actions.
@@ -60,7 +65,7 @@ says which. A light viewer runs none and still works.
 |---|---|---|
 | Basic elements | Layout, text, scroll, layers, images, app-drawn areas, pointer and key input, hover/press/focus states, text entry | Every interactive viewer |
 | Standard controls | Button, toggle, choice, dropdown, menu, number field, slider, tabs, split pane, list, table, tree, dialog | The viewer if it offers to, otherwise the app |
-| App controls | Anything else, such as a wall-type picker | The app |
+| App controls | Anything else, such as a picker for materials | The app |
 
 Rules:
 
@@ -78,7 +83,7 @@ Rules:
 A viewer lists the controls it runs in `VIEWPORT_FEATURES` and `ENV`. The app does not wait: with no
 list, it sends its own versions. The library does this, not the app author.
 
-**The application needs only the app-side versions.** It embeds the viewer, so there is no network delay.
+**An embedded app needs only the app-side versions**, since there is no network delay.
 Viewer-run controls can wait until a remote app needs them.
 
 Open: the wire form of a viewer-run control, whether a running control can switch sides when `ENV`
@@ -99,23 +104,18 @@ slider, split pane and dialog.
 ## 5. Graphics and languages (adopted 2026-12-23)
 
 **One renderer interface, wgpu, everywhere.** It runs on Vulkan, Metal, Direct 3D or OpenGL on desktop,
-and on WebGPU with a WebGL2 fallback in browsers. The application's 3D view moves to it too.
+and on WebGPU with a WebGL2 fallback in browsers.
 
-- Shared shaders stay within WebGL2's limits: no compute and no storage buffers. The application's Vulkan
-  photo renderer stays desktop-only.
+- Shared shaders stay within WebGL2's limits: no compute and no storage buffers.
 - wgpu's C version has open issues for browser builds, so a small Rust layer wraps the Rust version.
-- **Rust stays behind a C interface and holds only graphics.** No Viewport or the application logic goes in it,
+- **Rust stays behind a C interface and holds only graphics.** No application logic goes in it,
   so it can be replaced. Concerns about Rust are dependency management and slow builds.
 - Languages can change later.
 
-- One frame was drawn with Vulkan and OpenGL on desktop, WebGPU and WebGL2 in Chromium, and WebGL2 in
-  Firefox. The interface pixels are identical in the first four. The model differs slightly: 1.2% of its
-  pixels by more than 2 levels with WebGPU, 0.02% with OpenGL or WebGL2. Firefox was checked by eye.
-- The browser program is 2.3 MB, or 0.64 MB with Brotli (0.82 MB with gzip), against a 2 MB target.
-  The sample house adds 0.3 MB with gzip.
-- A full release build takes 20–30 seconds. After an edit: 11 seconds for release, under 1 for debug.
-- One test machine only (Linux, AMD). Not tried: Windows, macOS, phones, Safari, or a desktop window.
-  The model uses a simplified shader, not the application's full set of materials.
+**Tested (2026-12-23): it works, so no other fallback is needed.** One codebase drew Viewport's interface around
+a lit 3D model with Vulkan and OpenGL on desktop, WebGPU and WebGL2 in Chromium, and WebGL2 in Firefox. The interface
+pixels are identical in the first four. Firefox was checked by eye. One test machine only (Linux, AMD). A full release
+build takes 20 to 30 seconds. The browser program was 0.64 MB with Brotli against a target of 2 MB.
 
 Found on the way:
 
@@ -123,8 +123,8 @@ Found on the way:
   bindings. Embedded apps use `embedded.Viewer`, which has no platform code. The older window and
   graphics code was removed the same day.
 - The interface ignored display scaling, so it was half size on a double-density screen. Fixed the same
-  day in the demo: layout uses logical units, and drawing scales them to whole pixels.
-- Text used the bitmap test font. Replaced the same day by the text engine in §10. With it and the built-in
+  day: layout uses logical units, and drawing scales them to whole pixels.
+- Text used the bitmap test font. Replaced the same day by the text engine in §8. With it and the built-in
   font, the browser program is 1.03 MB with Brotli.
 - `gfx/` is reached from C through `runtime/` (`include/viewport_runtime.h`): text, offscreen drawing, a
   desktop window and a browser build.
@@ -142,14 +142,29 @@ Each item is a recommendation. They are to be decided one at a time.
 
 - **App API.** The interface is a function of app data, as in Dear ImGui and GPUI, with stable IDs and no
   widget handles. The library compares the result with the last one and sends only changes.
-- **Actions.** Commands are named and routed by focus. An agent calls `wall.split` just as a key does.
+- **Actions.** Commands are named and routed by focus. An agent calls `shape.split` just as a key does.
 - **App-drawn areas.** Two kinds: a *surface*, which the embedded app renders with the GPU, and a retained
-  *vector scene*, which can also cross the wire. The application's demo uses the surface. Its core's planned
-  list of shapes and text could later feed a vector scene, but should not wait for one.
-- **Layers.** An element can have a layer and a place beside another one (§13). General absolute positioning stays out.
+  *vector scene*, which can also cross the wire. Only the surface is built.
+- **Layers.** An element can have a layer and a place beside another one (§10). General absolute positioning stays out.
 - **Browser text entry.** A hidden text field mirrors the text near the caret, as GPUI does.
 
-## 10. Fonts and text (adopted 2026-12-23)
+## 7. When it is good enough
+
+For one screen with app-drawn areas, a panel of fields and undo, from the same code on desktop and in a browser:
+
+1. Dragging something updates every view at the display's refresh rate on desktop, and at 30 frames per second or
+   better on a mid-range phone.
+2. A number field handles selection, copy and paste, undo and an invalid value. Phone keyboards and one composed
+   language, such as Japanese, work.
+3. A dropdown works by mouse, touch and keyboard, and can extend beyond its panel.
+4. A screen reader can read and change a value on Windows, and in one browser.
+5. An automated test finds a field by name, changes it, and sees the drawing change.
+6. The browser download without the app's own code is under 2 MB compressed.
+
+`examples/gallery` and its test cover 5 and what one desktop can show of 1 to 4. Item 6 holds. Still needed: a phone,
+Windows, a screen reader and a person typing Japanese.
+
+## 8. Fonts and text (adopted 2026-12-23)
 
 Fonts follow the pattern used for controls: the app can supply everything, and the viewer can use its own.
 
@@ -203,16 +218,16 @@ an idea taken from Pretext. Resizing does no font work.
 Rejected: FreeType and HarfBuzz in browsers too (C code reading untrusted files, and our own browser
 builds of both).
 
-State on 2026-12-23: working in the demo on desktop and in browsers, with bold, right-to-left order,
+State on 2026-12-23: working on desktop and in browsers, with bold, right-to-left order,
 display scaling and a built-in Inter (Latin, Greek, Cyrillic). Not done yet:
 
 - Pushing a font from the app over the wire, and a place to store user settings. Named faces and the order
   above work (`viewer/faces.zig`), and report which layer supplied each property.
 - The built-in face has weights from 400 to 700 and no true italic: italic text is slanted.
 - Flowing text around a shape.
-- `Viewer` itself still uses the bitmap font; only the demo turns the engine on.
+- `Viewer` itself still uses the bitmap font; only embedded apps turn the engine on.
 
-## 11. Sizes and constraints (adopted 2026-12-23; built in Zig)
+## 9. Sizes and constraints (adopted 2026-12-23; built in Zig)
 
 **Sizes are cells in a graph, and a size may have several sources.** Each source narrows the range of
 allowed sizes, much as propagators do. The designer picks the direction: text can set its box, or the box
@@ -252,7 +267,7 @@ direction. Record cases that are not, and change the model only when a real one 
 Rejected: a general solver such as Apple's Auto Layout. Conflicts are harder to trace, and text height
 depends on width in a way its equations do not fit. One could be added later inside a single container.
 
-## 13. Components (adopted 2026-12-23; core built)
+## 10. Components (adopted 2026-12-23; core built)
 
 **The library supplies primitives, and every standard control is built from the public API that apps use.** If
 a control needs private access, a primitive is missing. Viewport should help people build applications, not
@@ -490,6 +505,8 @@ Limits: desktop windows do not know the user's reduced-motion setting, only brow
 app uses `ui.animate`.
 
 **Not done, in order:**
+0. Plain text without a role is missing from the accessibility tree, so a screen reader does not read it. The library
+   should give it one.
 1. A window for agents and shells, or a markup layer in the style of QML that produces the same calls. The owner has
    not chosen which comes first.
 2. The open decisions in `remote.md`. Until then the remote parts are a prototype. Scrolling ahead of the app is

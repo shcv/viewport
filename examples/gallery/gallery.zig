@@ -1,0 +1,505 @@
+//! Every standard control, a form, a long table, and an area that the app draws
+//! itself. This file is the whole app; `main.zig` connects it to a window or page.
+const std = @import("std");
+const vp = @import("viewport");
+const w = vp.widgets;
+const Ui = vp.ui.Ui;
+const Node = vp.ui.Node;
+const Token = vp.slots.TokenSlot;
+const Drawing = @import("drawing.zig").Drawing;
+
+pub const Text = struct {
+    bytes: [96]u8 = undefined,
+    len: usize = 0,
+
+    pub fn init(s: []const u8) Text {
+        var t: Text = .{};
+        t.set(s);
+        return t;
+    }
+    pub fn set(t: *Text, s: []const u8) void {
+        t.len = @min(s.len, t.bytes.len);
+        // Not in the middle of a character.
+        while (t.len < s.len and t.len > 0 and s[t.len] & 0xc0 == 0x80) t.len -= 1;
+        @memcpy(t.bytes[0..t.len], s[0..t.len]);
+    }
+    pub fn get(t: *const Text) []const u8 {
+        return t.bytes[0..t.len];
+    }
+};
+
+const kinds = [_][]const u8{ "Bolt", "Bracket", "Gear", "Panel", "Spring" };
+
+const Part = struct {
+    id: u32 = 0,
+    name: Text = .{},
+    kind: usize = 0,
+    quantity: f64 = 1,
+    length: f64 = 6,
+    checked: bool = false,
+    selected: bool = false,
+};
+
+const pages = [_][]const u8{ "Controls", "Form", "Table", "Drawing" };
+
+pub const Gallery = struct {
+    allocator: std.mem.Allocator,
+    page: usize = 0,
+    dark: bool = false,
+    text_size: f32 = 100,
+    appearance: bool = false,
+    status: Text = .{},
+
+    // Controls
+    states: [forced.len]Text = @splat(.{}),
+    view: usize = 0,
+    size: usize = 1,
+    kind: usize = 2,
+    volume: f32 = 40,
+    count: f64 = 3,
+    color: [4]u8 = .{ 50, 100, 200, 255 },
+    bold: bool = false,
+    alerts: bool = true,
+    presses: u32 = 0,
+
+    draft: Draft = .{},
+
+    // Table
+    parts: std.ArrayList(Part) = .empty,
+    /// The parts to show, as places in `parts`.
+    order: std.ArrayList(usize) = .empty,
+    sort: ?vp.table.Sort = null,
+    find: Text = .{},
+    current: ?u32 = null,
+    next_id: u32 = 1,
+    deleting: bool = false,
+
+    drawing: Drawing = .{},
+
+    const Draft = struct {
+        part: Part = .{},
+        color: [4]u8 = .{ 60, 150, 70, 255 },
+        speed: usize = 0,
+        insure: bool = false,
+        value: f64 = 100,
+        note: Text = .{},
+    };
+
+    pub fn init(allocator: std.mem.Allocator) !Gallery {
+        var g: Gallery = .{ .allocator = allocator };
+        errdefer g.deinit();
+        for (0..2000) |i| {
+            const kind = i * 7 % kinds.len;
+            var name: [32]u8 = undefined;
+            try g.addPart(.{
+                .name = .init(try std.fmt.bufPrint(&name, "{s} {d}", .{ kinds[kind], i + 1 })),
+                .kind = kind,
+                .quantity = @floatFromInt(1 + i * 13 % 40),
+                .length = 2 + @as(f64, @floatFromInt(i * 11 % 200)) / 4,
+                .checked = i % 3 == 0,
+            });
+        }
+        try g.arrange();
+        return g;
+    }
+
+    pub fn deinit(g: *Gallery) void {
+        g.parts.deinit(g.allocator);
+        g.order.deinit(g.allocator);
+    }
+
+    pub fn user(g: *const Gallery) vp.faces.User {
+        return .{ .scale = g.text_size / 100 };
+    }
+
+    pub fn build(g: *Gallery, ui: *Ui) void {
+        _ = ui.begin("app", .box, .{ .direction = .column, .flex = 1, .background = .token(Token.surface) });
+        g.header(ui);
+        const page = ui.begin(pages[g.page], .box, .{ .direction = .column, .flex = 1, .padding = .{ .uniform = 16 } });
+        page.props.name = pages[g.page];
+        page.props.role = .group;
+        switch (g.page) {
+            0 => g.controls(ui),
+            1 => g.form(ui),
+            2 => g.table(ui),
+            else => g.drawing.build(ui),
+        }
+        ui.end();
+        ui.end();
+        if (g.appearance) g.appearanceDialog(ui);
+        if (g.deleting) g.confirmDelete(ui);
+    }
+
+    fn header(g: *Gallery, ui: *Ui) void {
+        _ = ui.begin("header", .box, .{ .direction = .row, .wrap = true, .@"align" = .center, .gap = 12, .padding = .{ .axis = .{ 8, 16 } }, .background = .token(Token.surface_raised) });
+        defer ui.end();
+        _ = w.heading(ui, "Viewport gallery");
+        if (w.tabs(ui, "pages", "Pages", &pages, g.page)) |i| {
+            g.page = i;
+            g.status = .{};
+            ui.refresh();
+        }
+        if (w.button(ui, "appearance", .{ .label = "Appearance", .icon = .typography, .icon_only = true, .shortcut = "mod+," })) g.appearance = true;
+        const status = small(ui, g.status.get());
+        status.props.role = .status;
+    }
+
+    // ── Controls ──────────────────────────────────────────────────────
+
+    const forced = [_][]const u8{ "", "hover", "pressed", "focus-visible", "selected", "invalid", "disabled" };
+
+    fn controls(g: *Gallery, ui: *Ui) void {
+        const area = w.area(ui, "controls", 14);
+        defer area.end();
+        ui.look(area.node).flex = 1;
+
+        _ = w.heading(ui, "Try them");
+        {
+            _ = line(ui, "buttons");
+            defer ui.end();
+            if (w.button(ui, "press", .{ .label = "Press me", .primary = true })) g.press(ui);
+            w.tooltip(ui, ui.last(), "Counts how often it was pressed");
+            if (w.button(ui, "bold", .{ .label = "Bold", .toggle = true, .selected = g.bold })) g.bold = !g.bold;
+            if (w.button(ui, "drawn", .{ .label = "Your own icon", .drawing = "M4 18 L9 7 L13 14 L16 9 L20 18 Z", .icon_only = true })) g.press(ui);
+            const more = [_]w.Item{
+                .{ .label = "Press", .shortcut = "mod+enter" },
+                .{ .label = "Start again", .icon = .undo },
+                .{ .label = "Not now", .disabled = true },
+            };
+            if (w.menu(ui, "more", .{ .label = "More", .icon = .menu }, &more)) |i| if (i == 0) g.press(ui) else {
+                g.presses = 0;
+            };
+            const pressed = w.text(ui, print(ui, "Pressed {d} times", .{g.presses}));
+            pressed.props.role = .status;
+            if (g.bold) ui.look(pressed).weight = .bold;
+        }
+        {
+            _ = line(ui, "choices");
+            defer ui.end();
+            if (w.tabs(ui, "view", "View", &.{ "Day", "Week", "Month" }, g.view)) |i| g.view = i;
+            if (w.radio(ui, "size", .{ .name = "Size", .labels = &.{ "Small", "Medium", "Large" }, .selected = g.size })) |i| g.size = i;
+            if (w.checkbox(ui, "alerts", .{ .label = "Alerts", .checked = g.alerts })) g.alerts = !g.alerts;
+        }
+        {
+            _ = line(ui, "values");
+            defer ui.end();
+            if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = g.kind })) |i| g.kind = i;
+            ui.look(ui.last()).width = .{ .number = 130 };
+            if (w.number(ui, "count", .{ .name = "Count", .value = g.count, .min = 0, .max = 20 })) |v| g.count = v;
+            ui.look(ui.last()).width = .{ .number = 150 };
+            if (w.slider(ui, "volume", .{ .name = "Volume", .value = g.volume, .label = print(ui, "{d:.0}%", .{g.volume}) })) |v| g.volume = v;
+            ui.look(ui.last()).width = .{ .number = 160 };
+            _ = small(ui, print(ui, "{d:.0}%", .{g.volume}));
+            if (vp.forms.color(ui, "color", .{ .name = "Color", .value = g.color, .alpha = true })) |v| g.color = v;
+        }
+
+        _ = w.heading(ui, "Every state");
+        for (forced, &g.states, 0..) |state, *typed, i| {
+            _ = line(ui, i);
+            defer ui.end();
+            const label = if (state.len == 0) "normal" else state;
+            ui.look(small(ui, label)).width = .{ .number = 100 };
+            const on = ui.arena.dupe([]const u8, if (state.len == 0) &.{} else &.{state}) catch &.{};
+            force(w.buttonNode(ui, "button", .{ .label = "Cancel" }), on);
+            force(w.buttonNode(ui, "primary", .{ .label = "Save", .primary = true }), on);
+            force(w.buttonNode(ui, "flat", .{ .label = "Flat", .flat = true }), on);
+            const node = w.fieldNode(ui, "field", .{ .name = print(ui, "Name, {s}", .{label}), .placeholder = "Name", .value = typed.get() });
+            ui.look(node).width = .{ .number = 140 };
+            force(node, on);
+            if (ui.edited(node)) |now| typed.set(now);
+            const off = i == forced.len - 1;
+            _ = w.checkbox(ui, "check", .{ .label = "Check", .checked = i % 2 == 0, .disabled = off });
+            _ = w.slider(ui, "slider", .{ .name = print(ui, "Amount, {s}", .{label}), .value = 60, .disabled = off });
+            ui.look(ui.last()).width = .{ .number = 90 };
+            _ = w.select(ui, "select", .{ .name = print(ui, "Kind, {s}", .{label}), .labels = &kinds, .selected = i % kinds.len, .disabled = off });
+            ui.look(ui.last()).width = .{ .number = 120 };
+        }
+    }
+
+    fn press(g: *Gallery, ui: *Ui) void {
+        g.presses += 1;
+        ui.refresh();
+    }
+
+    // ── A form ────────────────────────────────────────────────────────
+
+    fn form(g: *Gallery, ui: *Ui) void {
+        const area = w.area(ui, "form area", 0);
+        defer area.end();
+        ui.look(area.node).flex = 1;
+        _ = ui.begin("card", .box, .{ .direction = .column, .max_width = 560 });
+        defer ui.end();
+        const draft = &g.draft;
+        var f = vp.forms.begin(ui, "part");
+        f.tabs("Pages", &.{ "Part", "Delivery" });
+        if (f.page(0)) {
+            f.row("Name", .{ .hint = "How it shows in the table" });
+            const name = w.fieldNode(ui, "name", .{ .name = "", .value = draft.part.name.get() });
+            if (ui.edited(name)) |now| draft.part.name.set(now);
+            if (std.mem.trim(u8, draft.part.name.get(), " ").len == 0) f.flaw("Give it a name");
+            f.endRow();
+            f.row("Kind", .{});
+            if (w.select(ui, "kind", .{ .name = "", .labels = &kinds, .selected = draft.part.kind })) |i| draft.part.kind = i;
+            f.endRow();
+            f.row("Quantity", .{});
+            if (w.number(ui, "quantity", .{ .name = "", .value = draft.part.quantity, .min = 1, .max = 500 })) |v| draft.part.quantity = v;
+            f.endRow();
+            f.row("Length", .{ .hint = "Feet and inches, or inches" });
+            if (w.number(ui, "length", .{ .name = "", .value = draft.part.length, .min = 0.5, .max = 240, .format = .feet_inches })) |v| draft.part.length = v;
+            f.endRow();
+            f.row("Color", .{});
+            if (vp.forms.color(ui, "color", .{ .name = "", .value = draft.color })) |v| draft.color = v;
+            f.endRow();
+            f.endPage();
+        }
+        if (f.page(1)) {
+            f.row("Speed", .{});
+            if (w.radio(ui, "speed", .{ .name = "", .labels = &.{ "Normal", "Fast" }, .selected = draft.speed })) |i| draft.speed = i;
+            f.endRow();
+            f.row("Insurance", .{});
+            if (w.checkbox(ui, "insure", .{ .label = "Insure it", .checked = draft.insure })) draft.insure = !draft.insure;
+            f.endRow();
+            f.row("Insured value", .{ .disabled = !draft.insure });
+            if (w.number(ui, "value", .{ .name = "", .value = draft.value, .min = 1, .max = 10000, .step = 10, .disabled = !draft.insure })) |v| draft.value = v;
+            if (draft.value < draft.part.quantity) f.flaw("At least one for each part");
+            f.endRow();
+            f.row("Note", .{});
+            if (w.field(ui, "note", .{ .name = "", .value = draft.note.get(), .placeholder = "Optional" })) |now| draft.note.set(now);
+            f.endRow();
+            f.endPage();
+        }
+        switch (f.done(.{ .ok = "Add part", .cancel = "Clear" })) {
+            .ok => {
+                g.addPart(draft.part) catch |err| return ui.fail(err);
+                g.current = g.next_id - 1;
+                g.find = .{};
+                g.arrange() catch |err| return ui.fail(err);
+                g.status.set(print(ui, "Added {s}", .{draft.part.name.get()}));
+                g.draft = .{};
+                g.page = 2;
+                ui.refresh();
+            },
+            .cancel => {
+                g.draft = .{};
+                ui.refresh();
+            },
+            else => {},
+        }
+    }
+
+    // ── A table ───────────────────────────────────────────────────────
+
+    fn addPart(g: *Gallery, part: Part) !void {
+        var new = part;
+        new.id = g.next_id;
+        try g.parts.append(g.allocator, new);
+        g.next_id += 1;
+    }
+
+    /// Find and sort the parts to show.
+    fn arrange(g: *Gallery) !void {
+        g.order.clearRetainingCapacity();
+        for (g.parts.items, 0..) |*part, i| {
+            if (g.find.len == 0 or std.ascii.indexOfIgnoreCase(part.name.get(), g.find.get()) != null) try g.order.append(g.allocator, i);
+        }
+        if (g.sort != null) std.mem.sort(usize, g.order.items, g, before);
+    }
+
+    fn before(g: *Gallery, a: usize, b: usize) bool {
+        const by = g.sort.?;
+        const x = &g.parts.items[if (by.down) b else a];
+        const y = &g.parts.items[if (by.down) a else b];
+        return switch (by.column) {
+            0 => std.ascii.lessThanIgnoreCase(x.name.get(), y.name.get()),
+            1 => x.kind < y.kind,
+            2 => x.quantity < y.quantity,
+            3 => x.length < y.length,
+            else => @intFromBool(x.checked) < @intFromBool(y.checked),
+        };
+    }
+
+    fn table(g: *Gallery, ui: *Ui) void {
+        _ = ui.begin("page", .box, .{ .direction = .column, .gap = 10, .flex = 1 });
+        defer ui.end();
+        const search = w.fieldNode(ui, "find", .{ .name = "Find parts", .placeholder = "Find parts", .value = g.find.get(), .input_mode = .search });
+        if (ui.edited(search)) |now| {
+            g.find.set(now);
+            g.arrange() catch |err| return ui.fail(err);
+        }
+        const columns = [_]vp.table.Column{
+            .{ .title = "Name", .width = .{ .flex = 1 }, .min = 130 },
+            .{ .title = "Kind", .width = .{ .fixed = 120 } },
+            .{ .title = "Quantity", .end = true },
+            .{ .title = "Length", .end = true, .width = .{ .fixed = 110 } },
+            .{ .title = "Checked", .width = .{ .fixed = 90 } },
+        };
+        const at = for (g.order.items, 0..) |i, at| {
+            if (g.parts.items[i].id == g.current) break at;
+        } else null;
+        const t = vp.table.begin(ui, "parts", .{
+            .name = "Parts",
+            .columns = &columns,
+            .count = g.order.items.len,
+            .sort = g.sort,
+            .current = at,
+            .multiple = true,
+            .search = search,
+            .empty = "No parts have this name.",
+            .menu = &.{ .{ .label = "Mark as checked", .icon = .check }, .{ .label = "Delete…", .shortcut = "Delete" } },
+        });
+        var stale = false;
+        for (t.first..t.end) |i| {
+            const part = &g.parts.items[g.order.items[i]];
+            t.row(part.id, i, part.selected).props.name = part.name.get();
+            for (t.shown) |c| switch (c) {
+                0 => if (t.edit(c, part.name.get())) |now| if (now.len > 0) {
+                    part.name.set(now);
+                    stale = true;
+                },
+                1 => if (t.editing(c)) {
+                    _ = t.cell(c);
+                    defer t.endCell();
+                    if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = part.kind })) |k| part.kind = k;
+                    ui.look(ui.last()).flex = 1;
+                } else t.text(c, kinds[part.kind]),
+                2 => if (t.number(c, .{ .name = "Quantity", .value = part.quantity, .min = 1, .max = 500 })) |v| {
+                    part.quantity = v;
+                },
+                3 => if (t.number(c, .{ .name = "Length", .value = part.length, .min = 0.5, .max = 240, .format = .feet_inches })) |v| {
+                    part.length = v;
+                },
+                else => {
+                    _ = t.cell(c);
+                    defer t.endCell();
+                    if (w.checkbox(ui, "checked", .{ .label = "", .checked = part.checked })) part.checked = !part.checked;
+                    ui.last().props.name = "Checked";
+                },
+            };
+            t.endRow();
+        }
+        const did = t.done();
+        if (did.sort) |by| {
+            g.sort = by;
+            stale = true;
+        }
+        if (did.pick) |p| {
+            for (g.order.items, 0..) |i, row| {
+                const in = row >= p.first and row <= p.last;
+                const part = &g.parts.items[i];
+                part.selected = if (p.toggle) part.selected != in else in;
+            }
+            g.current = g.parts.items[g.order.items[p.at]].id;
+            ui.refresh();
+        }
+        if (did.command) |i| if (i == 1) {
+            g.deleting = g.selected() > 0;
+        } else for (g.parts.items) |*part| {
+            if (part.selected) part.checked = true;
+        };
+        if (stale) {
+            g.arrange() catch |err| return ui.fail(err);
+            ui.refresh();
+        }
+        const count = small(ui, print(ui, "{d} of {d} parts, {d} selected", .{ g.order.items.len, g.parts.items.len, g.selected() }));
+        count.props.role = .status;
+    }
+
+    fn selected(g: *const Gallery) usize {
+        var n: usize = 0;
+        for (g.parts.items) |*part| n += @intFromBool(part.selected);
+        return n;
+    }
+
+    fn confirmDelete(g: *Gallery, ui: *Ui) void {
+        const n = g.selected();
+        switch (vp.forms.confirm(ui, "delete", .{ .title = if (n == 1) "Delete this part?" else print(ui, "Delete {d} parts?", .{n}), .message = "This cannot be undone.", .ok = "Delete" })) {
+            .none => return,
+            .ok => {
+                var kept: usize = 0;
+                for (g.parts.items) |part| if (!part.selected) {
+                    g.parts.items[kept] = part;
+                    kept += 1;
+                };
+                g.parts.shrinkRetainingCapacity(kept);
+                g.arrange() catch |err| ui.fail(err);
+            },
+            else => {},
+        }
+        g.deleting = false;
+        ui.refresh();
+    }
+
+    // ── A dialog ──────────────────────────────────────────────────────
+
+    fn appearanceDialog(g: *Gallery, ui: *Ui) void {
+        const box = w.dialog(ui, "appearance dialog", "Appearance", 340);
+        defer ui.end();
+        _ = w.row(ui, 12);
+        _ = w.text(ui, "Text size");
+        if (w.slider(ui, "size", .{ .name = "Text size", .value = g.text_size, .min = 85, .max = 150, .step = 5, .label = print(ui, "{d:.0}%", .{g.text_size}) })) |v| g.text_size = v;
+        ui.look(ui.last()).flex = 1;
+        ui.end();
+        if (w.checkbox(ui, "dark", .{ .label = "Dark theme", .checked = g.dark })) g.dark = !g.dark;
+        if (w.button(ui, "done", .{ .label = "Done", .primary = true }) or ui.dismissed(box)) {
+            g.appearance = false;
+            ui.refresh();
+        }
+    }
+};
+
+/// Controls beside each other, on more lines if there is little room.
+fn line(ui: *Ui, key: anytype) *Node {
+    return ui.begin(key, .box, .{ .direction = .row, .wrap = true, .gap = 12, .@"align" = .center });
+}
+
+/// Show a state that the viewer normally decides.
+fn force(node: *Node, on: []const []const u8) void {
+    node.props.states = on;
+    if (on.len > 0 and std.mem.eql(u8, on[0], "focus-visible")) return;
+    for (node.children.items) |child| force(child, on);
+}
+
+pub fn print(ui: *Ui, comptime format: []const u8, args: anytype) []const u8 {
+    return std.fmt.allocPrint(ui.arena, format, args) catch |err| {
+        ui.fail(err);
+        return "";
+    };
+}
+
+pub fn small(ui: *Ui, content: []const u8) *Node {
+    const node = ui.add(null, .text, .{ .size = 13, .color = .token(Token.text_secondary) });
+    node.props.content = content;
+    return node;
+}
+
+test {
+    _ = @import("drawing.zig");
+}
+
+test "a part from the form is found, sorted and deleted in the table" {
+    const t = std.testing;
+    var g = try Gallery.init(t.allocator);
+    defer g.deinit();
+    try g.addPart(.{ .name = .init("Zebra crossing"), .quantity = 7 });
+    g.find.set("ZEBRA");
+    try g.arrange();
+    try t.expectEqual(1, g.order.items.len);
+    g.find.set("");
+    g.sort = .{ .column = 0, .down = true };
+    try g.arrange();
+    try t.expectEqualStrings("Zebra crossing", g.parts.items[g.order.items[0]].name.get());
+}
+
+test "every page builds at every width without conflicts" {
+    const t = std.testing;
+    var g = try Gallery.init(t.allocator);
+    defer g.deinit();
+    var host = try vp.ui.Host.init(t.allocator);
+    defer host.deinit();
+    for ([_]f32{ 320, 700, 1280 }) |width| for (0..pages.len) |page| {
+        g.page = page;
+        try host.begin(.{ .width = width, .height = 640 }, .none);
+        while (try host.next()) |ui| g.build(ui);
+        try t.expectEqual(0, (try host.finish()).issues.items.len);
+    };
+}

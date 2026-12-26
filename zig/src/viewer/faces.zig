@@ -1,4 +1,4 @@
-// faces.zig — Named text faces (specs/app-framework.md §10).
+// faces.zig — Named text faces (specs/app-framework.md §8).
 //
 // The app says what a text is for ("heading"); this decides how it looks. For
 // each property the first of these that sets it wins, looking at the face, then

@@ -80,11 +80,12 @@ zig/                              Zig implementation (primary standalone viewer)
 
 text/                             Text engine in Rust: fonts, shaping, wrapping, glyphs
 gfx/                              Graphics layer in Rust on wgpu (desktop, WebGPU, WebGL2)
-host/                             Desktop window (winit, AccessKit) and browser host (web/viewport.js)
+host/                             Desktop window (winit, AccessKit), browser host (web/viewport.js), Android package
 runtime/                          C bindings for text, graphics, windows and browser builds
 include/                          Public C headers: viewport.h, viewport_runtime.h
 examples/c/                       One C app for desktop and browsers
 examples/painter/                 A C app with its own 3D view, drawn by its own Rust crate
+examples/gallery/                 A Zig app with every control, a form, a table and an app-drawn area
 
 specs/                            Design documents
 ```
@@ -146,7 +147,7 @@ Protocol specification, architecture, and design decisions are in `specs/`:
 - **`specs/architecture.md`** — System architecture, tiers, remote access, proxy pattern
 - **`specs/transport.md`** — VIEWPORT URI, transport interfaces, registry, viewer config
 - **`specs/design-decisions.md`** — What's settled, what's open, rationale
-- **`specs/app-framework.md`** — Viewport as an app framework: boundary and gaps
+- **`specs/app-framework.md`** — Viewport as an app framework: boundary, controls, text, sizes, components
 - **`specs/roadmap.md`** — Design narrative, current status, and prioritized next steps (**start here**)
 
 The original monolithic design document is preserved as `viewport-design.md`.
