@@ -467,8 +467,22 @@ refuse or round a value.
 Rejected: size rules between cells for the columns, because the width would depend on which rows are built; and giving
 each cell the focus, because it would be lost when the row scrolls away.
 
-Not done: columns that stay in place while the others scroll, moving columns, rows of different heights, copying cells,
-and rows inside rows. Text in a field is always on the left, also in a column of numbers.
+**Rows that open and close (2026-12-26).** `Options.outline` gives each row a level, and whether it has rows of its own and
+is open. The first column then has an arrow and an indent.
+
+- *The app still gives a flat list,* and leaves out what is closed. The table says what the user opened or closed
+  (`did.branch`). So the rows can come from a tree, from groups, or from a server when opened. Rejected: giving the table
+  the tree, because it would then own the data, and sorting and filtering inside it.
+- *Left and Right* in the first column close and open. Left on a row that is closed or has none goes to the row it
+  belongs to. Otherwise they move by cell, as the W3C's pattern for a
+  [treegrid](https://www.w3.org/WAI/ARIA/apg/patterns/treegrid/) has it.
+- *The current row stays the same one* when rows above it appear or go, and becomes the closed row if it was inside.
+- *A click on the arrow selects nothing.* What selecting a group means is up to the app; in the gallery it selects its
+  parts.
+- *Not done:* choosing which column has the arrow, motion while rows open, and lines between levels.
+
+Not done: columns that stay in place while the others scroll, moving columns, rows of different heights, and copying
+cells. Text in a field is always on the left, also in a column of numbers, and moves by 8 units when a cell becomes one.
 
 **Menus, shortcuts and scroll bars (2026-12-24).**
 
@@ -604,7 +618,7 @@ Not done: choosing folders, several windows, and files for apps in another proce
 answer to what an app elsewhere may read here.
 
 **Not done, in order:**
-0. Rows that open and close in tables; dropping files, and copying objects between
+0. Dropping files, dragging items onto a drawing, and copying objects between
    windows. Then the look review above again.
 1. A window for agents and shells, or a markup layer in the style of QML that produces the same calls. The owner has
    not chosen which comes first.

@@ -62,6 +62,15 @@ pub const Column = struct {
     sorts: bool = true,
 };
 
+/// A row that can have others below it. They come right after it, one level
+/// further in, and only while it is open.
+pub const Outline = struct {
+    level: u16 = 0,
+    /// It has rows of its own, now or when opened.
+    branch: bool = false,
+    open: bool = false,
+};
+
 pub const Sort = struct { column: usize, down: bool = false };
 
 pub const Options = struct {
@@ -70,6 +79,9 @@ pub const Options = struct {
     columns: []const Column,
     count: usize,
     row_height: f32 = 32,
+    /// One for each row, if some belong to others. The first column then has
+    /// an arrow to open and close them, and Left and Right do it there too.
+    outline: ?[]const Outline = null,
     /// What the app sorted by, to show it.
     sort: ?Sort = null,
     /// Where the current row is. Give this if the app can put rows in another
@@ -108,6 +120,9 @@ pub const Done = struct {
     command: ?usize = null,
     /// The user made this column as wide as this.
     resized: ?struct { column: usize, width: f32 } = null,
+    /// The user opened or closed this row. Handle it after `pick`, because it
+    /// moves the rows below.
+    branch: ?struct { row: usize, open: bool } = null,
 };
 
 const Edit = struct { row: usize, key: u64, column: usize };
@@ -124,6 +139,8 @@ const State = struct {
     /// Where a selection of several rows began.
     anchor: usize = 0,
     given: ?usize = null,
+    /// This row was opened or closed when there were so many.
+    flipped: ?struct { row: usize, count: usize } = null,
     /// Bring the current cell into view.
     show: bool = false,
 
@@ -170,6 +187,10 @@ pub const Table = struct {
     looks: []types.Look = &.{},
     extras: []types.Extra = &.{},
     widest: []f32 = &.{},
+    /// Its arrow was clicked.
+    clicked_branch: ?usize = null,
+    /// Text beside an arrow.
+    words: types.Look = .{},
 
     at: struct { row: usize = 0, key: u64 = 0 } = .{},
     /// The current cell, if it was built.
@@ -189,8 +210,9 @@ pub const Table = struct {
         const node = t.ui.begin(key, .box, .{ .role = .row, .interactive = .clickable, .tab_index = -1, .flags = .{ .preserve_focus = true } });
         node.look = t.row_look;
         if (t.ui.style.finish) |finish| finish(t.ui, node, .table_row);
-        node.props.states = states(.{ .selected = selected });
-        t.ui.extra(node).collection = .{ .row = std.math.lossyCast(u32, index + 2) };
+        const o: Outline = if (t.o.outline) |all| all[index] else .{};
+        node.props.states = states(.{ .selected = selected, .expanded = o.branch and o.open });
+        t.ui.extra(node).collection = .{ .row = std.math.lossyCast(u32, index + 2), .level = if (t.o.outline != null) o.level + 1 else 0, .branch = o.branch };
         t.at = .{ .row = index, .key = key };
         t.row_keys.append(t.ui.arena, key) catch |err| t.ui.fail(err);
         return node;
@@ -217,8 +239,78 @@ pub const Table = struct {
         if (t.ui.focused(t.node) and t.ui.host.viewer.core.modality == .keyboard) node.props.states = states(.{ .@"focus-visible" = true });
     }
 
+    /// What is before the first cell of a row in an outline. Returns its width.
+    fn lead(t: *Table, column: usize) f32 {
+        const all = t.o.outline orelse return 0;
+        if (column != t.order[0]) return 0;
+        const ui = t.ui;
+        const o = all[t.at.row];
+        const width: f32 = if (ui.style.get(.table_branch).width) |v| (if (v == .number) v.number else 20) else 20;
+        // Deep rows keep some room for what they say.
+        const indent = @min(width * @as(f32, @floatFromInt(o.level)), @round(t.widths[column] / 2)) + if (o.branch) 0 else width;
+        if (indent > 0) ui.look(ui.add(null, .box, .{ .height = .{ .number = 1 } })).width = .{ .number = indent };
+        if (!o.branch) return indent;
+        const button = ui.add("branch", .image, .{ .role = .button, .interactive = .clickable, .tab_index = -1, .flags = .{ .preserve_focus = true } });
+        button.props.picture = .{ .icon = if (o.open) .chevron_down else .chevron_right };
+        button.props.name = if (o.open) "Close" else "Open";
+        button.props.states = states(.{ .expanded = o.open });
+        ui.dress(button, .table_branch);
+        // Easier to hit.
+        ui.look(button).height = .{ .number = t.s.window.pitch };
+        if (ui.clicked(button)) t.clicked_branch = t.at.row;
+        return indent + width;
+    }
+
+    fn flip(t: *Table, index: usize) void {
+        const all = t.o.outline.?;
+        const o = all[index];
+        t.did.branch = .{ .row = index, .open = !o.open };
+        t.s.flipped = .{ .row = index, .count = all.len };
+        t.ui.refresh();
+        // The current row must not disappear.
+        if (o.open and t.s.row > index and t.s.row < all.len) {
+            for (all[index + 1 .. t.s.row + 1]) |inside| {
+                if (inside.level <= o.level) return;
+            }
+            t.move(index, false, false);
+        }
+    }
+
+    /// Left and Right in the first column. Returns whether it was one of them.
+    fn unfold(t: *Table) bool {
+        const all = t.o.outline orelse return false;
+        const s = t.s;
+        if (s.head or s.column != t.order[0] or s.row >= all.len) return false;
+        const o = all[s.row];
+        if (o.branch and t.ui.pressed(t.node, if (o.open) "ArrowLeft" else "ArrowRight")) {
+            t.flip(s.row);
+            return true;
+        }
+        if (o.level == 0 or !t.ui.pressed(t.node, "ArrowLeft")) return false;
+        var i = s.row;
+        while (i > 0) {
+            i -= 1;
+            if (all[i].level >= o.level) continue;
+            t.move(i, false, false);
+            return true;
+        }
+        return false;
+    }
+
     /// A cell with a line of text.
     pub fn text(t: *Table, column: usize, content: []const u8) void {
+        if (t.o.outline != null and column == t.order[0]) {
+            const node = t.ui.begin(column, .box, .{ .role = .gridcell });
+            defer t.ui.end();
+            node.props.name = content;
+            t.dress(node, column);
+            const before = t.lead(column);
+            const line = t.ui.add(null, .text, .{});
+            line.props.content = content;
+            line.look = &t.words;
+            if (t.s.fitting & bit(column) != 0) t.widest[column] = @max(t.widest[column], t.ui.measure(content, null) + before + 2 * PAD);
+            return;
+        }
         const key: ?usize = if (t.isCurrent(column)) column else null;
         const node = if (key) |k| t.ui.add(k, .text, .{ .role = .gridcell }) else t.ui.add(null, .text, .{ .role = .gridcell });
         node.props.content = content;
@@ -234,6 +326,7 @@ pub const Table = struct {
         if (t.s.edit) |e| if (e.key == t.at.key and e.column == column) {
             t.editor = node;
         };
+        _ = t.lead(column);
         return node;
     }
 
@@ -290,15 +383,13 @@ pub const Table = struct {
             @memcpy(s.draft[0..value.len], value);
             s.len = value.len;
         }
-        const box = t.cell(column);
+        _ = t.cell(column);
         const input = widgets.fieldNode(ui, "edit", .{ .name = t.o.columns[column].title, .value = ui.arena.dupe(u8, s.draft[0..s.len]) catch "", .input_mode = if (as) |n| (if (n.format) |f| f.input_mode else .decimal) else null });
         const look = ui.look(input);
         look.flex = 1;
         look.min_height = null;
         look.padding = .{ .axis = .{ 2, PAD - 1 } };
         look.text_align = if (t.o.columns[column].end) .right else null;
-        // The text stays where it was.
-        ui.look(box).padding = .{ .uniform = 0 };
         if (ui.edited(input)) |now| if (now.len <= MAX_TEXT) {
             @memcpy(s.draft[0..now.len], now);
             s.len = now.len;
@@ -345,6 +436,11 @@ pub const Table = struct {
             t.click(i);
             break;
         };
+        if (t.clicked_branch) |i| {
+            ui.focus(t.node);
+            if (s.edit != null) s.phase = .commit;
+            t.flip(i);
+        }
         if (ui.focused(t.node)) t.keys(t.node) else if (t.searching()) |field| {
             if (ui.submitted(field)) t.enter(false) else t.keys(field);
         } else if (ui.holdsFocus(t.node) and ui.pressed(t.node, "Escape")) {
@@ -476,6 +572,7 @@ pub const Table = struct {
         const count = t.o.count;
         const place = std.mem.indexOfScalar(usize, t.order, s.column) orelse 0;
 
+        if (n == t.node and t.unfold()) return;
         var to = place;
         if (ui.pressed(n, "ArrowLeft")) {
             if (s.head and shift) return t.resize(s.column, t.widths[s.column] - 8);
@@ -674,10 +771,10 @@ fn holds(node: *const Node, id: ?u32) bool {
     return false;
 }
 
-/// The first thing in a cell that can have the focus.
+/// The first thing in a cell that can have the focus from the keyboard.
 fn control(node: *const Node) ?*const Node {
     for (node.children.items) |child| {
-        if (interaction.focusable(child) and !interaction.disabled(child)) return child;
+        if (interaction.focusable(child) and (child.props.tab_index orelse 0) >= 0) return child;
         if (control(child)) |c| return c;
     }
     return null;
@@ -702,6 +799,7 @@ fn build(t: *Table) !void {
     const o = t.o;
     const n = o.columns.len;
     if (n == 0 or n > max_columns) return error.WrongColumnCount;
+    if (o.outline) |all| if (all.len != o.count) return error.WrongOutline;
 
     // The rows' own size, from the last layout. It never depends on them.
     const size = ui.size(t.node);
@@ -777,9 +875,15 @@ fn build(t: *Table) !void {
     }
     t.shown = t.order[from..to];
 
-    // The current row.
-    if (o.current != null and o.current != s.given) {
-        if (s.row != o.current.? or s.head) s.anchor = o.current.?;
+    // The current row. It stays the same one if others appear above it.
+    if (s.flipped) |f| {
+        for ([_]*usize{ &s.row, &s.anchor }) |at| if (at.* > f.row) {
+            at.* = @max(f.row, (at.* + o.count) -| f.count);
+        };
+        s.flipped = null;
+    }
+    if (o.current != null and o.current != s.given and (s.row != o.current.? or s.head)) {
+        s.anchor = o.current.?;
         s.row = o.current.?;
         s.head = false;
         s.show = true;
@@ -787,7 +891,7 @@ fn build(t: *Table) !void {
     s.given = o.current;
     s.row = @min(s.row, o.count -| 1);
 
-    ui.extra(t.node).collection = .{ .rows = std.math.lossyCast(u32, o.count + 1), .columns = @intCast(t.order.len) };
+    ui.extra(t.node).collection = .{ .rows = std.math.lossyCast(u32, o.count + 1), .columns = @intCast(t.order.len), .branch = o.outline != null };
     t.header();
 
     const body = ui.begin("rows", .scroll, .{ .flex = 1, .role = .rowgroup });
@@ -813,6 +917,8 @@ fn build(t: *Table) !void {
     t.row_look = row_look;
     t.looks = try a.alloc(types.Look, n);
     t.extras = try a.alloc(types.Extra, n);
+    t.words = ui.style.get(.table_cell).*;
+    t.words.flex = 1;
     for (t.shown) |i| {
         const look = &t.looks[i];
         look.* = ui.style.get(.table_cell).*;

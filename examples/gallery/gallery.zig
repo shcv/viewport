@@ -41,6 +41,9 @@ const Part = struct {
     selected: bool = false,
 };
 
+/// A row of the table.
+const Line = union(enum) { part: usize, kind: usize };
+
 const Leaving = enum { open, close };
 
 const pages = [_][]const u8{ "Controls", "Form", "Table", "Drawing" };
@@ -77,8 +80,14 @@ pub const Gallery = struct {
     parts: std.ArrayList(Part) = .empty,
     /// The parts to show, as places in `parts`.
     order: std.ArrayList(usize) = .empty,
+    /// What is in the table: those parts, or kinds with their parts below.
+    lines: std.ArrayList(Line) = .empty,
+    outline: std.ArrayList(vp.table.Outline) = .empty,
+    grouped: bool = false,
+    closed: [kinds.len]bool = @splat(false),
     sort: ?vp.table.Sort = null,
     find: Text = .{},
+    /// A part or kind, see `idOf`.
     current: ?u32 = null,
     next_id: u32 = 1,
     deleting: bool = false,
@@ -123,6 +132,8 @@ pub const Gallery = struct {
     pub fn deinit(g: *Gallery) void {
         g.parts.deinit(g.allocator);
         g.order.deinit(g.allocator);
+        g.lines.deinit(g.allocator);
+        g.outline.deinit(g.allocator);
         g.bindings.deinit();
         g.place.deinit(g.allocator);
     }
@@ -216,7 +227,7 @@ pub const Gallery = struct {
                     const name = w.itemAt(&more, i).?.label;
                     if (std.mem.eql(u8, name, "Form")) g.go(ui, 1) else {
                         const last = std.mem.eql(u8, name, "The last part");
-                        if (g.order.items.len > 0) g.current = g.parts.items[g.order.items[if (last) g.order.items.len - 1 else 0]].id;
+                        if (g.lines.items.len > 0) g.current = g.idOf(g.lines.items[if (last) g.lines.items.len - 1 else 0]);
                         g.go(ui, 2);
                     }
                 },
@@ -351,6 +362,38 @@ pub const Gallery = struct {
             if (g.find.len == 0 or std.ascii.indexOfIgnoreCase(part.name.get(), g.find.get()) != null) try g.order.append(g.allocator, i);
         }
         if (g.sort != null) std.mem.sort(usize, g.order.items, g, before);
+        g.lines.clearRetainingCapacity();
+        g.outline.clearRetainingCapacity();
+        if (!g.grouped) {
+            for (g.order.items) |i| try g.lines.append(g.allocator, .{ .part = i });
+            return;
+        }
+        for (0..kinds.len) |kind| {
+            if (g.countOf(kind)[0] == 0) continue;
+            try g.lines.append(g.allocator, .{ .kind = kind });
+            try g.outline.append(g.allocator, .{ .branch = true, .open = !g.closed[kind] });
+            if (!g.closed[kind]) for (g.order.items) |i| if (g.parts.items[i].kind == kind) {
+                try g.lines.append(g.allocator, .{ .part = i });
+                try g.outline.append(g.allocator, .{ .level = 1 });
+            };
+        }
+    }
+
+    /// How many parts of a kind there are to show, and how many of them are selected.
+    fn countOf(g: *const Gallery, kind: usize) [2]usize {
+        var n: [2]usize = .{ 0, 0 };
+        for (g.order.items) |i| if (g.parts.items[i].kind == kind) {
+            n[0] += 1;
+            n[1] += @intFromBool(g.parts.items[i].selected);
+        };
+        return n;
+    }
+
+    fn idOf(g: *const Gallery, at: Line) u32 {
+        return switch (at) {
+            .part => |i| g.parts.items[i].id,
+            .kind => |kind| std.math.maxInt(u32) - @as(u32, @intCast(kind)),
+        };
     }
 
     fn before(g: *Gallery, a: usize, b: usize) bool {
@@ -383,8 +426,14 @@ pub const Gallery = struct {
         };
         const search = w.fieldNode(ui, "find", .{ .name = "Find parts", .placeholder = "Find parts", .value = g.find.get(), .input_mode = .search });
         ui.look(search).flex = 1;
+        const grouped = w.checkbox(ui, "grouped", .{ .label = "Group by kind", .checked = g.grouped });
         _ = small(ui, print(ui, "{s}{s}", .{ if (g.file_name.len > 0) g.file_name.get() else "Not saved yet", if (g.changed) ", changed" else "" }));
         ui.end();
+        if (grouped) {
+            g.grouped = !g.grouped;
+            g.arrange() catch |err| return ui.fail(err);
+            ui.refresh();
+        }
         if (ui.edited(search)) |now| {
             g.find.set(now);
             g.arrange() catch |err| return ui.fail(err);
@@ -396,13 +445,14 @@ pub const Gallery = struct {
             .{ .title = "Length", .end = true, .width = .{ .fixed = 110 } },
             .{ .title = "Checked", .width = .{ .fixed = 90 } },
         };
-        const at = for (g.order.items, 0..) |i, at| {
-            if (g.parts.items[i].id == g.current) break at;
+        const at = for (g.lines.items, 0..) |it, at| {
+            if (g.idOf(it) == g.current) break at;
         } else null;
         const t = vp.table.begin(ui, "parts", .{
             .name = "Parts",
             .columns = &columns,
-            .count = g.order.items.len,
+            .count = g.lines.items.len,
+            .outline = if (g.grouped) g.outline.items else null,
             .sort = g.sort,
             .current = at,
             .multiple = true,
@@ -412,7 +462,16 @@ pub const Gallery = struct {
         });
         var stale = false;
         for (t.first..t.end) |i| {
-            const part = &g.parts.items[g.order.items[i]];
+            const part = switch (g.lines.items[i]) {
+                .part => |at_part| &g.parts.items[at_part],
+                .kind => |kind| {
+                    const n = g.countOf(kind);
+                    t.row(g.idOf(.{ .kind = kind }), i, n[0] == n[1]).props.name = kinds[kind];
+                    for (t.shown) |c| t.text(c, if (c == 0) print(ui, "{s} ({d})", .{ kinds[kind], n[0] }) else "");
+                    t.endRow();
+                    continue;
+                },
+            };
             t.row(part.id, i, part.selected).props.name = part.name.get();
             for (t.shown) |c| switch (c) {
                 0 => if (t.edit(c, part.name.get())) |now| if (now.len > 0) {
@@ -426,6 +485,7 @@ pub const Gallery = struct {
                     if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = part.kind, .size = .{ .flex = 1 } })) |k| {
                         part.kind = k;
                         g.changed = true;
+                        stale = true;
                     }
                 } else t.text(c, kinds[part.kind]),
                 2 => if (t.number(c, .{ .name = "Quantity", .value = part.quantity, .min = 1, .max = 500 })) |v| {
@@ -454,12 +514,26 @@ pub const Gallery = struct {
             stale = true;
         }
         if (did.pick) |p| {
-            for (g.order.items, 0..) |i, row| {
-                const in = row >= p.first and row <= p.last;
+            // A kind stands for all of its parts, also while it is closed.
+            var whole: [kinds.len]bool = @splat(false);
+            for (g.lines.items[p.first .. p.last + 1]) |it| switch (it) {
+                .kind => |kind| whole[kind] = true,
+                .part => {},
+            };
+            if (!p.toggle) for (g.parts.items) |*part| {
+                part.selected = false;
+            };
+            for (g.order.items) |i| {
                 const part = &g.parts.items[i];
-                part.selected = if (p.toggle) part.selected != in else in;
+                if (whole[part.kind]) part.selected = !(p.toggle and part.selected);
             }
-            g.current = g.parts.items[g.order.items[p.at]].id;
+            for (g.lines.items[p.first .. p.last + 1]) |it| switch (it) {
+                .part => |i| if (!whole[g.parts.items[i].kind]) {
+                    g.parts.items[i].selected = !(p.toggle and g.parts.items[i].selected);
+                },
+                .kind => {},
+            };
+            g.current = g.idOf(g.lines.items[p.at]);
             ui.refresh();
         }
         if (did.command) |i| if (i == 1) {
@@ -469,6 +543,10 @@ pub const Gallery = struct {
             part.checked = true;
             g.changed = true;
         };
+        if (did.branch) |b| {
+            g.closed[g.lines.items[b.row].kind] = !b.open;
+            stale = true;
+        }
         if (stale) {
             g.arrange() catch |err| return ui.fail(err);
             ui.refresh();
@@ -719,6 +797,20 @@ test "a part from the form is found, sorted and deleted in the table" {
     g.sort = .{ .column = 0, .down = true };
     try g.arrange();
     try t.expectEqualStrings("Zebra crossing", g.parts.items[g.order.items[0]].name.get());
+}
+
+test "parts in groups, open and closed" {
+    const t = std.testing;
+    var g = try Gallery.init(t.allocator);
+    defer g.deinit();
+    g.grouped = true;
+    try g.arrange();
+    try t.expectEqual(2000 + kinds.len, g.lines.items.len);
+    g.closed[0] = true;
+    try g.arrange();
+    try t.expectEqual(2000 + kinds.len - g.countOf(0)[0], g.lines.items.len);
+    try t.expectEqual(1, g.lines.items[1].kind);
+    try t.expectEqual(g.lines.items.len, g.outline.items.len);
 }
 
 test "parts are the same after saving and opening, and a wrong file changes nothing" {

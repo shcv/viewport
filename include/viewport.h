@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 5u
+#define VP_ABI_VERSION 6u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -412,7 +412,7 @@ enum VpPart {
     VP_PART_MENU, VP_PART_MENU_ITEM, VP_PART_MENU_LABEL, VP_PART_MENU_ICON, VP_PART_MENU_ARROW,
     VP_PART_MENU_KEYS, VP_PART_MENU_GAP, VP_PART_MENU_LINE, VP_PART_DIALOG, VP_PART_DIALOG_COVER,
     VP_PART_PANEL, VP_PART_TOOLTIP, VP_PART_NOTICE, VP_PART_TABLE_HEADER, VP_PART_TABLE_TITLE,
-    VP_PART_TABLE_HEADING, VP_PART_TABLE_LINE, VP_PART_TABLE_ARROW, VP_PART_TABLE_ROW,
+    VP_PART_TABLE_HEADING, VP_PART_TABLE_LINE, VP_PART_TABLE_ARROW, VP_PART_TABLE_BRANCH, VP_PART_TABLE_ROW,
     VP_PART_TABLE_CELL, VP_PART_TABLE_EMPTY,
 };
 /* The standard look with other measures. Zero keeps one; for none, use a
@@ -667,6 +667,13 @@ typedef struct VpColumn {
     float min;
     uint32_t flags;
 } VpColumn;
+/* A row of an outline. Those that belong to it come after it, one level further
+ * in, and only while it is open. */
+typedef struct VpOutline {
+    uint32_t level;
+    uint32_t branch; /* It has rows of its own, now or when opened. */
+    uint32_t open;
+} VpOutline;
 typedef struct VpTable {
     const char *name;
     const VpColumn *columns; /* Also the hidden ones. At most 64. */
@@ -678,6 +685,7 @@ typedef struct VpTable {
     const char *empty;       /* What to show without rows, or null. */
     const VpItem *menu;      /* What can be done with the selected rows, for a "menu" event, or null. */
     size_t menu_count;
+    const VpOutline *outline; /* One for each row, if some belong to others, or null. */
     uint32_t id;             /* Set by vp_table, with the ones below. */
     size_t first, end;
     const size_t *shown;     /* The columns to build in each row. */
@@ -694,6 +702,8 @@ typedef struct VpTableDone {
     size_t open;           /* Enter or a double click where there is nothing to change, or VP_NONE. */
     size_t resized;        /* This column is now this wide, or VP_NONE. */
     float width;
+    size_t branch;         /* This row is now open or closed, or VP_NONE. Do this last: it moves the others. */
+    uint32_t branch_open;
 } VpTableDone;
 void vp_table(VpUi *ui, const char *key, VpTable *table);
 void vp_table_row(const VpTable *table, uint64_t key, size_t index, uint32_t selected);

@@ -388,6 +388,40 @@ static int check_table(const VpTextTable *table) {
     return 0;
 }
 
+static int check_outline(const VpTextTable *table) {
+    static const VpColumn columns[] = {{.title = "Name", .flex = 1}};
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    CHECK(ui);
+    static const VpEvent steps[] = {
+        {.kind = BYTES("layout")},
+        {.kind = BYTES("key"), .text = BYTES("Tab")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowRight")},
+        {.kind = BYTES("key"), .text = BYTES("ArrowLeft")},
+    };
+    uint32_t open = 0;
+    for (size_t step = 0; step < sizeof steps / sizeof *steps; ++step) {
+        CHECK(!vp_begin(ui, &steps[step], 400, 300, 1, 0));
+        while (vp_next(ui) > 0) {
+            VpOutline outline[] = {{.branch = 1, .open = open}, {.level = 1}};
+            VpTable t = {.name = "Rooms", .columns = columns, .column_count = 1, .count = open ? 2 : 1, .outline = outline, .sort = VP_NONE, .current = VP_NONE};
+            vp_table(ui, "rooms", &t);
+            for (size_t i = t.first; i < t.end; ++i) {
+                vp_table_row(&t, i, i, 0);
+                vp_cell_text(&t, 0, i ? "Kitchen" : "Ground floor");
+                vp_table_row_end(&t);
+            }
+            VpTableDone done;
+            vp_table_done(&t, &done);
+            if (done.branch != VP_NONE) open = done.branch_open;
+        }
+        VpFrame frame;
+        CHECK(!vp_ui_frame(ui, &frame));
+        CHECK(open == (step == 2) && !find(&frame, "Kitchen") == (step != 2));
+    }
+    vp_ui_free(ui);
+    return 0;
+}
+
 static int check_looks(const VpTextTable *table) {
     VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
     CHECK(ui);
@@ -815,7 +849,7 @@ int main(int argc, char **argv) {
     int status;
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
-        if (!status) status = check_looks(&table) || check_form(&table) || check_table(&table);
+        if (!status) status = check_looks(&table) || check_form(&table) || check_table(&table) || check_outline(&table);
         if (!status) status = check_keys(&table) || check_files(&table) || check_style(&table) || check_layers(&table);
         if (!status) status = check_panel(app);
     } else {

@@ -202,6 +202,23 @@ try {
     await name.focus();
     await key("Enter");
 
+    // Parts by kind, opened and closed with the keyboard and the pointer.
+    await by("checkbox", "Group by kind").click();
+    const tree = page.getByRole("treegrid", { name: "Parts" });
+    await tree.waitFor();
+    await tree.focus();
+    await key("Control+Home");
+    const bolts = tree.getByRole("row", { name: "Bolt", exact: true });
+    assert.deepEqual(await bolts.evaluate(el => [el.ariaLevel, el.ariaExpanded]), ["1", "true"]);
+    await bolts.getByRole("button", { name: "Close" }).click();
+    await bolts.getByRole("button", { name: "Open" }).waitFor({ state: "attached" });
+    assert.equal(await bolts.getAttribute("aria-expanded"), "false");
+    await bolts.click();
+    await key("ArrowRight");
+    await bolts.getByRole("button", { name: "Close" }).waitFor({ state: "attached" });
+    await sound();
+    await by("checkbox", "Group by kind").click();
+
     // The table has it, among thousands that are not built.
     const table = by("grid", "Parts");
     await table.waitFor();

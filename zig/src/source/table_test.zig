@@ -172,7 +172,7 @@ fn find(host: *Host, role: types.Role, name: []const u8) !semantics.Item {
 
 /// The current cell, as a screen reader learns it.
 fn active(host: *Host) !semantics.Item {
-    const grid = try find(host, .grid, "Parts");
+    const grid = find(host, .grid, "Parts") catch try find(host, .grid, "Tree");
     for (try items(host)) |n| if (n.id == grid.collection.?.active) return n;
     return error.NoCell;
 }
@@ -439,4 +439,140 @@ test "a search field moves the table and names its current row" {
     try app.key(host, "Enter");
     // This table is edited in place, so Enter goes into the cell.
     try t.expect(app.opened == null and host.viewer.core.focus_node.? != field);
+}
+
+const Tree = struct {
+    // Two rows with others in them, the second of these with one more.
+    const all = [_]struct { name: []const u8, level: u16, parent: ?usize = null, branch: bool = false }{
+        .{ .name = "a", .level = 0, .branch = true },
+        .{ .name = "a1", .level = 1, .parent = 0 },
+        .{ .name = "a2", .level = 1, .parent = 0, .branch = true },
+        .{ .name = "a2x", .level = 2, .parent = 2 },
+        .{ .name = "b", .level = 0, .branch = true },
+        .{ .name = "b1", .level = 1, .parent = 4 },
+    };
+    open: [all.len]bool = @splat(true),
+    current: usize = 0,
+    tracks: bool = false,
+    changed: ?[]const u8 = null,
+    buffer: [8]u8 = undefined,
+
+    fn shown(app: *const Tree, i: usize) bool {
+        const parent = all[i].parent orelse return true;
+        return app.open[parent] and app.shown(parent);
+    }
+
+    fn build(app: *Tree, ui: *Ui) void {
+        ui.look(ui.parent().?).height = .{ .number = 233 };
+        var rows: [all.len]usize = undefined;
+        var outline: [all.len]table.Outline = undefined;
+        var n: usize = 0;
+        for (all, 0..) |r, i| if (app.shown(i)) {
+            rows[n] = i;
+            outline[n] = .{ .level = r.level, .branch = r.branch, .open = app.open[i] };
+            n += 1;
+        };
+        const at = std.mem.indexOfScalar(usize, rows[0..n], app.current);
+        const g = table.begin(ui, "table", .{ .name = "Tree", .columns = &.{ .{ .title = "Name", .width = .{ .fixed = 200 } }, .{ .title = "Level", .width = .{ .fixed = 90 } } }, .count = n, .row_height = 25, .outline = outline[0..n], .current = if (app.tracks) at else null });
+        for (g.first..g.end) |i| {
+            _ = g.row(rows[i], i, rows[i] == app.current);
+            if (g.edit(0, all[rows[i]].name)) |now| app.changed = std.fmt.bufPrint(&app.buffer, "{s}", .{now}) catch null;
+            g.text(1, std.fmt.allocPrint(ui.arena, "{d}", .{outline[i].level}) catch "");
+            g.endRow();
+        }
+        const did = g.done();
+        if (did.pick) |p| app.current = rows[p.at];
+        if (did.branch) |b| app.open[rows[b.row]] = b.open;
+    }
+
+    fn step(app: *Tree, host: *Host, event: ui_mod.Event) !void {
+        try host.begin(.{ .width = 600, .height = 233 }, event);
+        while (try host.next()) |ui| app.build(ui);
+        _ = try host.finish();
+    }
+
+    fn key(app: *Tree, host: *Host, name: []const u8) !void {
+        try app.step(host, .{ .input = .{ .input = .{ .kind = .key, .key_name = name } } });
+    }
+
+    /// Click the arrow of the row at this place.
+    fn arrow(app: *Tree, host: *Host, place: f32, level: f32) !void {
+        const x = 8 + 20 * level + 10;
+        const y = 26 + 25 * place + 12;
+        try app.step(host, .{ .input = .{ .input = .{ .kind = .pointer_down, .x = x, .y = y, .click_count = 1 } } });
+        try app.step(host, .{ .input = .{ .input = .{ .kind = .pointer_up, .x = x, .y = y } } });
+    }
+
+    fn has(host: *Host, name: []const u8) bool {
+        _ = find(host, .gridcell, name) catch return false;
+        return true;
+    }
+};
+
+test "rows open and close with their arrow, and the current row stays" {
+    for ([_]bool{ false, true }) |tracks| {
+        var host = try Host.init(t.allocator);
+        defer host.deinit();
+        var app: Tree = .{ .tracks = tracks };
+        try app.step(&host, .none);
+        try app.arrow(&host, 2, 1);
+        try t.expect(!app.open[2] and !Tree.has(&host, "a2x") and Tree.has(&host, "b1"));
+        try t.expectEqual(0, app.current); // An arrow selects nothing.
+        // Down to b, which moves up and down as rows above it close and open.
+        for (0..3) |_| try app.key(&host, "ArrowDown");
+        try t.expectEqualStrings("b", (try active(&host)).name);
+        try app.arrow(&host, 0, 0);
+        try t.expectEqualStrings("b", (try active(&host)).name);
+        try app.arrow(&host, 0, 0);
+        try t.expectEqualStrings("b", (try active(&host)).name);
+        // What was open inside is as before.
+        try t.expect(Tree.has(&host, "a2") and !Tree.has(&host, "a2x"));
+        // A row that closes takes the place of the current one inside it.
+        try app.key(&host, "ArrowUp");
+        try t.expectEqualStrings("a2", (try active(&host)).name);
+        try app.arrow(&host, 0, 0);
+        try t.expectEqualStrings("a", (try active(&host)).name);
+        try t.expectEqual(0, app.current);
+    }
+}
+
+test "Left and Right open, close and go to the parent, and then move by cell" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Tree = .{};
+    try app.step(&host, .none);
+    try app.key(&host, "Tab");
+    for (0..3) |_| try app.key(&host, "ArrowDown");
+    try t.expectEqualStrings("a2x", (try active(&host)).name);
+    try app.key(&host, "ArrowLeft");
+    try t.expectEqualStrings("a2", (try active(&host)).name);
+    try app.key(&host, "ArrowLeft");
+    try t.expect(!app.open[2]);
+    try app.key(&host, "ArrowRight");
+    try t.expect(app.open[2]);
+    try app.key(&host, "ArrowRight");
+    try t.expectEqualStrings("1", (try active(&host)).name);
+    try app.key(&host, "ArrowLeft");
+    try t.expectEqualStrings("a2", (try active(&host)).name);
+    try t.expect(app.open[2]);
+}
+
+test "an arrow keeps what is being typed, and a screen reader hears the levels" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Tree = .{};
+    try app.step(&host, .none);
+    try app.key(&host, "Tab");
+    try app.key(&host, "ArrowDown");
+    try app.key(&host, "Enter");
+    const ed = host.viewer.core.editor orelse return error.NoEditor;
+    try app.step(&host, .{ .input = .{ .replace = .{ .value = "new", .selection = .{ .anchor = 0, .caret = ed.current.text.len } } } });
+    try app.arrow(&host, 4, 0);
+    try t.expectEqualStrings("new", app.changed.?);
+    try t.expect(!app.open[4]);
+
+    const grid = try find(&host, .grid, "Tree");
+    try t.expect(grid.collection.?.branch);
+    const button = try find(&host, .button, "Open");
+    try t.expect(!button.expanded);
 }

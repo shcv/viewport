@@ -79,7 +79,8 @@ function updateControl(el, n, parent, active, composing, prefix) {
       level: c.level, posinset: c.position, setsize: c.position && (c.size || parent?.collection?.size),
       sort: c.sort, activedescendant: c.active && prefix + c.active, controls: c.controls && prefix + c.controls,
     })) attr(el, "aria-" + name, value || null);
-    if (n.role === "treeitem") attr(el, "aria-expanded", c.branch ? !!n.expanded : null);
+    if (n.role === "grid") attr(el, "role", c.branch ? "treegrid" : "grid");
+    if (n.role === "treeitem" || n.role === "row") attr(el, "aria-expanded", c.branch ? !!n.expanded : null);
   }
   if (n.range) {
     if (n.range.split) attr(el, "aria-orientation", n.range.split.stacked ? "horizontal" : "vertical");

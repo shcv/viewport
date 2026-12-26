@@ -39,7 +39,7 @@ unsafe fn string<'a>(raw: *const c_char) -> Result<&'a str, String> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vp_runtime_version() -> u32 { 5 }
+pub extern "C" fn vp_runtime_version() -> u32 { 6 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vp_runtime_error() -> *const c_char {

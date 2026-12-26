@@ -104,6 +104,8 @@ pub const Part = enum {
     /// Between columns, where they are made wider.
     table_line,
     table_arrow,
+    /// Opens the rows that belong to a row. The indent of one level is as wide.
+    table_branch,
     table_row,
     table_cell,
     table_empty,
@@ -283,6 +285,7 @@ pub const Style = struct {
             .table_heading = .{ .weight = .semibold, .color = .token(Token.text_secondary), .text_overflow = .ellipsis, .flex = 1 },
             .table_line = .{ .width = .{ .number = 1 }, .height = .{ .number = 16 }, .background = .token(Token.border) },
             .table_arrow = .{ .width = .{ .number = 8 }, .height = .{ .number = 5 }, .background = .token(Token.text_secondary) },
+            .table_branch = icon(20, .item_text),
             .table_row = .{ .direction = .row, .@"align" = .center, .background = tint(.item), .cursor = .default },
             .table_cell = .{ .direction = .row, .@"align" = .center, .color = tint(.item_text), .text_overflow = .ellipsis },
             .table_empty = .{ .color = .token(Token.text_secondary), .padding = .{ .uniform = 16 } },

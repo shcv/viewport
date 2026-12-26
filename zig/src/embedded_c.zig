@@ -1394,8 +1394,13 @@ export fn vp_table(app: *App, key: [*c]const u8, out: *c.VpTable) void {
             .sorts = from.flags & c.VP_COLUMN_UNSORTED == 0,
         };
     }
+    const outline: ?[]vp.table.Outline = if (out.outline == null) null else ui.arena.alloc(vp.table.Outline, out.count) catch |err| return ui.fail(err);
+    if (outline) |all| for (all, out.outline[0..out.count]) |*to, from| {
+        to.* = .{ .level = std.math.lossyCast(u16, from.level), .branch = from.branch != 0, .open = from.open != 0 };
+    };
     const t = vp.table.begin(ui, keyOf(key), .{
         .name = str(ui, out.name),
+        .outline = outline,
         .columns = columns,
         .count = out.count,
         .row_height = if (out.row_height > 0) out.row_height else 32,
@@ -1453,7 +1458,7 @@ export fn vp_cell_editing(table: *const c.VpTable, column: usize) i32 {
 }
 
 export fn vp_table_done(table: *const c.VpTable, out: *c.VpTableDone) void {
-    out.* = .{ .sort = NONE, .command = NONE, .open = NONE, .resized = NONE };
+    out.* = .{ .sort = NONE, .command = NONE, .open = NONE, .resized = NONE, .branch = NONE };
     const did = (tableOf(table) orelse return).done();
     if (did.sort) |s| {
         out.sort = s.column;
@@ -1471,6 +1476,10 @@ export fn vp_table_done(table: *const c.VpTable, out: *c.VpTableDone) void {
     if (did.resized) |r| {
         out.resized = r.column;
         out.width = r.width;
+    }
+    if (did.branch) |b| {
+        out.branch = b.row;
+        out.branch_open = @intFromBool(b.open);
     }
 }
 

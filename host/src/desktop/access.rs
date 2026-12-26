@@ -64,9 +64,10 @@ impl Collection {
         if self.level > 0 { n.set_level(self.level - 1); }
         if self.position > 0 { n.set_position_in_set(self.position - 1); }
         if self.size > 0 && self.position == 0 { n.set_size_of_set(self.size); }
-        if self.branch {
+        if self.branch && item.role != "grid" {
             n.set_expanded(item.expanded);
-            if !item.disabled && item.clickable() {
+            // A click on a row selects it. The button in it opens it.
+            if !item.disabled && item.clickable() && item.role != "row" {
                 n.add_action(if item.expanded { Action::Collapse } else { Action::Expand });
             }
         }
@@ -199,6 +200,7 @@ impl Item {
             "menuitem" => Role::MenuItem,
             "tab" => Role::Tab,
             "tablist" => Role::TabList,
+            "grid" if self.collection.as_ref().is_some_and(|c| c.branch) => Role::TreeGrid,
             "grid" => Role::Grid,
             "rowgroup" => Role::RowGroup,
             "row" => Role::Row,
@@ -335,7 +337,7 @@ impl Snapshot {
         match (&req.action, &req.data) {
             (Action::Click, _) if n.clickable() => events.push(event("click")),
             (Action::Expand | Action::Collapse, _) if n.collection.as_ref().is_some_and(|c| c.branch)
-                && n.clickable() && (req.action == Action::Expand) != n.expanded => events.push(event("click")),
+                && n.role != "row" && n.clickable() && (req.action == Action::Expand) != n.expanded => events.push(event("click")),
             (Action::Expand, _) if n.role == "combobox" && !n.expanded => events.push(event("click")),
             (Action::Collapse, _) if n.role == "combobox" && n.expanded => events.push(Event { text: "Escape", ..event("key") }),
             (Action::Focus | Action::ScrollIntoView, _) => events.push(event("focus")),
