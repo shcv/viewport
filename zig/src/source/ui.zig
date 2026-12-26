@@ -1,4 +1,4 @@
-//! The component core (specs/app-framework.md §13).
+//! The component core (specs/app-framework.md §10).
 //!
 //! A component is a plain function which adds elements to a `Ui`, keeps any
 //! private state there, and asks about events on the elements it just made:
@@ -970,7 +970,10 @@ pub const Host = struct {
         self.handled = false;
         self.taken = false;
         self.replayed = event == .frame and self.frame != null and same and (self.due == null or (view.time orelse 0) < self.due.?);
-        if (self.replayed) return;
+        if (self.replayed) {
+            self.frame.?.stack = view.stack;
+            return;
+        }
         const input: Input = if (self.frame) |*f| try self.dispatch(f, event) else .{};
         self.ui.input = input;
         self.phase = .ready;

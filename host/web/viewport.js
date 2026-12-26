@@ -296,6 +296,8 @@ export class ViewportHost {
       if (e.defaultPrevented || e.isComposing || this.composing || e.keyCode === 229) return;
       if (e.target === document.body ? activeHost !== this : !stage.contains(e.target)) return;
       const kind = type === "keyup" ? "release" : e.repeat ? "repeat" : "key";
+      // As before other edits: the key is for what is selected now.
+      if (type === "keydown") select();
       if (send(kind, { text: e.key, modifiers: flags(e) })) e.preventDefault();
     });
 
@@ -316,8 +318,8 @@ export class ViewportHost {
     on(this.layer, "beforeinput", e => {
       if (!input(e.target) || e.isComposing || this.composing || !e.cancelable) return;
       const target = idOf(e.target);
-      // Autofill and automation can replace the DOM selection in the same
-      // turn, before the asynchronous selectionchange arrives.
+      // Autofill, automation and assistive technology can change the DOM
+      // selection in the same turn, before the late selectionchange arrives.
       select();
       const key = {
         deleteContentBackward: "Backspace", deleteContentForward: "Delete",

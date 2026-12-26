@@ -256,6 +256,21 @@ test "a dialog fades in and out, and can turn back half way" {
     try t.expectEqual(@as(?f64, null), host.wait());
 }
 
+test "a frame that only animates uses the text engine it is given" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    const stack: *const @import("../viewer/text_stack.zig").TextStack = &@import("../viewer/text_stack.zig").canonical();
+    for ([_]ui_mod.Event{ .none, .frame }) |event| {
+        try host.begin(.{ .width = 100, .height = 100, .stack = stack, .time = 1 }, event);
+        while (try host.next()) |ui| _ = w.text(ui, "Text");
+        const f = try host.finish();
+        try t.expectEqual(stack, f.stack.?);
+        // An app may drop an engine that lives only as long as the event.
+        f.stack = null;
+    }
+    try t.expect(host.replayed);
+}
+
 test "colors fade, sizes grow step by step, and less motion means no movement" {
     var host = try Host.init(t.allocator);
     defer host.deinit();
