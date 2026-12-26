@@ -964,10 +964,9 @@ scrolling, hover) is handled by an application-layer proxy pattern.
   sandboxing, process isolation, memory limits — the exact complexity the design avoids.
   Also forces every viewer implementation to embed the same scripting runtime.
 
-**Trust model:** How the proxy reaches the user depends on trust context:
-- SSH-like (trusted): transport fetches proxy offered by app
-- IDE-like (curated): user installs proxy as extension
-- Browser-like (untrusted): explicit approval required
+**Trust model (replaced 2026-12-26):** an app's own code near the user is a *companion*, which gets no data and no
+connections that its app does not have. Joining apps is for the *shell*, which the user installs. See architecture.md §6.4.
+The sandbox that the viewer avoids is then in an optional launcher. That moves the complexity and does not remove it.
 
 **Key insight:** The "browser" that manages trust and proxy delivery is itself an app
 built using the Viewport protocol, not a feature of the viewer.

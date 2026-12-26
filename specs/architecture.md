@@ -237,15 +237,7 @@ latency-sensitive interactions, it:
 **Built 2026-12-26** in Zig as a library, without predictions: see [remote.md](./remote.md), *The proxy*. The "browser" and
 "terminal" below are what it calls a shell.
 
-**Trust model determines how the proxy reaches the user:**
-
-The proxy pattern maps to existing trust models:
-
-| Trust level | Model | Proxy delivery |
-|-------------|-------|----------------|
-| **Trusted** | SSH-like: user chose to run the program | App offers proxy, transport fetches and runs it (like mosh) |
-| **Curated** | IDE-like: user installs extensions | User installs proxy plugin for specific apps |
-| **Untrusted** | Browser-like: user navigates to unknown apps | Proxy requires explicit approval or comes from curated set |
+**How it reaches the user, and what it may do:** see §6.4, which replaces the earlier table of trust levels.
 
 **The "browser" is an app, not the viewer.** Applications that manage connections to
 other Viewport apps (with trust UI, proxy approval, etc.) are themselves just apps
@@ -273,6 +265,46 @@ proxy is available (e.g. a URL). Where that field lives is still open: `ENV` is
 viewer→app, so it cannot carry an app advertisement, and there is no handshake (see
 design-decisions.md → Open Questions → *App-layer proxy surface*). The transport
 layer decides whether to fetch and run an advertised proxy based on its trust model.
+
+### 6.4 Shells and Companions (2026-12-26, not built)
+
+"Proxy" was used for two things with opposite trust:
+
+| | Shell | Companion |
+|---|---|---|
+| Does | Joins several apps, serves several viewers | Runs one app's own code near the user |
+| Written by | Whoever makes the viewer or launcher | The app's author |
+| Trusted | Yes, the user installed it | No |
+
+**Decided (owner, 2026-12-26):** a companion gets no data and no connections that its app does not have, and only the shell
+joins apps. So a companion can tell its author nothing that the app could not, and needs no question to the user. Code that
+sees two apps could carry data from one to the other, which is why companions never do.
+
+**What it does have that a remote app has not,** and what limits each:
+
+| New power | Risk | Limit |
+|---|---|---|
+| Computing on the user's machine | Mining, heat, battery, slowness | Runs only when something arrives, with a budget. Memory cap |
+| A clock beside the user's data | Reading other programs through timing | A process of its own, a coarse clock, no threads or shared memory |
+| Storage | Recognizing the user later, stale data | A small quota for each app, which the user can see and clear |
+
+**Proposed, to be tested:**
+
+- *Form:* a WebAssembly module, with a few imports: receive and send messages, time, a timer, storage. No network, files,
+  other apps, or loading of more code.
+- *Delivery:* over the app's own connection, named by its hash and kept. So it always fits the app's version. Native code
+  only if the user installs it like any program.
+- *Turns:* it gets one message, returns within a budget, and cannot run in between. Over budget it is stopped, and if that
+  goes on, dropped: the viewer then talks to the app itself. The viewer never waits for a companion.
+- *Not visible:* no turns. The app is told, so that it sends less, and one whole tree brings the companion up to date again.
+- *Optional:* the app must work without it. A test mode that turns it off belongs in the tools, as does a limit on its size.
+- *Programming it:* cells, rules between them, debouncing and memory, as a library that apps can use too. Where a rule runs
+  is then a choice and not a rewrite.
+
+**Why this is not JavaScript in a browser.** There, scripts share the page's thread, memory, identity and network, and the
+page is whatever they make of it. Here code is on the far side of a connection, and what the viewer gets is the same
+checked tree of elements that it gets from any app. What does not go away by design: opaque code, and apps that in practice
+need their companion. The last two proposals above are for that.
 
 ---
 
