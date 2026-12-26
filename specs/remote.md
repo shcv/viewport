@@ -11,12 +11,15 @@ scroll cell, and the properties `scrollLeftWith` and `scrollTopWith`.
 | `source/remote.zig` | `Sender` turns frames into TREE and PATCH. `Session` runs an app from what a viewer sends. |
 | `viewer/remote.zig` | `Screen` applies, lays out, handles input, and reports it. |
 | `core/transport.zig` | Frames over a Unix socket. |
+| `source/proxy.zig` | `Source` and `Proxy`: other apps inside one, and one app for several viewers. |
+| `viewer/mirror.zig`, `viewer/outbox.zig` | What `Screen` and `Source` share: the app's tree, checked, and what goes back. |
 | `source/remote_app.zig` | The app used to try it: buttons, a form, a dialog, a table of 100,000 rows. |
 
 ```bash
 cd zig
 zig build test
 zig build remote-demo                              # two processes and a scripted user
+zig build proxy-demo -Doptimize=ReleaseFast        # two apps, a proxy, two viewers
 zig build remote-bench -Doptimize=ReleaseFast      # the numbers below
 ```
 
@@ -200,7 +203,61 @@ Without `aheadTop` the last row would be 6, 21 and 34 of 90, for the same bytes.
 flick from rest runs out of rows until the first answer is here. Simulated, so no lost packets or uneven delays. Not
 tried with a real network or by hand.
 
-## Next: a proxy, then predictions
+## The proxy (built 2026-12-26)
+
+```
+app ──── Source ┐            ┌ Proxy ──── viewer
+                ├─ the shell ┤
+app ──── Source ┘            └ Proxy ──── viewer that looks on
+```
+
+- **A `Source` is a viewer to its app. A `Proxy` is an app to its viewer.** Neither side can tell. Both use the same code as
+  a direct connection, so the same limits and checks hold.
+- **The shell between them is an ordinary component app** with one more call, `proxy.mount(ui, key, source, .{})`. Where
+  apps go, titles, dividers and tabs are its business. This adds no notion of a pane or tab to the protocol. *Rejected:*
+  a proxy that joins trees by itself, which would have needed its own layout options.
+- **`mount` copies the tree into the shell's frame** with other numbers for elements and slots, and `Sender` finds what
+  changed as always. *Rejected:* rewriting each message as it passes. It is faster, but it has to handle every way in which
+  the shell and a source change at the same time.
+- **Slots.** A color that is the same as the shell's own keeps its number. All others get new ones.
+- **Input** goes to the owner of its target, with positions counted from its own corner. A press stays with the app where
+  it began. Keys go to what has the focus, or else to the app used last. A key that the shell uses goes no further.
+- **Focus.** Tab goes on from one app to the next. The viewer decides where, and each app is told only about itself.
+- **`answers`.** The viewer's message counts as answered when all apps that got a part of it have answered. An app that
+  hangs therefore holds up the end of guesses in the others, until its connection is closed.
+- **Subscriptions** are the app's own, with its rates. Only the nine cells that `Session` subscribes to can arrive.
+- **A source that breaks the rules or ends** keeps its last picture, without controls. The shell decides what to do.
+
+### Several viewers
+
+Two ways, and an app can use both:
+
+1. **Each viewer has a `Host` and `Session` in the app**, over the same data. Each has its own scroll positions, dialogs and
+   size, and `ctx` says which one is being built, so content can be split over displays. After a change the app calls
+   `step(.none)` on the others.
+2. **Each viewer has a `Proxy` over the same `Source`.** The app knows nothing of it. All see the same, at the size of the one
+   who drives. Another viewer takes over with `proxy.take(source)`.
+
+**View only** is decided on the side of the app or proxy, never by asking the viewer: `Session.view_only`, or
+`.{ .watch = true }` for one mounted app. Controls lose what makes them work, fields can only be read, a password is sent as
+its length, and all input is dropped whatever the viewer sends. Everything else in the tree does reach that person. A
+`filter` on `mount` leaves elements out before they are sent, or changes them.
+
+### What it costs
+
+One machine, Unix sockets, ReleaseFast, two apps of the demo and two viewers: a click takes 0.9 ms until it shows, and 0.2 ms
+without a proxy (median of 200). The proxy builds and compares its frame after each message, for each viewer. That grows
+with what is on screen. Nothing has been done about it, as it is well below a frame.
+
+### Not done
+
+- Pictures, app-drawn surfaces and DATA do not go through, as they do not go over a connection at all yet.
+- An app cannot move the focus, as without a proxy.
+- A viewer that looks on with less room scrolls up and down, but not sideways.
+- `attach` in a subscription is ignored.
+- Tried with the Zig apps and hand-written messages only: no TypeScript app, no real network, no visible window.
+
+## Next: state in the proxy, then predictions
 
 The layers are in design-decisions.md, *Latency compensation*. Anything a control decides (a checkbox's mark, a tab, a menu
 opening) still waits for the app.

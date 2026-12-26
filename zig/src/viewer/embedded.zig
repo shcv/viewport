@@ -149,16 +149,17 @@ pub const Frame = struct {
         engine.pictures = &self.viewer.pictures;
         engine.others = &self.tree.node_index;
         var out: Taken = .{};
-        if (self.lifted) try self.take(root, first, &out);
+        if (self.lifted) try self.take(root, first, null, &out);
         _ = try engine.layoutAt(root, rect);
         try self.issues.appendSlice(self.arena, engine.issues.items);
         // Outer ones come first, so what they are in has its size by now.
         for (out.placed.items) |it| {
             const place = it.node.extra.place.?;
+            const window = if (it.window) |w| w.computed_layout orelse Rect{} else self.size;
             const anchor = if (place.anchor == types.Place.WINDOW) null else (if (place.anchor) |id| self.tree.node_index.get(id) else null) orelse it.owner;
             const spot: Spot = .{
-                .window = self.size,
-                .anchor = if (anchor) |n| n.computed_layout orelse Rect{} else self.size,
+                .window = window,
+                .anchor = if (anchor) |n| n.computed_layout orelse Rect{} else window,
                 .place = place,
                 .lifted = it.node.layer() != 0,
             };
@@ -176,19 +177,26 @@ pub const Frame = struct {
         const declared = try self.arena.dupe(interaction.Layer, self.layers.items[first..]);
         self.layers.shrinkRetainingCapacity(first);
         try self.stackUp(declared, first, 0, first);
-        for (self.layers.items[first..]) |layer| if (layer.root.flags().modal and layer.owner != null) {
-            self.scope = layer.root.id;
+        const reach = self.router(0);
+        for (self.layers.items[first..], first..) |layer, i| if (layer.root.flags().modal and layer.owner != null) {
+            const window = reach.windowOf(i) orelse {
+                self.scope = layer.root.id;
+                continue;
+            };
+            for (self.layers.items[window..i], window..) |*below, j| if (reach.within(j, window)) {
+                below.blocked = true;
+            };
         };
     }
 
     const Taken = struct {
-        placed: std.ArrayList(struct { node: *types.RenderNode, owner: *types.RenderNode }) = .empty,
+        placed: std.ArrayList(struct { node: *types.RenderNode, owner: *types.RenderNode, window: ?*types.RenderNode }) = .empty,
         /// The elements that these were taken from, with all their children.
         owners: std.ArrayList(struct { node: *types.RenderNode, children: []const *types.RenderNode }) = .empty,
     };
 
     /// Take what has a place out of the tree, and find the layers.
-    fn take(self: *Frame, node: *types.RenderNode, layer: usize, out: *Taken) Allocator.Error!void {
+    fn take(self: *Frame, node: *types.RenderNode, layer: usize, window: ?*types.RenderNode, out: *Taken) Allocator.Error!void {
         const all = node.children.items;
         var found = false;
         var flow: usize = 0;
@@ -202,7 +210,7 @@ pub const Frame = struct {
                 found = true;
                 try out.owners.append(self.arena, .{ .node = node, .children = try self.arena.dupe(*types.RenderNode, all) });
             }
-            if (placed) try out.placed.append(self.arena, .{ .node = child, .owner = node }) else {
+            if (placed) try out.placed.append(self.arena, .{ .node = child, .owner = node, .window = window }) else {
                 all[flow] = child;
                 flow += 1;
             }
@@ -210,7 +218,7 @@ pub const Frame = struct {
                 base = self.layers.items.len;
                 try self.layers.append(self.arena, .{ .root = child, .owner = node, .base = layer, .before = before, .at = i });
             } else before += 1;
-            try self.take(child, base, out);
+            try self.take(child, base, if (lifts and child.flags().window) child else window, out);
         }
         node.children.shrinkRetainingCapacity(flow);
     }
@@ -273,11 +281,15 @@ pub const Frame = struct {
         const atlas = &self.viewer.atlas;
         const roots = try a.alloc(?*types.RenderNode, self.layers.items.len);
         const owners = try a.alloc(?*types.RenderNode, roots.len);
-        for (roots, owners, self.layers.items) |*root, *owner, layer| {
+        const clips = try a.alloc(?Rect, roots.len);
+        const reach = self.router(0);
+        for (roots, owners, clips, self.layers.items, 0..) |*root, *owner, *clip, layer, i| {
             root.* = layer.root;
             owner.* = layer.owner;
+            const window = if (layer.owner != null and layer.root.flags().window) i else reach.windowOf(i);
+            clip.* = if (window) |w| self.layers.items[w].root.computed_layout else null;
         }
-        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index, .owners = owners, .pictures = &self.viewer.pictures });
+        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index, .owners = owners, .clips = clips, .pictures = &self.viewer.pictures });
         const counts = result.counts();
         const rects = try a.alloc(instances.RectInstance, counts.rects);
         const glyphs = try a.alloc(instances.GlyphInstance, counts.glyphs);

@@ -840,7 +840,7 @@ pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*Ren
 
 /// What changes over time, for elements that are in `index`.
 /// `owners` has what each root is declared in, if it is declared in another one.
-pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode, pictures: ?*const pictures_mod.Pictures = null };
+pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode, clips: []const ?ComputedLayout = &.{}, pictures: ?*const pictures_mod.Pictures = null };
 
 fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion, crowded: bool) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -868,7 +868,8 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
         if (root) |r| {
             try scene.layers.append(allocator, .{});
             if (motion != null) builder.home = builder.homes[i];
-            try builder.build(r, ClipRect.FULL);
+            const clip = if (motion) |m| (if (i < m.clips.len) m.clips[i] else null) else null;
+            try builder.build(r, if (clip) |c| ClipRect.FULL.intersect(c.x, c.y, c.width, c.height) else ClipRect.FULL);
         }
     }
     if (motion) |m| {

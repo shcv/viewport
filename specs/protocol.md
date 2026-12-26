@@ -616,6 +616,15 @@ the app, and no by default. A patch gives all of them again.
 | 3 | `multiline` | |
 | 4 | `secret` | A password (§4.2a) |
 | 5 | `preserve-focus` | Pressing it leaves the active input and its selection in place |
+| 6 | `window` | A window of its own, for another app in this one. Needs a layer (below) |
+
+**`window`** (adopted 2026-12-26) keeps what an app opens inside the part that it has:
+
+- Everything in it, with all its layers, is cut off at its edges.
+- `anchor: 0` in it means this window, and what has a place and a layer stays inside it.
+- Something `modal` in it holds up only what is in the same window. It gets the focus when it opens only if the user was in
+  that window.
+- Windows can be inside each other. A viewer that does not know the flag shows the app's dialogs over everything.
 
 A viewer ignores bits it does not know and passes them on. `italic` and `wrap` are not flags, because they belong to a
 shared look. States such as `disabled` are not either: the theme chooses colors by their names (§3.4).

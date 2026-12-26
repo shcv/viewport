@@ -938,7 +938,8 @@ All of it is a toolkit that an app may use in part or not at all. It fixes no be
 
 Predictions therefore need no logic in the viewer, which keeps the reasons below intact. A guess is always replaced by the
 answer, which `answers` in PATCH identifies (protocol.md §4.4). Nothing that cannot be undone is shown as done before the
-app says so. Layers 2 and 3 are not built.
+app says so. Of layer 2, passing through, several apps in one view and several viewers are built (`remote.md`, *The
+proxy*). State that lasts without a connection, and layer 3, are not.
 
 **Decision:** Latency compensation beyond what the viewer handles natively (text editing,
 scrolling, hover) is handled by an application-layer proxy pattern.
@@ -1253,7 +1254,7 @@ unspecified.
 **Several sources in one view (raised 2026-12-26, speculative).** If a proxy consumes and produces the same messages, it can
 also combine several remote apps and local modules. Three cases, from easy to hard:
 
-- *Side by side:* each source owns a part of the tree. The proxy renumbers elements, slots and looks, and sends input to
+- *Side by side* (built 2026-12-26, `remote.md`): each source owns a part of the tree. The proxy renumbers elements, slots and looks, and sends input to
   the owner of its target. A source can change nothing outside its part.
 - *Joined:* one table with columns from different sources. This needs records with keys. DATA rows have none today.
 - *Actions that involve several sources.* This is where interaction-oriented programming (BSPL) could help: say who

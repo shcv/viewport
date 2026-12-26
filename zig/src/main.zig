@@ -53,6 +53,7 @@ pub const table = @import("source/table.zig");
 pub const remote = @import("source/remote.zig");
 pub const remote_viewer = @import("viewer/remote.zig");
 pub const remote_app = @import("source/remote_app.zig");
+pub const proxy = @import("source/proxy.zig");
 pub const transport = @import("core/transport.zig");
 pub const Path = @import("source/path.zig").Path;
 pub const gpu_scene = @import("viewer/gpu/scene.zig");
@@ -167,6 +168,7 @@ test {
     _ = @import("viewer/look_test.zig");
     _ = transport;
     _ = @import("source/remote_test.zig");
+    _ = @import("source/proxy_test.zig");
     _ = gpu_scene;
     _ = gpu_atlas;
     _ = ft_hb;

@@ -41,6 +41,7 @@ src/
     table.zig                Tables: columns, cells, editing, selection
     forms.zig                Forms: labels, problems, pages; color choice; confirm
     remote.zig               App side of a connection: sends frames of `ui.zig` (../specs/remote.md, prototype)
+    proxy.zig                Other apps inside a component app; one app for several viewers. proxy_test
     remote_app.zig           The app that its demo, tests and benchmark share
     path.zig                 Outlines for `shape`: lines, curves, arcs, SVG paths
     source.zig               SourceState: pending + published state, deep-copy
@@ -59,6 +60,8 @@ src/
     constraints.zig          Size rules between elements: dependency graph, loop detection
     embedded.zig             Viewer for apps that own their window and GPU (no platform code)
     remote.zig               Viewer side of a connection; remote_demo, remote_bench and remote_test use it
+    mirror.zig, outbox.zig   What it shares with ../source/proxy.zig: the app's checked tree, and what goes back
+    proxy_demo.zig           `zig build proxy-demo`: five processes, one of them stopped halfway
     interaction.zig          Router: hit testing, layers, focus, Tab order, keys, drags
     place.zig                Where an element with a `place` goes
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry

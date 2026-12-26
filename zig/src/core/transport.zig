@@ -97,6 +97,19 @@ pub const Conn = struct {
     }
 };
 
+/// Wait until one of them has something to read, or until so many milliseconds
+/// have passed. Negative: for as long as it takes. False if nothing has.
+pub fn wait(conns: []const *const Conn, ms: i32) Error!bool {
+    var fds: [64]c.pollfd = undefined;
+    if (conns.len > fds.len) return error.TooLarge;
+    for (conns, fds[0..conns.len]) |conn, *fd| fd.* = .{ .fd = conn.fd, .events = c.POLL.IN, .revents = 0 };
+    while (true) {
+        const n = c.poll(&fds, @intCast(conns.len), ms);
+        if (n >= 0) return n > 0;
+        if (c.errno(n) != .INTR) return error.System;
+    }
+}
+
 pub const Listener = struct {
     fd: c.fd_t,
 

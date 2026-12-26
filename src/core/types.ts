@@ -252,7 +252,7 @@ export interface Shape {
 }
 
 /** In the order of their bits in a message, so only add to the end. */
-export const FLAGS = ['modal', 'pass-through', 'toggle', 'multiline', 'secret', 'preserve-focus'] as const;
+export const FLAGS = ['modal', 'pass-through', 'toggle', 'multiline', 'secret', 'preserve-focus', 'window'] as const;
 /** A number is the bit of a flag from a newer version. */
 export type Flag = (typeof FLAGS)[number] | number;
 
@@ -344,6 +344,7 @@ export interface NodeProps {
    * - multiline
    * - secret: a password, shown as dots
    * - preserve-focus: pressing it leaves the active input and its selection in place
+   * - window: a window of its own, for another app in this one. Needs a layer
    */
   flags?: readonly Flag[];
   /** The scroll areas that this one moves with, sideways and up and down. */

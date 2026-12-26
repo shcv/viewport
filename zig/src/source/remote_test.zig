@@ -216,7 +216,7 @@ fn plain(a: Allocator, snapshot: embedded.Snapshot) ![]const u8 {
 }
 
 /// The same elements, focus and caret, and the same pixels to draw.
-fn same(a: Allocator, direct: *embedded.Frame, shown: embedded.Snapshot, screen: *Screen) !void {
+pub fn same(a: Allocator, direct: *embedded.Frame, shown: embedded.Snapshot, screen: *Screen) !void {
     try t.expectEqualStrings(try plain(a, try direct.snapshot()), try plain(a, shown));
     const x = try direct.drawList(1);
     const y = try screen.drawList(1);
@@ -367,7 +367,7 @@ test "scrolling while answers are on their way loses nothing" {
         }
     }
     try link.answer();
-    var it = link.screen.tree.node_index.valueIterator();
+    var it = link.screen.mirror.tree.node_index.valueIterator();
     while (it.next()) |node| if (node.*.node_type == .scroll) {
         there = @max(there, remote.offsets(node.*)[1]);
     };
@@ -379,7 +379,7 @@ test "scrolling while answers are on their way loses nothing" {
 /// app last said it was.
 fn place(screen: *Screen) [2]f32 {
     var out: [2]f32 = .{ 0, 0 };
-    for ([_]*const types.RenderTree{ &screen.frame.?.tree, &screen.tree }, &out) |tree, *y| {
+    for ([_]*const types.RenderTree{ &screen.frame.?.tree, &screen.mirror.tree }, &out) |tree, *y| {
         var it = tree.node_index.valueIterator();
         while (it.next()) |node| if (node.*.node_type == .scroll) {
             y.* = @max(y.*, remote.offsets(node.*)[1]);

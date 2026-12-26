@@ -482,7 +482,8 @@ app uses `ui.animate`.
 **Not done, in order:**
 1. A window for agents and shells, or a markup layer in the style of QML that produces the same calls. The owner has
    not chosen which comes first.
-2. The open decisions in `remote.md`. Until then the remote parts are a prototype. Scrolling ahead of the app is built;
-   the proxy and predictions (design-decisions.md, *Latency compensation*) are not.
+2. The open decisions in `remote.md`. Until then the remote parts are a prototype. Scrolling ahead of the app is
+   built, and so is a proxy for several apps or several viewers. State in the proxy and predictions (design-decisions.md,
+   *Latency compensation*) are not.
 3. The older `controls.zig` builders. Zig apps no longer use them (2026-12-25), but `vp_ui_layout` in C still does,
    for trees that are given whole.

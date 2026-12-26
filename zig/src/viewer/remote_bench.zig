@@ -134,8 +134,8 @@ const Bench = struct {
         self.session.build_ns = 0;
         self.session.sender.diff_ns = 0;
         self.session.sender.encode_ns = 0;
-        self.screen.decode_ns = 0;
-        self.screen.apply_ns = 0;
+        self.screen.mirror.decode_ns = 0;
+        self.screen.mirror.apply_ns = 0;
         self.screen.layout_ns = 0;
     }
 
@@ -148,8 +148,8 @@ const Bench = struct {
         s.ns[1] = self.session.build_ns;
         s.ns[2] = self.session.sender.diff_ns;
         s.ns[3] = self.session.sender.encode_ns;
-        s.ns[4] = self.screen.decode_ns;
-        s.ns[5] = self.screen.apply_ns;
+        s.ns[4] = self.screen.mirror.decode_ns;
+        s.ns[5] = self.screen.mirror.apply_ns;
         s.ns[6] = self.screen.layout_ns;
         for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 }) |i| s.ns[8] += s.ns[i];
         // In process, the same frame is laid out in the build, and drawn.

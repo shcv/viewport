@@ -190,6 +190,22 @@ pub fn build(b: *std.Build) void {
     remote_step.dependOn(&remote_cmd.step);
     remote_step.dependOn(&b.addInstallArtifact(remote_exe, .{}).step);
 
+    const proxy_exe = b.addExecutable(.{
+        .use_llvm = system_linker,
+        .use_lld = system_linker,
+        .name = "viewport-proxy-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/viewer/proxy_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "viewport", .module = viewport_mod },
+            },
+        }),
+    });
+    const proxy_step = b.step("proxy-demo", "Run two apps, a proxy and two viewers in their own processes");
+    proxy_step.dependOn(&b.addRunArtifact(proxy_exe).step);
+
     const bench_exe = b.addExecutable(.{
         .use_llvm = system_linker,
         .use_lld = system_linker,

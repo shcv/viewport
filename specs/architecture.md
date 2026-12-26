@@ -234,6 +234,9 @@ latency-sensitive interactions, it:
 - The viewer stays simple — it just renders what it receives.
 - It's optional — apps work fine without a proxy, just with latency.
 
+**Built 2026-12-26** in Zig as a library, without predictions: see [remote.md](./remote.md), *The proxy*. The "browser" and
+"terminal" below are what it calls a shell.
+
 **Trust model determines how the proxy reaches the user:**
 
 The proxy pattern maps to existing trust models:

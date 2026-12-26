@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// The app's process: one viewer, until it goes.
-fn serve(gpa: Gpa, listener: *transport.Listener) !void {
+pub fn serve(gpa: Gpa, listener: *transport.Listener) !void {
     var conn = try listener.accept();
     defer conn.close();
     var app = try App.init(gpa, viewport.remote_app.ROWS);

@@ -250,8 +250,12 @@ pub const Flags = packed struct(u16) {
     /// Pressing it leaves the active editor and its selection in place, as
     /// formatting buttons need.
     preserve_focus: bool = false,
+    /// A window of its own, for another app in this one. Needs a layer. What is
+    /// in it is cut off at its edges and placed inside it, and something modal
+    /// in it holds up nothing else.
+    window: bool = false,
     /// From a newer version.
-    rest: u10 = 0,
+    rest: u9 = 0,
 };
 
 /// An outline of any form, in place of an element's box: the background fills

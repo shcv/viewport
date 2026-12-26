@@ -59,6 +59,8 @@ pub const Sender = struct {
     seq: u64 = 0,
     /// Send everything every time, to compare against (profiling only).
     whole: bool = false,
+    /// For someone who may only look. See `quiet`.
+    view_only: bool = false,
     /// The last message from the viewer (`PatchMessage.answers`), and the one
     /// that was last named in a patch.
     heard: ?u32 = null,
@@ -124,7 +126,7 @@ pub const Sender = struct {
         const before = if (self.root) |r| if (!self.whole and compatible(top, r)) r else null else null;
         const root = try build.node(top, before);
         // References to elements without keys must use their wire IDs.
-        for (build.referring.items) |n| n.extra = try remap(a, n.extra, &build.wire);
+        for (build.referring.items) |n| n.extra = try remap(a, n.extra, Unkeyed{ .map = &build.wire });
 
         var message: std.heap.ArenaAllocator = .init(self.gpa);
         defer message.deinit();
@@ -203,6 +205,7 @@ const Build = struct {
             try b.wire.put(b.a, src.id, id);
         }
         out.* = .{ .id = id, .app = src.id, .kind = src.node_type, .old = old, .own = try clone(b.a, src.props), .look = &types.no_look, .extra = &types.no_extra };
+        if (b.sender.view_only) try quiet(b.a, out.kind, &out.own);
         // Empty is the same as absent for these, so send one of them.
         inline for (clearable) |name| if (@field(out.own, name)) |v| {
             if (v.len == 0) @field(out.own, name) = null;
@@ -299,15 +302,44 @@ fn unsets(comptime T: type, new: *const T, old: *const T) bool {
     return false;
 }
 
-/// Replace references to elements without keys by their wire IDs.
-fn remap(a: Allocator, extra: *const types.Extra, ids: *const std.AutoHashMapUnmanaged(u32, u32)) !*const types.Extra {
+/// Take away what lets a person act on an element. A field keeps its text, to
+/// read and copy, and a password only its length.
+pub fn quiet(a: Allocator, kind: types.NodeType, own: *types.Own) Allocator.Error!void {
+    own.interactive = null;
+    own.tab_index = null;
+    own.action = null;
+    if (kind != .input) return;
+    const old = own.states orelse &.{};
+    for (old) |s| {
+        if (std.mem.eql(u8, s, "read-only")) break;
+    } else {
+        const with = try a.alloc([]const u8, old.len + 1);
+        @memcpy(with[0..old.len], old);
+        with[old.len] = "read-only";
+        own.states = with;
+    }
+    const flags = own.flags orelse types.Flags{};
+    if (flags.secret) if (own.value) |v| {
+        const dots = try a.alloc(u8, std.unicode.utf8CountCodepoints(v) catch v.len);
+        @memset(dots, '*');
+        own.value = dots;
+    };
+}
+
+/// Elements without keys, and their wire IDs.
+const Unkeyed = struct {
+    map: *const std.AutoHashMapUnmanaged(u32, u32),
+
+    pub fn id(self: Unkeyed, v: u32) u32 {
+        return if (v >= UNKEYED) self.map.get(v) orelse v else v;
+    }
+};
+
+/// Replace the references to other elements by what `ids.id` says.
+pub fn remap(a: Allocator, extra: *const types.Extra, ids: anytype) !*const types.Extra {
     const out = try a.create(types.Extra);
     out.* = extra.*;
-    const to = struct {
-        fn id(map: *const std.AutoHashMapUnmanaged(u32, u32), v: u32) u32 {
-            return if (v >= UNKEYED) map.get(v) orelse v else v;
-        }
-    }.id;
+    const to = @TypeOf(ids).id;
     if (out.place) |*p| if (p.anchor) |v| {
         p.anchor = to(ids, v);
     };
@@ -333,7 +365,7 @@ fn remap(a: Allocator, extra: *const types.Extra, ids: *const std.AutoHashMapUnm
 }
 
 /// The same value. `std.meta.eql` would compare where text is, not what it says.
-fn eql(x: anytype, y: @TypeOf(x)) bool {
+pub fn eql(x: anytype, y: @TypeOf(x)) bool {
     const T = @TypeOf(x);
     switch (@typeInfo(T)) {
         .float => |f| return @as(std.meta.Int(.unsigned, f.bits), @bitCast(x)) == @as(std.meta.Int(.unsigned, f.bits), @bitCast(y)),
@@ -453,6 +485,11 @@ pub const Session = struct {
     build: *const fn (ctx: *anyopaque, ui: *ui_mod.Ui) void,
     /// Frames to send. The caller empties it.
     out: std.ArrayList(u8) = .empty,
+    /// This viewer may look, scroll and choose its colors, and nothing else.
+    /// What it sends besides is dropped here, whatever it shows. Set it before
+    /// `start`. Everything that is built is sent, so the app must leave out
+    /// what this person may not see.
+    view_only: bool = false,
     buttons: u32 = 0,
     modifiers: u32 = 0,
     /// Time spent building frames, for profiling.
@@ -472,6 +509,7 @@ pub const Session = struct {
     /// Say what a new viewer needs to know, and show it the first tree.
     pub fn start(self: *Session) !void {
         self.sender.reset();
+        self.sender.view_only = self.view_only;
         self.buttons = 0;
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
@@ -507,6 +545,12 @@ pub const Session = struct {
         }
         const message = try self.decoder.decode(arena.allocator(), header.msg_type, payload);
         if (header.msg_type != .error_msg) self.sender.heard = @truncate(header.seq);
+        try self.handle(arena.allocator(), message);
+    }
+
+    /// The rest of `receive`, for a proxy, which decides by itself which
+    /// messages are answered.
+    pub fn handle(self: *Session, scratch: Allocator, message: encoding.WireMessage) !void {
         switch (message) {
             .env => |m| {
                 const env = m.env_info;
@@ -514,7 +558,7 @@ pub const Session = struct {
                 self.view.width = @floatFromInt(env.display_width);
                 self.view.height = @floatFromInt(env.display_height);
                 try self.step(.none, null);
-                try self.sender.answer(arena.allocator(), &self.out);
+                try self.sender.answer(scratch, &self.out);
             },
             // One user event writes a few cells. Each may rebuild the frame.
             .update => |m| {
@@ -522,7 +566,7 @@ pub const Session = struct {
                 try self.apply(m.updates);
                 // The viewer has moved already, and must hear if the app has not.
                 for (m.updates) |u| if (u.slot == cells.scroll) {
-                    try self.sender.answer(arena.allocator(), &self.out);
+                    try self.sender.answer(scratch, &self.out);
                     break;
                 };
             },
@@ -554,6 +598,10 @@ pub const Session = struct {
         }
         for (list, 1..) |u, next| {
             const v = u.value.raw;
+            if (self.view_only) switch (u.slot) {
+                cells.pointer, cells.scroll, cells.scheme, cells.motion => {},
+                else => continue,
+            };
             switch (u.slot) {
                 cells.pointer => try self.pointed(v, clicks),
                 // A click by itself comes from assistive technology or an
@@ -607,7 +655,7 @@ pub const Session = struct {
     fn pointed(self: *Session, v: RawObject, clicks: ?u32) !void {
         const x = number(v, "x") orelse return error.BadValue;
         const y = number(v, "y") orelse return error.BadValue;
-        const buttons = whole(v, "buttons") orelse 0;
+        const buttons = if (self.view_only) 0 else whole(v, "buttons") orelse 0;
         const was = self.buttons;
         self.buttons = buttons;
         var event: types.InputEvent = .{ .kind = .pointer_move, .x = x, .y = y, .buttons = buttons, .modifiers = self.modifiers };
@@ -660,19 +708,19 @@ pub fn offsets(node: *const Element) [2]f32 {
     return .{ e.x + (node.props.scroll_left orelse 0), e.y + (node.props.scroll_top orelse 0) };
 }
 
-fn number(v: RawObject, name: []const u8) ?f32 {
+pub fn number(v: RawObject, name: []const u8) ?f32 {
     const found = v.get(name) orelse return null;
     if (found != .number or !std.math.isFinite(found.number) or @abs(found.number) > 1e9) return null;
     return @floatCast(found.number);
 }
 
-fn whole(v: RawObject, name: []const u8) ?u32 {
+pub fn whole(v: RawObject, name: []const u8) ?u32 {
     const found = v.get(name) orelse return null;
     if (found != .number or !(found.number >= 0 and found.number <= std.math.maxInt(u32))) return null;
     return @intFromFloat(found.number);
 }
 
-fn string(v: RawObject, name: []const u8) ?[]const u8 {
+pub fn string(v: RawObject, name: []const u8) ?[]const u8 {
     const found = v.get(name) orelse return null;
     return if (found == .string) found.string else null;
 }

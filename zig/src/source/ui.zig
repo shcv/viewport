@@ -248,6 +248,17 @@ pub const Ui = struct {
         };
     }
 
+    /// An element that is not in anything yet. Append it to the children of
+    /// one that is closed. For trees that were not made with `Ui`, whose
+    /// nesting has nothing to do with keys (see proxy.zig).
+    pub fn loose(ui: *Ui, key: anytype, kind: types.NodeType) *Node {
+        const before = ui.pending.items.len;
+        const node = ui.add(key, kind, .{});
+        ui.pending.shrinkRetainingCapacity(before);
+        ui.lifted = true;
+        return node;
+    }
+
     fn forget(ui: *Ui, node: *const Node) void {
         _ = ui.index.remove(node.id);
         for (node.children.items) |child| ui.forget(child);
@@ -815,6 +826,8 @@ pub const Host = struct {
     frame: ?embedded.Frame = null,
     /// The event was used by the viewer or a component.
     handled: bool = false,
+    /// A component used it.
+    taken: bool = false,
     known: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
     next_id: u32 = 1,
     pass: u64 = 0,
@@ -955,6 +968,7 @@ pub const Host = struct {
         self.blur_after = false;
         self.follow = null;
         self.handled = false;
+        self.taken = false;
         self.replayed = event == .frame and self.frame != null and same and (self.due == null or (view.time orelse 0) < self.due.?);
         if (self.replayed) return;
         const input: Input = if (self.frame) |*f| try self.dispatch(f, event) else .{};
@@ -1136,6 +1150,7 @@ pub const Host = struct {
         // Changing data may need another round, such as for a form that checks
         // its hidden pages first. Something that never settles is shown as it is.
         self.rounds += 1;
+        if (ui.used) self.taken = true;
         const rebuild = phase != .settle and ui.used and self.rounds < 5;
         if (rebuild) self.handled = true;
         // A size can change what is built, such as labels above their fields,
@@ -1241,13 +1256,13 @@ pub const Host = struct {
         if (before != null and f.tree.node_index.contains(before.?)) restore = null;
         try router.reconcile();
         if (restore) |id| if (f.tree.node_index.contains(id)) try router.focus(id, core.modality == .keyboard);
-        for (f.layers.items) |layer| {
+        for (f.layers.items, 0..) |layer, at| {
             if (layer.owner == null or layer.root.flags().pass_through) continue;
             for (self.opened.items) |old| {
                 if (old.id == layer.root.id) break;
             } else {
                 try self.opened.append(self.allocator, .{ .id = layer.root.id, .before = restore orelse before });
-                if (layer.root.flags().modal) try router.enter(layer.root.id);
+                if (router.enters(at, before)) try router.enter(layer.root.id);
             }
         }
         if (self.blur_after and self.focus_after == null) try router.focus(null, false);

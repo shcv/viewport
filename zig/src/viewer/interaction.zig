@@ -126,6 +126,9 @@ pub const Layer = struct {
     before: usize = 0,
     /// Its place among them as declared, to put the tree back together.
     at: usize = 0,
+    /// Something modal in the same window keeps it from the user. For the whole
+    /// screen, `Router.scope` says so.
+    blocked: bool = false,
 };
 
 fn earlier(_: void, x: *Node, y: *Node) bool {
@@ -161,6 +164,11 @@ pub const Router = struct {
 
     /// Whether no modal layer above keeps this one from the user.
     pub fn reachable(self: Router, i: usize) bool {
+        return !self.layers[i].blocked and self.uncovered(i);
+    }
+
+    /// The same without what is modal only in its own window.
+    fn uncovered(self: Router, i: usize) bool {
         const scope = self.scope orelse return true;
         for (self.layers[i..], i..) |layer, at| if (layer.root.id == scope) return at == i;
         return true;
@@ -172,7 +180,11 @@ pub const Router = struct {
         var i = self.count();
         while (i > 0) {
             i -= 1;
-            const layer = self.active(i) orelse continue;
+            const layer = self.active(i) orelse {
+                // It takes no input, but nothing below it in the window shows.
+                if (i < self.layers.len and self.layers[i].blocked and inside(self.layers[i].root.computed_layout orelse continue, x, y)) return null;
+                continue;
+            };
             if (i == 0 or inside(layer.root.computed_layout orelse continue, x, y)) return i;
         }
         return null;
@@ -186,8 +198,61 @@ pub const Router = struct {
         return null;
     }
 
+    /// The layer with the flag `window` that layer `i` is in, or null for the
+    /// whole screen. A window is not in itself.
+    pub fn windowOf(self: Router, i: usize) ?usize {
+        var at = i;
+        while (self.layers[at].owner != null) {
+            at = self.layers[at].base;
+            if (self.layers[at].owner != null and self.layers[at].root.flags().window) return at;
+        }
+        return null;
+    }
+
+    /// The window that covers a point, also if something modal in it is there or
+    /// beside. The app in it is to hear of that.
+    pub fn windowAt(self: Router, x: f32, y: f32) ?usize {
+        var i = self.layers.len;
+        while (i > 0) {
+            i -= 1;
+            const layer = self.layers[i];
+            if (layer.owner == null or layer.root.flags().pass_through or !inside(layer.root.computed_layout orelse continue, x, y)) continue;
+            const window = if (layer.root.flags().window) i else self.windowOf(i) orelse return null;
+            return if (self.uncovered(window)) window else null;
+        }
+        return null;
+    }
+
+    /// Whether something modal that just opened as layer `i` gets the focus,
+    /// which `before` had. In a window of its own, only if the user was in it.
+    pub fn enters(self: Router, i: usize, before: ?u32) bool {
+        if (!self.layers[i].root.flags().modal) return false;
+        const window = self.windowOf(i) orelse return true;
+        const id = before orelse return false;
+        for (self.layers, 0..) |layer, j| if (inScope(layer.root, id)) return self.within(j, window);
+        return false;
+    }
+
+    /// Whether a press at a point is in or beside something modal, which keeps
+    /// the focus.
+    fn holds(self: Router, at: ?[2]f32) bool {
+        if (self.scope != null) return true;
+        const p = at orelse return false;
+        var i = self.layers.len;
+        while (i > 0) {
+            i -= 1;
+            const layer = self.layers[i];
+            if (layer.owner == null or layer.root.flags().pass_through or !inside(layer.root.computed_layout orelse continue, p[0], p[1])) continue;
+            if (layer.blocked) return true;
+            const window = self.windowOf(i) orelse return false;
+            while (i != window) : (i = self.layers[i].base) if (self.layers[i].root.flags().modal) return true;
+            return false;
+        }
+        return false;
+    }
+
     /// Whether layer `i` is `outer`, or declared inside it.
-    fn within(self: Router, i: usize, outer: usize) bool {
+    pub fn within(self: Router, i: usize, outer: usize) bool {
         var at = i;
         while (at != outer) at = if (self.layers[at].owner != null) self.layers[at].base else return false;
         return true;
@@ -437,7 +502,7 @@ pub const Router = struct {
                 try self.send(ev);
                 const down = ev.kind == .pointer_down or ev.kind == .click;
                 // Beside the controls of a modal layer, the focus stays in it.
-                const keep = if (node) |n| n.flags().preserve_focus else self.scope != null;
+                const keep = if (node) |n| n.flags().preserve_focus else self.holds(self.core.pointer);
                 if (down and !keep) try self.focus(ev.target, false);
                 if (self.lookup(if (down) ev.target else press)) |drag| {
                     if (drag.extra.range) |range| if (ev.x) |x| {
