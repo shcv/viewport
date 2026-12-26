@@ -51,8 +51,19 @@ pub const Screen = struct {
     height: u32,
     stack: ?*const TextStack = null,
     opened: std.ArrayList(struct { id: u32, before: ?u32 }) = .empty,
-    /// Where scroll areas were asked to go, and the places asked on the way.
+    /// Where scroll areas are to go, until the app has answered. They are shown
+    /// there at once, as far as the app has built them.
     asked: std.AutoHashMapUnmanaged(u32, Asked) = .empty,
+    /// The app says which messages its patches answer. Without that nobody
+    /// could tell when a guess is over, so there are none.
+    answers: bool = false,
+    /// The time in milliseconds, from any starting point. Set it before
+    /// `scroll`, `flush` and `apply`. It is used to work out how far ahead the
+    /// app has to build.
+    now: ?f64 = null,
+    /// How long the app took to answer, and what that is being measured with.
+    round_trip: f64 = 0,
+    probe: ?struct { seq: u32, sent: f64 } = null,
     /// Cell writes waiting to be sent.
     writes: std.ArrayList(types.CellUpdateWire) = .empty,
     waiting: std.heap.ArenaAllocator,
@@ -67,22 +78,18 @@ pub const Screen = struct {
     layout_ns: u64 = 0,
 
     const Asked = struct {
-        history: [16][2]f32 = undefined,
-        len: usize = 0,
-
-        fn last(self: *const Asked) [2]f32 {
-            return self.history[self.len - 1];
-        }
-
-        fn add(self: *Asked, at: [2]f32) void {
-            if (self.len == self.history.len) {
-                std.mem.copyForwards([2]f32, self.history[0 .. self.len - 1], self.history[1..]);
-                self.len -= 1;
-            }
-            self.history[self.len] = at;
-            self.len += 1;
-        }
+        to: [2]f32,
+        /// The message that says so. Null until it is sent.
+        seq: ?u32 = null,
+        /// The app has answered, and this only keeps the speed.
+        over: bool = false,
+        /// When it last moved, and how fast, in units per millisecond.
+        moved: f64 = 0,
+        speed: f64 = 0,
     };
+
+    /// A pause this long ends a movement.
+    const PAUSE = 200;
 
     pub fn init(gpa: Allocator, width: u32, height: u32) !Screen {
         return .{
@@ -157,6 +164,8 @@ pub const Screen = struct {
                 return true;
             },
             .patch => |m| {
+                const over = if (m.answers) |seq| self.answered(seq) else false;
+                if (m.ops.len == 0) return over;
                 try self.patch(message.allocator(), m.ops);
                 // Copy what is left, with its text, out of the message.
                 _ = self.trees[next].reset(.retain_capacity);
@@ -185,6 +194,32 @@ pub const Screen = struct {
             // Component apps send no data records. A full viewer keeps them.
             else => return false,
         }
+    }
+
+    /// The app has dealt with everything up to this message. True if that ends
+    /// a guess, so that what the app says is shown from now on.
+    fn answered(self: *Screen, seq: u32) bool {
+        self.answers = true;
+        if (self.probe) |p| if (reached(p.seq, seq)) {
+            if (self.now) |now| {
+                const took = @max(0, now - p.sent);
+                // Quick to believe that it got slower, and slow to believe the opposite.
+                self.round_trip = if (took > self.round_trip) took else self.round_trip + (took - self.round_trip) * 0.2;
+            }
+            self.probe = null;
+        };
+        var over = false;
+        var it = self.asked.valueIterator();
+        while (it.next()) |asked| if (!asked.over) if (asked.seq) |s| if (reached(s, seq)) {
+            asked.over = true;
+            over = true;
+        };
+        return over;
+    }
+
+    /// Message numbers go round after 2^32.
+    fn reached(asked: u32, by: u32) bool {
+        return by -% asked < 1 << 31;
     }
 
     fn patch(self: *Screen, a: Allocator, ops: []const types.PatchOp) !void {
@@ -228,10 +263,9 @@ pub const Screen = struct {
         self.bind();
         self.frame = null;
         _ = self.shown.reset(.retain_capacity);
-        const a = self.shown.allocator();
-        var f = self.viewer.begin(a, self.stack, @floatFromInt(self.width), @floatFromInt(self.height));
-        f.tree.root = try copy(a, root, &f.tree.node_index, false);
-        try f.arrange(f.tree.root.?, f.size);
+        var f = try self.arranged(root, null);
+        // How far the app has built is known only after layout.
+        if (try self.guess(&f)) |to| f = try self.arranged(root, to);
         self.frame = f;
 
         const router = f.router(0);
@@ -261,6 +295,48 @@ pub const Screen = struct {
                 if (layer.root.flags().modal) try router.enter(layer.root.id);
             }
         }
+    }
+
+    const Guess = struct { id: u32, at: [2]f32 };
+
+    fn arranged(self: *Screen, root: *const Node, guesses: ?[]const Guess) !embedded.Frame {
+        const a = self.shown.allocator();
+        var f = self.viewer.begin(a, self.stack, @floatFromInt(self.width), @floatFromInt(self.height));
+        f.tree.root = try copy(a, root, &f.tree.node_index, false);
+        for (guesses orelse &.{}) |g| {
+            const node = f.tree.node_index.get(g.id).?;
+            const start = node.extra.extent orelse types.Extent{};
+            node.props.scroll_left = g.at[0] - start.x;
+            node.props.scroll_top = g.at[1] - start.y;
+        }
+        try f.arrange(f.tree.root.?, f.size);
+        return f;
+    }
+
+    /// Where to show the scroll areas that have not been answered: where the
+    /// user wants them, but not beyond what the app has built.
+    fn guess(self: *Screen, f: *const embedded.Frame) !?[]const Guess {
+        if (self.asked.count() == 0) return null;
+        var out: std.ArrayList(Guess) = .empty;
+        var gone: std.ArrayList(u32) = .empty;
+        const a = self.shown.allocator();
+        var it = self.asked.iterator();
+        while (it.next()) |entry| {
+            const node = f.tree.node_index.get(entry.key_ptr.*) orelse {
+                try gone.append(a, entry.key_ptr.*);
+                continue;
+            };
+            if (entry.value_ptr.over) continue;
+            const now = remote.offsets(node);
+            const range = held(node);
+            var to = now;
+            for (&to, entry.value_ptr.to, range) |*x, wanted, r| if (r) |ends| {
+                x.* = std.math.clamp(wanted, @min(ends[0], x.*), @max(ends[1], x.*));
+            };
+            if (to[0] != now[0] or to[1] != now[1]) try out.append(a, .{ .id = node.id, .at = to });
+        }
+        for (gone.items) |id| _ = self.asked.remove(id);
+        return if (out.items.len > 0) out.items else null;
     }
 
     /// Move the focus where the app wants it. The protocol has no message for
@@ -303,9 +379,9 @@ pub const Screen = struct {
     }
 
     /// The wheel or a finger moved what is under the pointer by this much, x
-    /// then y. The app owns what is built, so this asks for it. The position
-    /// asked counts from what was already asked, so that nothing is lost
-    /// while the answers are on their way.
+    /// then y. It shows at once, as far as the app has built it, and the app is
+    /// asked for the rest. The position counts from what was already asked, so
+    /// that nothing is lost while the answers are on their way.
     pub fn scroll(self: *Screen, dx: f32, dy: f32) !void {
         const f = if (self.frame) |*f| f else return;
         const x, const y = self.viewer.core.pointer orelse return;
@@ -315,24 +391,14 @@ pub const Screen = struct {
         try beneath(self.gpa, f.layers.items[layer].root, x, y, &under);
         var by = [2]f32{ dx, dy };
         var i = under.items.len;
+        var moved = false;
         while (i > 0 and (by[0] != 0 or by[1] != 0)) {
             i -= 1;
             const node = under.items[i];
             if (node.node_type != .scroll) continue;
-            const shown = remote.offsets(node);
             const limit = limits(node);
-            const slot = try self.asked.getOrPut(self.gpa, node.id);
-            if (!slot.found_existing) slot.value_ptr.* = .{};
-            const asked = slot.value_ptr;
-            // The app has answered an earlier request, or moved by itself.
-            var at = asked.len;
-            while (at > 0 and !near(asked.history[at - 1], shown)) at -= 1;
-            if (at == 0) asked.len = 0 else {
-                std.mem.copyForwards([2]f32, asked.history[0 .. asked.len - at + 1], asked.history[at - 1 .. asked.len]);
-                asked.len -= at - 1;
-            }
-            if (asked.len == 0) asked.add(shown);
-            const base = asked.last();
+            const old = self.asked.get(node.id);
+            const base = if (old != null and !old.?.over) old.?.to else remote.offsets(self.tree.node_index.get(node.id).?);
             var to = base;
             for (0..2) |axis| if (by[axis] != 0) {
                 const want = std.math.clamp(base[axis] + by[axis], 0, limit[axis]);
@@ -340,8 +406,20 @@ pub const Screen = struct {
                 to[axis] = want;
                 by[axis] = 0;
             };
-            if (near(to, base)) continue;
-            asked.add(to);
+            if (to[0] == base[0] and to[1] == base[1]) continue;
+            var asked: Asked = .{ .to = to, .over = !self.answers };
+            if (self.now) |now| {
+                const far = @abs(to[1] - base[1]);
+                const last = old orelse Asked{ .to = base, .moved = now - PAUSE };
+                const took = now - last.moved;
+                asked.moved = now;
+                asked.speed = if (took >= PAUSE) far / @as(f64, PAUSE) else last.speed + (far / @max(took, 1) - last.speed) * 0.3;
+            }
+            try self.asked.put(self.gpa, node.id, asked);
+            moved = true;
+            // How far it will have gone when the answer is here, and half as
+            // much again, as nobody scrolls evenly.
+            const ahead: f64 = @min(MAX_NUMBER, @ceil(asked.speed * self.round_trip * 1.5));
             self.listening = true;
             defer self.listening = false;
             self.bind();
@@ -349,9 +427,11 @@ pub const Screen = struct {
                 .{ .key = "target", .value = .{ .number = @floatFromInt(node.id) } },
                 .{ .key = "scrollTop", .value = .{ .number = to[1] } },
                 .{ .key = "scrollLeft", .value = .{ .number = to[0] } },
+                .{ .key = "ahead", .value = .{ .number = ahead } },
             });
             if (self.failed) |err| return err;
         }
+        if (moved and self.answers) try self.show();
     }
 
     /// The window has a new size. Returns the ENV to send.
@@ -370,6 +450,14 @@ pub const Screen = struct {
             // App and viewer must measure text the same way.
             .text_metrics = .canonical,
         } } }, out);
+        self.watch();
+    }
+
+    /// Measure how long the app takes to answer the message just made.
+    fn watch(self: *Screen) void {
+        if (self.probe == null) if (self.now) |now| {
+            self.probe = .{ .seq = @truncate(self.seq), .sent = now };
+        };
     }
 
     pub fn setDark(self: *Screen, dark: bool) !void {
@@ -386,7 +474,14 @@ pub const Screen = struct {
     /// Append an UPDATE with everything written since the last call, and any
     /// errors to report.
     pub fn flush(self: *Screen, out: *std.ArrayList(u8)) !void {
-        if (self.writes.items.len > 0) try self.frameOf(.{ .update = .{ .updates = self.writes.items } }, out);
+        if (self.writes.items.len > 0) {
+            try self.frameOf(.{ .update = .{ .updates = self.writes.items } }, out);
+            var it = self.asked.valueIterator();
+            while (it.next()) |asked| if (!asked.over and asked.seq == null) {
+                asked.seq = @truncate(self.seq);
+                self.watch();
+            };
+        }
         for (self.errors.items) |e| try self.frameOf(.{ .error_msg = e }, out);
         self.writes.clearRetainingCapacity();
         self.errors.clearRetainingCapacity();
@@ -520,16 +615,28 @@ fn sane(v: anytype) bool {
     }
 }
 
-fn near(a: [2]f32, b: [2]f32) bool {
-    return @abs(a[0] - b[0]) < 0.5 and @abs(a[1] - b[1]) < 0.5;
-}
-
 /// The elements under a point, outermost first.
 fn beneath(a: Allocator, node: *Node, x: f32, y: f32, out: *std.ArrayList(*Node)) !void {
     const r = node.computed_layout orelse return;
     const over = x >= r.x and y >= r.y and x < r.x + r.width and y < r.y + r.height;
     if (over) try out.append(a, node) else if (node.node_type == .scroll) return;
     for (node.children.items) |child| try beneath(a, child, x, y, out);
+}
+
+/// The positions at which a scroll area shows only what the app has built, x
+/// then y. Null if it should not move by itself that way.
+fn held(node: *const Node) [2]?[2]f32 {
+    const r = node.computed_layout orelse return .{ null, null };
+    const most = limits(node);
+    const start = node.extra.extent orelse return .{ .{ 0, most[0] }, .{ 0, most[1] } };
+    var bottom: f32 = r.y;
+    for (node.children.items) |child| if (child.computed_layout) |c| {
+        bottom = @max(bottom, c.y + c.height);
+    };
+    const end = bottom - r.y + remote.offsets(node)[1];
+    // Rows are as wide as all their columns, whichever were built, and a
+    // table's header has to move with them. So sideways the app decides.
+    return .{ null, .{ start.y, if (end + 1 >= start.height) most[1] else @min(most[1], end - r.height) } };
 }
 
 /// How far a scroll area can go, x then y.

@@ -40,6 +40,9 @@ pub const View = struct {
     time: ?f64 = null,
     /// The user prefers less motion.
     still: bool = false,
+    /// How far beyond what shows to build long lists. A viewer on a slow
+    /// connection can then scroll before the app answers. See `Ui.ahead`.
+    ahead: f32 = 0,
 };
 
 pub const Event = union(enum) {
@@ -442,6 +445,15 @@ pub const Ui = struct {
         return ui.take(true);
     }
 
+    /// How much to build beyond what a scroll area shows, before and after it.
+    /// For components that build only a part of what is in it.
+    pub fn ahead(ui: *const Ui, node: *const Node) [2]f32 {
+        const least = ui.host.view.ahead;
+        const reach = ui.host.reach;
+        if (reach.id != node.id) return .{ least, least };
+        return .{ @max(least, reach.ahead[0]), @max(least, reach.ahead[1]) };
+    }
+
     /// How far the wheel turned over this element, across and down. For areas
     /// that zoom or move by themselves. Lists and pages use `scrolled`.
     pub fn wheel(ui: *Ui, node: *const Node) ?[2]f32 {
@@ -828,6 +840,8 @@ pub const Host = struct {
     /// Sizes that components asked for.
     sizes: std.AutoHashMapUnmanaged(u32, struct { value: [2]f32, pass: u64 = 0 }) = .empty,
     pointer: [2]f32 = .{ -1, -1 },
+    /// The scroll area that its viewer wants more of. See `Ui.ahead`.
+    reach: struct { id: ?u32 = null, ahead: [2]f32 = .{ 0, 0 } } = .{},
     /// When a component wants to be built again.
     due: ?f64 = null,
     /// The frame on screen is drawn again as it is, so do not add to what is

@@ -100,7 +100,8 @@
       {"id": 4, "name": "shown", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each new element: the number of its look plus 1, or 0 for everything at its default."},
       {"id": 5, "name": "children", "bind_type": 4, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each new element: how many are its children, not counting theirs."},
       {"id": 6, "name": "own", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Own", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each new element. Empty if it has nothing of its own."},
-      {"id": 7, "name": "changes", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Change", "size_prefix": 4}}, "element_packing": "varint", "optional": true}
+      {"id": 7, "name": "changes", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Change", "size_prefix": 4}}, "element_packing": "varint", "optional": true},
+      {"id": 8, "name": "answers", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true, "doc": "Only in a patch. The last message from the viewer that it takes into account: the low 32 bits of the sequence number in its header."}
     ]},
     {"name": "Look", "unknown_policy": "skip", "doc": "How an element looks and is laid out. Elements that look the same share one. In a Change, only what differs.", "fields": [
       {"id": 1, "name": "direction", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true},

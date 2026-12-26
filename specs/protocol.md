@@ -82,6 +82,7 @@ place of CBOR; see design-decisions.md → *Payload encoding* for the reasons an
 | `children` | How many children it has |
 | `own` | What belongs to it alone, such as its text |
 | `changes` | The operations of a PATCH |
+| `answers` | Only in a PATCH: the last viewer message it takes into account (§4.4) |
 
 Children follow their parent directly. An operation that inserts or replaces takes the next element and all that is in
 it; if one does both, the insertion comes first.
@@ -525,6 +526,12 @@ PATCH {target: 2, replace: {id: 2, type: "box", dir: "column", children: [...]}}
 Patches are applied atomically. Multiple patches can be batched in a single protocol
 message for frame coherence.
 
+**`answers`** (added 2026-12-26) is the low 32 bits of the frame sequence number of the last message from the viewer that
+the PATCH takes into account. A viewer, or a proxy in front of it, that showed a guess drops it when the message behind
+it is answered. An app that subscribes to scroll-position must answer ENV and each write of that cell, with a PATCH
+without operations if nothing changed. For other input it is optional. Whoever has not seen `answers` on a connection must
+not guess.
+
 ### 4.5 Declarative Transitions (adopted 2026-12-24)
 
 The app says how an element should look now. The viewer moves it there over time. So an animation is one message
@@ -803,9 +810,12 @@ subsystem itself and will get its own carrier decision there.
 | 131  | click            | occurrence | `{target, x, y, button, clickCount}`               |
 | 132  | key              | occurrence | `{key, phase: press\|repeat\|release, target}`     |
 | 133  | text-commit      | occurrence | `{target, text, source: keyboard\|ime\|paste\|autocomplete}` |
-| 134  | scroll-position  | continuous | `{target, scrollTop, scrollLeft}`                  |
+| 134  | scroll-position  | continuous | `{target, scrollTop, scrollLeft, ahead?}`          |
 | 135  | modifier-state   | continuous | `{modifiers}` bitmask                              |
 | 136  | input-modality   | ambient    | `{modality: keyboard\|pointer\|touch}`             |
+
+`ahead` in scroll-position asks the app to build this much, in the same units, beyond what will show, in the direction of the
+movement. The app may give less.
 
 The viewer-side input-event vocabulary (§6.2) describes what viewers feed
 into their own input pipeline (`sendInput` in the reference viewers); those

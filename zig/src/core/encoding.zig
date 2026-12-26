@@ -569,7 +569,7 @@ pub const Encoder = struct {
         var w: Writer = .init(a);
         switch (msg) {
             .tree => |m| return self.tree(a, &m.root),
-            .patch => |m| return self.patch(a, m.ops),
+            .patch => |m| return self.patch(a, m),
             .define => |m| {
                 try w.fieldFixed(1, std.mem.asBytes(&std.mem.nativeToLittle(u32, m.slot)));
                 // Viewers and apps in Zig know no other kind.
@@ -621,14 +621,14 @@ pub const Encoder = struct {
         return bytes;
     }
 
-    fn patch(self: *Encoder, a: Allocator, ops: []const types.PatchOp) EncodeError![]const u8 {
+    fn patch(self: *Encoder, a: Allocator, m: types.PatchMessage) EncodeError![]const u8 {
         if (self.needs_tree) return error.NeedsTree;
         errdefer self.needs_tree = true;
         self.scratch = .empty;
         var out: Columns = try .init(a);
         var expected: u32 = 0;
         const w = &out.w[6];
-        for (ops) |*op| {
+        for (m.ops) |*op| {
             try w.beginItem(.varint);
             try put(w, .{ .id = 1, .prop = "" }, op.target);
             if (op.set) |*set| {
@@ -655,7 +655,11 @@ pub const Encoder = struct {
             if (op.transition_ref) |ref| try put(w, .{ .id = 10, .prop = "" }, ref);
             try w.endItem();
         }
-        return out.finish(a);
+        const lists = try out.finish(a);
+        const seq = m.answers orelse return lists;
+        var last: Writer = .init(a);
+        try put(&last, .{ .id = 8, .prop = "" }, seq);
+        return std.mem.concat(a, u8, &.{ lists, last.list.items });
     }
 
     fn add(self: *Encoder, a: Allocator, out: *Columns, expected: *u32, node: *const types.VNode, depth: u32) EncodeError!void {
@@ -981,7 +985,7 @@ pub const Decoder = struct {
                 var it: Items = .{ .bytes = in.changes };
                 while (try it.next()) |bytes| try ops.append(a, try in.change(bytes));
                 try in.finish();
-                return .{ .patch = .{ .ops = ops.items } };
+                return .{ .patch = .{ .ops = ops.items, .answers = in.answers } };
             },
             .define => {
                 var slot: ?u32 = null;
@@ -1023,6 +1027,7 @@ pub const Decoder = struct {
                 5 => out.children.bytes = field.payload,
                 6 => out.own.bytes = field.payload,
                 7 => out.changes = field.payload,
+                8 => out.answers = try get(u32, .{ .id = 8, .prop = "" }, a, field),
                 else => {},
             }
         }
@@ -1041,6 +1046,7 @@ pub const Decoder = struct {
         children: Numbers = .{},
         own: Items = .{ .bytes = &.{} },
         changes: []const u8 = &.{},
+        answers: ?u32 = null,
         expected: u32 = 0,
 
         fn node(self: *Columns, depth: u32) DecodeError!types.VNode {

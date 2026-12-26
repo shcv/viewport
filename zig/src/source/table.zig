@@ -789,7 +789,7 @@ fn build(t: *Table) !void {
     t.foot = if (t.view[0] > 0 and t.total > t.view[0]) BAR else 0;
     s.window.configure(std.math.lossyCast(u32, o.count), o.row_height, @max(0, t.view[1] - t.foot));
     if (s.show and !s.head) s.window.reveal(std.math.lossyCast(u32, s.row));
-    const part = s.window.visible(1);
+    const part = s.window.visible(1, ui.ahead(body));
     t.first = part.first;
     t.end = part.end;
     body.props.scroll_top = part.scroll_top;

@@ -167,6 +167,9 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
     },
   },
 
+  // ── PATCH: only the message it answers ─────────────────────────────
+  { name: 'patch-answers', message: { type: MessageType.PATCH, ops: [], answers: 0xfffffff0 } },
+
   // ── DEFINE: nested/compound cell value ─────────────────────────────
   {
     name: 'define-compound-cell',

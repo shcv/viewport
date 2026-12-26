@@ -3,7 +3,7 @@
 **Status: proposed.** Built in Zig, and waiting for the owner's decisions.
 
 A component app (`zig/src/source/ui.zig`) runs in one process and its viewer in another. They talk in
-the messages of [protocol.md](./protocol.md). No message type or property was added.
+the messages of [protocol.md](./protocol.md). What was added to it: `answers` in PATCH, and `ahead` in the scroll cell.
 
 | File (under `zig/src/`) | What it does |
 |---|---|
@@ -42,10 +42,32 @@ two preference cells. One user event is one UPDATE, and the app reads it as a wh
 - The app hit-tests the pointer's x and y itself. A press whose target is not what the viewer named
   lands nowhere, so a click on a stale screen cannot press something else.
 - Scrolling reports the position asked for (cell 134). The viewer counts from what it already
-  asked, so turns of the wheel are not lost while answers are on the way.
+  asked, so turns of the wheel are not lost while answers are on the way. See the next section.
 
 Rejected: reviving INPUT (retired); sending `Host.Message` values (not in the protocol); sending only
 what controls mean (the app could not then decide it).
+
+### The viewer scrolls first (built 2026-12-26)
+
+The viewer moves what it holds at once, and the app's answer replaces the guess. Components need no code for it, and rows
+can hold any control. Four parts:
+
+1. **Lists build more than what shows.** `Ui.ahead(node)` says how far, before and after. In process it is nothing. Over a
+   connection it is 256 units each way, or more if the viewer asks. `table` and `list` use it, and so can an app's own.
+2. **The viewer says how much it wants.** The scroll cell has `ahead`: how far beyond the new position, in the direction
+   it goes. That is the speed times the measured round trip, and half as much again. The app gives at most four windows.
+   Only the viewer sees both numbers, so an app needs no knowledge of the connection.
+3. **A PATCH says what it answers.** `answers` is the sequence number of the last viewer message it takes into account.
+   The app must answer ENV and each write of the scroll cell, with an empty PATCH if nothing changed. Otherwise a viewer
+   could not tell "not yet" from "no", for example while a cell being edited holds the table in place. A viewer that has
+   never seen `answers` does not guess.
+4. **A guess goes no further than what is built.** The rest appears when the answer is here.
+
+An area with an `extent` is guessed only up and down. A table builds only the columns that show, and its header is an area
+of its own that has to move with them. An area that holds all its content is guessed both ways.
+
+Rejected: matching the app's position against those asked for (it cannot see a refusal, and rows added by a running log
+look like one); a fixed large margin (three windows of rows in every frame, and still too little for a fast flick).
 
 ### Size and text metrics travel in ENV
 
@@ -73,7 +95,7 @@ properties still cause reinsertion, so the hazard remains for them (see Needs).
 When the viewer reports a field's text, the sender records it as the viewer's value. A PATCH then sets
 the value only when the app's differs, for instance when it refuses a character. The app's echo never
 overwrites newer typing. If the app rewrites text (upper case, a mask) while more is being typed, the
-rewrite can replace those later characters. PATCH cannot say which input it answers.
+rewrite can replace those later characters. `answers` could prevent that, and is not used for it yet.
 
 ### Limits on what arrives
 
@@ -95,8 +117,7 @@ Nothing below was added.
    `Screen.focus` exists and only tests call it. A message with an element ID and whether to select
    all would do. design-decisions.md already lists this as open.
 2. **PATCH cannot unset a property.** A list of property numbers to unset would do.
-3. **No answer is tied to an input.** A PATCH that says which input sequence number it reflects would
-   let a viewer keep newer typing and predict safely.
+3. **Typing does not use `answers` yet.** With it, a viewer could keep newer typing when the app rewrites text.
 4. **Small ones.** A press carries no click count (the click that follows supplies it). Pointer type
    is not carried. There is no cell for a slider adjusted by assistive technology. Pointer position is
    a continuous cell, so rate limiting it could merge a press away. The app sets no limit.
@@ -114,29 +135,31 @@ are medians and include headers.
 
 | Case | n | Up B | Down B | Messages | Remote | Local | Whole tree: down B | Whole tree: remote |
 |---|---|---|---|---|---|---|---|---|
-| idle frame | 2000 | 0 | 0 | 0 | 44 / 67 | 27 / 41 | 2689 | 127 / 156 |
-| keystroke | 2000 | 175 | 47 | 2 | 97 / 115 | 33 / 44 | 2697 | 158 / 211 |
-| hover | 2000 | 100 | 0 | 1 | 46 / 65 | 28 / 40 | 2689 | 129 / 154 |
-| button press | 1000 | 333 | 46 | 3 | 108 / 147 | 47 / 62 | 5338 | 249 / 342 |
-| dialog open | 500 | 336 | 318 | 3 | 135 / 221 | 55 / 84 | 5883 | 271 / 343 |
-| scroll a row | 2000 | 104 | 188 | 2 | 94 / 128 | 37 / 48 | 2859 | 142 / 170 |
-| scroll a page | 1000 | 104 | 1566 | 2 | 161 / 236 | 38 / 56 | 2862 | 144 / 184 |
-| sort 100,000 rows | 100 | 298 | 1758 | 3 | 1363 / 1375 | 1215 / 1222 | 5731 | 1431 / 1687 |
-| first frame | 500 | 0 | 4482 | 12 | 161 / 170 | 59 / 64 | 4482 | 162 / 178 |
+| idle frame | 2000 | 0 | 0 | 0 | 55 / 98 | 27 / 50 | 3381 | 168 / 179 |
+| keystroke | 2000 | 175 | 52 | 2 | 128 / 163 | 33 / 41 | 3389 | 208 / 220 |
+| hover | 2000 | 100 | 0 | 1 | 56 / 59 | 28 / 30 | 3381 | 169 / 178 |
+| button press | 1000 | 333 | 51 | 3 | 141 / 145 | 47 / 50 | 6722 | 332 / 358 |
+| dialog open | 500 | 336 | 323 | 3 | 166 / 175 | 55 / 61 | 7267 | 355 / 372 |
+| scroll a row | 2000 | 117 | 193 | 2 | 215 / 225 | 37 / 41 | 4332 | 318 / 330 |
+| scroll a page | 1000 | 117 | 1571 | 2 | 286 / 301 | 40 / 44 | 4334 | 326 / 337 |
+| sort 100,000 rows | 100 | 298 | 2648 | 3 | 1442 / 1462 | 1219 / 1235 | 7179 | 1520 / 1534 |
+| first frame | 500 | 0 | 5174 | 12 | 208 / 220 | 60 / 63 | 5174 | 210 / 308 |
 
 Messages count both ways. By stage, medians:
 
 | Case | Viewer input | App build | Diff | Encode | Decode | Apply | Layout | Draw list |
 |---|---|---|---|---|---|---|---|---|
-| idle frame | 0 | 13 | 16 | 0 | 0 | 0 | 0 | 14 |
-| keystroke | 12 | 19 | 17 | 1 | 1 | 12 | 22 | 15 |
-| button press | 3 | 32 | 33 | 1 | 1 | 13 | 11 | 15 |
-| scroll a page | 1 | 23 | 40 | 8 | 29 | 30 | 13 | 17 |
-| sort 100,000 rows | 3 | 1196 | 60 | 9 | 31 | 32 | 13 | 19 |
+| idle frame | 0 | 18 | 22 | 0 | 0 | 0 | 0 | 14 |
+| keystroke | 16 | 25 | 23 | 1 | 1 | 17 | 30 | 15 |
+| button press | 3 | 42 | 47 | 1 | 1 | 17 | 15 | 15 |
+| scroll a page | 40 | 38 | 54 | 8 | 29 | 39 | 61 | 17 |
+| sort 100,000 rows | 3 | 1213 | 86 | 13 | 45 | 44 | 19 | 19 |
 
+- The spare rows cost 10 to 30 microseconds a frame, and 700 bytes once. Guessing lays the tree out up to three more
+  times for each turn of the wheel, about 20 microseconds each: "remote" for a scrolled row was 94 before. What the
+  user waits for is only the first 40.
 - Against the whole tree, patches take 15 to over 100 times fewer bytes for typing, pressing,
-  opening a dialog and scrolling a row, 3 times fewer for sorting, and under 2 times fewer for
-  scrolling a page.
+  opening a dialog and scrolling a row, and about 3 times fewer for sorting and scrolling a page.
 - Sorting is the app's `std.mem.sort` of 100,000 rows, and costs the same in process.
 - Diff costs about as much as building, around 160 ns an element: it copies every property each frame
   and compares them. Keeping copies between frames would remove most of it, at the cost of ownership
@@ -144,8 +167,7 @@ Messages count both ways. By stage, medians:
 - Apply includes copying the whole tree out of the message after each patch, which keeps memory
   bounded.
 
-In the two-process demo (ReleaseSafe, real socket) each scripted step, of one to six events, took
-0.14 to 0.9 ms, and 7.5 ms for two sorts.
+In the two-process demo, all steps pass over a real socket.
 
 ## A slow connection
 
@@ -156,34 +178,29 @@ every 16 ms.
 |---|---|---|---|
 | Typed text, caret, hover look, press look | at once | at once | at once |
 | What the app makes of it (text elsewhere, a count, a tooltip) | 20 ms | 50 ms | 100 ms |
-| Scrolling: furthest behind the wheel | 32 units (1 row) | 96 (3 rows) | 192 (6 rows) |
 
-Nothing typed or scrolled was lost. Scrolling is the one thing a user would notice.
+Scrolling, in frames of 16 ms that show less than the user asked for, and the furthest behind in units (a row is 32):
 
-## Proposed: the viewer acts first on scrolling
+| Round trip | 20 ms | 50 ms | 100 ms | From the app |
+|---|---|---|---|---|
+| Wheel, 2000 units a second, before this was built | 60 of 60, 32 | 60 of 60, 96 | 60 of 60, 192 | |
+| Wheel, the same | none | none | none | 11 kB |
+| Flick from 6000 units a second, slowing down | none | 5 of 90, 99 | 8 of 90, 322 | 12 kB |
+| Flick from 12,000 units a second | 6 of 90, 100 | 6 of 90, 438 | 9 of 90, 884 | 20 kB |
+| The same without `ahead` in the scroll cell | 6 of 90, 100 | 21 of 90, 438 | 34 of 90, 884 | 20 kB |
 
-app-framework.md §4 foresees this. Text editing, hover and press are already local. Not built.
+Nothing typed or scrolled was lost. A fast flick from rest runs out of rows until the first answer is here. Simulated, so
+no lost packets or uneven delays. Not tried with a real network or by hand.
 
-1. The viewer moves what is already built at once, by the wheel's distance, limited to the rows it
-   holds, and then asks the app as now. The app's PATCH replaces the guess. `Screen` already keeps
-   what it asked, which is what reconciliation needs.
-2. The table builds only one row beyond what shows (`window.visible(1)`), so this alone hides one
-   row of lag. The overscan has to grow with the round trip, or with the scrolling speed. Six rows
-   each way would cover 100 ms at the speed measured. A row is about 120 bytes.
-3. Headers and frozen columns are separate areas tied to the body by the app. They would have to move
-   together, so the viewer needs to be told which areas are tied, or move only the body and accept
-   a late header.
+## Next: a proxy, then predictions
 
-Areas that hold all their content (no `extent`) need none of this: the viewer could scroll them
-itself and only report.
-
-Anything a control decides (a checkbox's mark, a tab switch, a menu opening) should wait for the app.
+The layers are in design-decisions.md, *Latency compensation*. Anything a control decides (a checkbox's mark, a tab, a menu
+opening) still waits for the app.
 
 ## Open questions
 
 - Should the focus message (need 1) and unsetting (need 2) be added? Both are small, and both change
   what works today.
-- Should the input that a PATCH answers be on the wire (need 3)?
 - How is a platform font named so both sides measure with it?
 - `viewer/viewer.zig`, the other wire viewer, does not arrange layers or placed elements, and keeps
   every decoded message for its lifetime. Should it become `Screen` with a window?

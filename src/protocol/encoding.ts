@@ -555,6 +555,7 @@ export class CanonicalBackend implements ProtocolBackend {
       }
       const out = messages.encode('Elements', {
         looks: some(looks), ids: some(ids), types: some(types), shown: some(shown), children: some(children), own: some(own), changes: some(changes),
+        answers: message.type === MessageType.PATCH ? message.answers : undefined,
       });
       this.sent = sent;
       return out;
@@ -623,6 +624,7 @@ export class CanonicalBackend implements ProtocolBackend {
         return op;
       });
       message = { type: MessageType.PATCH, ops };
+      if (update.answers !== undefined) message.answers = update.answers as number;
     }
     if (next !== ids.length) throw new Error('elements without a place');
     this.needsTree = false;

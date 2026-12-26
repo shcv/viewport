@@ -106,7 +106,7 @@ const Script = struct {
     }
 
     fn local(self: *Script, event: ui_mod.Event) !void {
-        try self.direct.begin(.{ .width = self.width, .height = self.height }, event);
+        try self.direct.begin(.{ .width = self.width, .height = self.height, .ahead = remote.AHEAD }, event);
         while (try self.direct.next()) |ui| App.build(&self.here, ui);
         _ = try self.direct.finish();
     }
@@ -375,6 +375,135 @@ test "scrolling while answers are on their way loses nothing" {
 }
 
 /// A field whose app takes only digits.
+/// Where the viewer shows the only scroll area that goes down, and where the
+/// app last said it was.
+fn place(screen: *Screen) [2]f32 {
+    var out: [2]f32 = .{ 0, 0 };
+    for ([_]*const types.RenderTree{ &screen.frame.?.tree, &screen.tree }, &out) |tree, *y| {
+        var it = tree.node_index.valueIterator();
+        while (it.next()) |node| if (node.*.node_type == .scroll) {
+            y.* = @max(y.*, remote.offsets(node.*)[1]);
+        };
+    }
+    return out;
+}
+
+test "the viewer scrolls before the app answers, as far as there are rows" {
+    var app = try App.init(t.allocator, 1000);
+    defer app.deinit(t.allocator);
+    const link = try Link.create(&app, App.build);
+    defer link.destroy();
+    const screen = &link.screen;
+    const row = semantics.find((try screen.snapshot()).nodes, .gridcell, "Part 2").?.bounds;
+    _ = try screen.input(.{ .input = .{ .kind = .pointer_move, .x = row.x + 9, .y = row.y + 9 } });
+    try link.answer();
+
+    // Every part of a movement shows at once, and is right under the pointer.
+    for (1..5) |i| {
+        try screen.scroll(0, 10);
+        try t.expectEqual([2]f32{ @floatFromInt(10 * i), 0 }, place(screen));
+    }
+    try t.expectEqual(row.y - 40, semantics.find((try screen.snapshot()).nodes, .gridcell, "Part 2").?.bounds.y);
+    // Beyond what the app has built it waits, with the last row at the bottom.
+    try screen.scroll(0, 5000);
+    const edge = place(screen);
+    try t.expect(edge[0] >= remote.AHEAD and edge[0] < remote.AHEAD + 64 and edge[1] == 0);
+    var it = screen.frame.?.tree.node_index.valueIterator();
+    while (it.next()) |node| if (node.*.props.role == .rowgroup) {
+        const last = node.*.children.getLast().computed_layout.?;
+        const body = node.*.computed_layout.?;
+        try t.expectEqual(body.y + body.height, last.y + last.height);
+    };
+    // One message has all of it, and the answer is where it was going.
+    try link.answer();
+    try t.expectEqual([2]f32{ 5040, 5040 }, place(screen));
+    // Back up, and past the start.
+    try screen.scroll(0, -100);
+    try t.expectEqual([2]f32{ 4940, 5040 }, place(screen));
+    try link.answer();
+    try screen.scroll(0, -9000);
+    try link.answer();
+    try t.expectEqual([2]f32{ 0, 0 }, place(screen));
+}
+
+/// A list that does not move while it is locked, and counts what it is asked.
+const Locked = struct {
+    locked: bool = false,
+    offset: f64 = 0,
+    frames: u32 = 0,
+
+    fn build(ctx: *anyopaque, ui: *ui_mod.Ui) void {
+        const self: *Locked = @ptrCast(@alignCast(ctx));
+        self.frames += 1;
+        const node = ui.begin("list", .scroll, .{ .height = .{ .number = 100 } });
+        for (0..20) |i| ui.add(i, .box, .{ .height = .{ .number = 32 } }).props.name = "row";
+        ui.end();
+        var to = self.offset;
+        if (ui.scrolled(node, &to, 540) and !self.locked) self.offset = to;
+        node.props.scroll_top = @floatCast(self.offset);
+    }
+};
+
+test "a guess gives way to the app, also when the app stays where it was" {
+    var app: Locked = .{ .locked = true };
+    const link = try Link.create(&app, Locked.build);
+    defer link.destroy();
+    const screen = &link.screen;
+    _ = try screen.input(.{ .input = .{ .kind = .pointer_move, .x = 20, .y = 20 } });
+    try link.answer();
+    try screen.scroll(0, 50);
+    try t.expectEqual([2]f32{ 50, 0 }, place(screen));
+    // Something else changes first. That is no answer to this.
+    try link.session.step(.none, null);
+    try link.deliver();
+    try t.expectEqual([2]f32{ 50, 0 }, place(screen));
+    try link.answer();
+    try t.expectEqual([2]f32{ 0, 0 }, place(screen));
+    // The next movement counts from there.
+    app.locked = false;
+    try screen.scroll(0, 30);
+    try link.answer();
+    try t.expectEqual([2]f32{ 30, 30 }, place(screen));
+
+    // An app that does not say what it answers is not guessed about.
+    screen.answers = false;
+    try screen.scroll(0, 30);
+    try t.expectEqual([2]f32{ 30, 30 }, place(screen));
+}
+
+test "a viewer far away asks for more rows, in the direction it goes" {
+    var app = try App.init(t.allocator, 1000);
+    defer app.deinit(t.allocator);
+    const link = try Link.create(&app, App.build);
+    defer link.destroy();
+    const screen = &link.screen;
+    screen.now = 0;
+    _ = try screen.input(.{ .input = .{ .kind = .pointer_move, .x = 100, .y = 400 } });
+    try screen.environment(&link.viewer_bytes);
+    screen.now = 200;
+    try link.answer();
+    try t.expectEqual(@as(f64, 200), screen.round_trip);
+    for (0..40) |_| {
+        screen.now.? += 16;
+        try screen.scroll(0, 64);
+        try link.answer();
+    }
+    // Four units per millisecond, for 200 ms and half as much again, less what
+    // the quick answers since have taken off the round trip.
+    screen.round_trip = 200;
+    screen.now.? += 16;
+    try screen.scroll(0, 64);
+    try link.answer();
+    const reach = link.host.reach.ahead;
+    try t.expectEqual(@as(f32, 0), reach[0]);
+    try t.expect(reach[1] > 1100 and reach[1] <= 1201);
+    // No more than some windows, whatever a viewer says.
+    screen.round_trip = 1e12;
+    try screen.scroll(0, -64);
+    try link.answer();
+    try t.expectEqual([2]f32{ 2400, 0 }, link.host.reach.ahead);
+}
+
 const Digits = struct {
     text: [16]u8 = undefined,
     len: usize = 0,

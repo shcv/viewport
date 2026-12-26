@@ -324,11 +324,14 @@ const Slow = struct {
     down: Line = .{},
     now: f64 = 0,
     delay: f64,
+    /// Bytes from the app.
+    received: usize = 0,
 
     fn tick(self: *Slow, ms: f64) !void {
         const end = self.now + ms;
         while (self.now < end) {
             self.now += 1;
+            self.b.screen.now = self.now;
             const gpa = self.b.gpa;
             while (self.up.arrived(self.now)) |bytes| {
                 defer gpa.free(bytes);
@@ -337,6 +340,7 @@ const Slow = struct {
                     try self.b.session.receive(f.header, f.payload);
                     left = left[wire.HEADER_SIZE + f.payload.len ..];
                 }
+                self.received += self.b.session.out.items.len;
                 try self.down.send(gpa, self.now, self.delay, &self.b.session.out);
             }
             while (self.down.arrived(self.now)) |bytes| {
@@ -378,13 +382,62 @@ const Slow = struct {
 
     fn top(self: *Slow) f32 {
         var out: f32 = 0;
-        var it = self.b.screen.tree.node_index.valueIterator();
+        var it = self.b.screen.frame.?.tree.node_index.valueIterator();
         while (it.next()) |n| if (n.*.node_type == .scroll) {
             out = @max(out, viewport.remote.offsets(n.*)[1]);
         };
         return out;
     }
 };
+
+/// How far a movement goes in each of its frames of 16 ms.
+const Movement = struct { name: []const u8, frames: usize, by: *const fn (i: usize) f32 };
+
+const movements = [_]Movement{
+    .{ .name = "wheel, 2000 units/s", .frames = 60, .by = struct {
+        fn by(_: usize) f32 {
+            return 32;
+        }
+    }.by },
+    .{ .name = "wheel, back", .frames = 60, .by = struct {
+        fn by(_: usize) f32 {
+            return -32;
+        }
+    }.by },
+    .{ .name = "flick, 6000 units/s, slowing", .frames = 90, .by = struct {
+        fn by(i: usize) f32 {
+            return @round(96 * std.math.pow(f32, 0.95, @floatFromInt(i)));
+        }
+    }.by },
+    .{ .name = "flick, 12000 units/s, slowing", .frames = 90, .by = struct {
+        fn by(i: usize) f32 {
+            return @round(192 * std.math.pow(f32, 0.95, @floatFromInt(i)));
+        }
+    }.by },
+};
+
+fn scrolling(slow: *Slow, m: Movement) !void {
+    const b = slow.b;
+    var wanted = slow.top();
+    var behind: f32 = 0;
+    var late: usize = 0;
+    const before = slow.received;
+    for (0..m.frames) |i| {
+        const by = m.by(i);
+        wanted = @max(0, wanted + by);
+        try b.screen.scroll(0, by);
+        try slow.send();
+        // What is drawn for this frame.
+        const gap = @abs(wanted - slow.top());
+        behind = @max(behind, gap);
+        if (gap > 0) late += 1;
+        try slow.tick(16);
+    }
+    try slow.tick(2 * slow.delay + 50);
+    if (slow.top() != wanted) return error.LostScroll;
+    std.debug.print("    {s:<30} {d:>2} of {d} frames behind, at most {d:>4} units; {d:>6} B from the app\n", .{ m.name, late, m.frames, behind, slow.received - before });
+    try slow.tick(1000);
+}
 
 fn latency(gpa: Gpa) !void {
     std.debug.print("\n== A slow connection (simulated, processing not counted) ==\n", .{});
@@ -396,6 +449,12 @@ fn latency(gpa: Gpa) !void {
             slow.up.queue.deinit(gpa);
             slow.down.queue.deinit(gpa);
         }
+
+        // A viewer says how large it is, which also shows how far away the app is.
+        b.screen.now = 0;
+        try b.screen.environment(&b.up);
+        try slow.send();
+        try slow.tick(rtt + 10);
 
         // Typing, thirty letters a second: faster than the longer round trips.
         try slow.input(.{ .input = .{ .kind = .pointer_down, .x = 100, .y = 88, .buttons = 1 } });
@@ -430,27 +489,11 @@ fn latency(gpa: Gpa) !void {
         try slow.input(.{ .input = .{ .kind = .pointer_up, .x = add[0], .y = add[1] } });
         const counted = try slow.until("Count: 1");
 
-        // The wheel, sixty times a second, a row at a time.
         try slow.input(.{ .input = .{ .kind = .pointer_move, .x = 100, .y = 400 } });
         try slow.tick(200);
-        var behind: f32 = 0;
-        var frames: usize = 0;
-        var late: usize = 0;
-        for (1..61) |i| {
-            try b.screen.scroll(0, 32);
-            try slow.send();
-            try slow.tick(16);
-            const wanted: f32 = @floatFromInt(32 * i);
-            const gap = wanted - slow.top();
-            behind = @max(behind, gap);
-            frames += 1;
-            if (gap > 0) late += 1;
-        }
-        try slow.tick(rtt + 50);
-        if (slow.top() != 60 * 32) return error.LostScroll;
-
-        std.debug.print("round trip {d:>3} ms: typed text 0 ms, what the app says about it {d} ms after the last key; hover look {s}, tooltip {d} ms; press look {s}, its result {d} ms; scrolling: {d} of {d} frames behind, at most {d} units, nothing lost\n", .{
-            rtt, echo, if (hover and focused) "0 ms" else "none", tip, if (pressed) "0 ms" else "none", counted, late, frames, behind,
+        std.debug.print("round trip {d:>3} ms: typed text 0 ms, what the app says about it {d} ms after the last key; hover look {s}, tooltip {d} ms; press look {s}, its result {d} ms\n", .{
+            rtt, echo, if (hover and focused) "0 ms" else "none", tip, if (pressed) "0 ms" else "none", counted,
         });
+        for (movements) |m| try scrolling(&slow, m);
     }
 }

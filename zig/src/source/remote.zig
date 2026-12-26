@@ -23,6 +23,12 @@ const Element = types.RenderNode;
 /// look in every frame would grow them for ever, so start over at this many.
 const MAX_LOOKS = 2048;
 
+/// How far beyond what shows an app builds long lists for a viewer elsewhere,
+/// unless it says otherwise. The viewer asks for more when it needs it.
+pub const AHEAD = 256;
+/// The most that it can ask for, in windows.
+const MAX_AHEAD = 4;
+
 /// An element as the viewer has it.
 const Node = struct {
     /// Its ID on the wire. That of a keyed element is the app's own.
@@ -53,6 +59,10 @@ pub const Sender = struct {
     seq: u64 = 0,
     /// Send everything every time, to compare against (profiling only).
     whole: bool = false,
+    /// The last message from the viewer (`PatchMessage.answers`), and the one
+    /// that was last named in a patch.
+    heard: ?u32 = null,
+    answered: ?u32 = null,
     /// What the last `frame` did.
     ops: usize = 0,
     sent_tree: bool = false,
@@ -74,6 +84,8 @@ pub const Sender = struct {
     /// A new connection: the other side has nothing.
     pub fn reset(self: *Sender) void {
         self.root = null;
+        self.heard = null;
+        self.answered = null;
         self.by_wire.clearRetainingCapacity();
         self.by_app.clearRetainingCapacity();
         self.encoder.deinit();
@@ -128,7 +140,7 @@ pub const Sender = struct {
             try removals(m, root, &ops);
             try updates(m, root, &ops);
             self.ops = ops.items.len;
-            if (ops.items.len > 0) msg = .{ .patch = .{ .ops = ops.items } };
+            if (ops.items.len > 0) msg = .{ .patch = .{ .ops = ops.items, .answers = self.answers() } };
         }
         const compared = timer.read();
         self.diff_ns += compared;
@@ -140,6 +152,17 @@ pub const Sender = struct {
         self.by_wire.clearRetainingCapacity();
         self.by_app.clearRetainingCapacity();
         try index(self, root);
+    }
+
+    fn answers(self: *Sender) ?u32 {
+        if (self.heard == self.answered) return null;
+        self.answered = self.heard;
+        return self.heard;
+    }
+
+    /// Tell the viewer that its last message was dealt with, if no patch has.
+    pub fn answer(self: *Sender, scratch: Allocator, out: *std.ArrayList(u8)) !void {
+        if (self.answers()) |seq| try self.write(scratch, .{ .patch = .{ .ops = &.{}, .answers = seq } }, out);
     }
 
     /// Append any message with a header of this connection.
@@ -434,7 +457,9 @@ pub const Session = struct {
     build_ns: u64 = 0,
 
     pub fn init(gpa: Allocator, host: *Host, view: ui_mod.View, ctx: *anyopaque, build: *const fn (*anyopaque, *ui_mod.Ui) void) Session {
-        return .{ .gpa = gpa, .host = host, .view = view, .ctx = ctx, .build = build, .sender = .init(gpa) };
+        var wider = view;
+        wider.ahead = @max(view.ahead, AHEAD);
+        return .{ .gpa = gpa, .host = host, .view = wider, .ctx = ctx, .build = build, .sender = .init(gpa) };
     }
 
     pub fn deinit(self: *Session) void {
@@ -478,18 +503,26 @@ pub const Session = struct {
             .env, .update, .error_msg => {},
             else => return error.Unexpected,
         }
-        switch (try self.decoder.decode(arena.allocator(), header.msg_type, payload)) {
+        const message = try self.decoder.decode(arena.allocator(), header.msg_type, payload);
+        if (header.msg_type != .error_msg) self.sender.heard = @truncate(header.seq);
+        switch (message) {
             .env => |m| {
                 const env = m.env_info;
                 if (env.display_width > 1 << 16 or env.display_height > 1 << 16) return error.BadValue;
                 self.view.width = @floatFromInt(env.display_width);
                 self.view.height = @floatFromInt(env.display_height);
                 try self.step(.none, null);
+                try self.sender.answer(arena.allocator(), &self.out);
             },
             // One user event writes a few cells. Each may rebuild the frame.
             .update => |m| {
                 if (m.updates.len > MAX_WRITES) return error.TooLarge;
                 try self.apply(m.updates);
+                // The viewer has moved already, and must hear if the app has not.
+                for (m.updates) |u| if (u.slot == cells.scroll) {
+                    try self.sender.answer(arena.allocator(), &self.out);
+                    break;
+                };
             },
             .error_msg => |e| std.log.warn("viewer: {s}: {s}", .{ e.code, e.message }),
             else => return error.Unexpected,
@@ -517,7 +550,7 @@ pub const Session = struct {
                 else => {},
             }
         }
-        for (list) |u| {
+        for (list, 1..) |u, next| {
             const v = u.value.raw;
             switch (u.slot) {
                 cells.pointer => try self.pointed(v, clicks),
@@ -540,7 +573,13 @@ pub const Session = struct {
                     const target = self.targetOf(v);
                     try self.input(.{ .kind = if (target != null) .focus else .blur, .target = target }, null);
                 },
-                cells.scroll => try self.scrolled(v),
+                cells.scroll => {
+                    // Only the last place asked for counts.
+                    const later = for (list[next..]) |x| {
+                        if (x.slot == cells.scroll and whole(x.value.raw, "target") == whole(v, "target")) break true;
+                    } else false;
+                    if (!later) try self.scrolled(v);
+                },
                 // The app may show something else, so build again.
                 cells.scheme => if (string(v, "value")) |s| {
                     try self.host.viewer.setDark(std.mem.eql(u8, s, "dark"));
@@ -600,10 +639,12 @@ pub const Session = struct {
     fn scrolled(self: *Session, v: RawObject) !void {
         const id = self.targetOf(v) orelse return;
         const f = if (self.host.frame) |*f| f else return;
+        const ahead = std.math.clamp(number(v, "ahead") orelse 0, 0, MAX_AHEAD * self.view.height);
         const node = f.tree.node_index.get(id) orelse return;
         const at = offsets(node);
         const left = number(v, "scrollLeft") orelse return error.BadValue;
         const top = number(v, "scrollTop") orelse return error.BadValue;
+        if (top != at[1]) self.host.reach = .{ .id = id, .ahead = if (top > at[1]) .{ 0, ahead } else .{ ahead, 0 } };
         try self.step(.{ .scroll = .{ left - at[0], top - at[1] } }, null);
     }
 };

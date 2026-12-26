@@ -1292,6 +1292,9 @@ pub const TreeMessage = struct {
 
 pub const PatchMessage = struct {
     ops: []PatchOp,
+    /// The last message from the viewer that this takes into account: the low
+    /// 32 bits of the sequence number in its header.
+    answers: ?u32 = null,
 };
 
 pub const DataMessage = struct {

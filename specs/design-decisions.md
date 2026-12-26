@@ -924,6 +924,20 @@ regions) remain open there.
 
 ### Latency compensation: Application-layer proxy, not protocol/viewer concern
 
+**Amended 2026-12-26: three layers, each on top of the one before.** All of them exchange the same messages, and a viewer
+cannot tell whether they come from the app, a proxy or both.
+
+1. **Data ahead of need.** The viewer holds more than it shows, and moves first. Works for every app without code of its
+   own, with any controls in the rows. Built for scrolling: `remote.md`, *The viewer scrolls first*.
+2. **A proxy near the user**, which makes local-first apps possible: it holds state, answers at once, and goes on when the
+   connection does not. It is a viewer to the app and an app to the viewer, as described below.
+3. **A library for predictions**, on top of both. The app sends likely results in advance, as far as the bandwidth
+   allows, and the proxy decides whether one still fits, and adjusts it before it shows.
+
+Predictions therefore need no logic in the viewer, which keeps the reasons below intact. A guess is always replaced by the
+answer, which `answers` in PATCH identifies (protocol.md §4.4). Nothing that cannot be undone is shown as done before the
+app says so. Layers 2 and 3 are not built.
+
 **Decision:** Latency compensation beyond what the viewer handles natively (text editing,
 scrolling, hover) is handled by an application-layer proxy pattern.
 
@@ -1234,10 +1248,23 @@ unspecified.
 
 ### App-layer proxy surface
 
+**Several sources in one view (raised 2026-12-26, speculative).** If a proxy consumes and produces the same messages, it can
+also combine several remote apps and local modules. Three cases, from easy to hard:
+
+- *Side by side:* each source owns a part of the tree. The proxy renumbers elements, slots and looks, and sends input to
+  the owner of its target. A source can change nothing outside its part.
+- *Joined:* one table with columns from different sources. This needs records with keys. DATA rows have none today.
+- *Actions that involve several sources.* This is where interaction-oriented programming (BSPL) could help: say who
+  decides which fact, under which key, instead of in which order messages arrive.
+
+The rule to try for all three is BSPL's: every fact has one source. Merging then never has to choose between two values. UI
+state changes, unlike a BSPL parameter, so a fact would be keyed by its version too, and a guess is a different fact from the
+answer. Open: whether that covers what real apps need, and what the user sees when one source is gone.
+
 The proxy-advertisement field (architecture §6.3) is undefined and currently described
 on the wrong message (`ENV` is viewer→app; a proxy URL is app-advertised). The
 predicted-vs-authoritative reconciliation also collides with per-node seq versioning
-and needs its own lane.
+and needs its own lane. Partly settled 2026-12-26: `answers` in PATCH says when a prediction is over.
 
 ### Viewer resource limits & trust boundary
 

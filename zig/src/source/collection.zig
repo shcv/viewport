@@ -45,14 +45,19 @@ pub const Window = struct {
         return @intFromFloat(@min(@as(f64, @floatFromInt(self.count)), position));
     }
 
-    /// Build [first, end) with the given number of spare rows on either
-    /// side. Set the surrounding scroll node's scroll_top to the result.
-    pub fn visible(self: Window, spare: u32) Slice {
+    /// Build [first, end), which has at least `spare` rows more on either
+    /// side, and enough for the distances before and after of `Ui.ahead`. Set
+    /// the surrounding scroll node's scroll_top to the result.
+    pub fn visible(self: Window, spare: u32, ahead: [2]f32) Slice {
         const at = self.index(@floor(self.offset / self.pitch));
         if (self.height <= 0) return .{ .first = at, .end = at, .scroll_top = 0 };
-        const first = at -| spare;
+        const first = at -| @max(spare, self.rows(ahead[0]));
         const end = self.index(@ceil((self.offset + self.height) / self.pitch));
-        return .{ .first = first, .end = @min(self.count, end +| spare), .scroll_top = @floatCast(self.offset - self.y(first)) };
+        return .{ .first = first, .end = @min(self.count, end +| @max(spare, self.rows(ahead[1]))), .scroll_top = @floatCast(self.offset - self.y(first)) };
+    }
+
+    fn rows(self: Window, distance: f32) u32 {
+        return @intFromFloat(@ceil(std.math.clamp(distance, 0, 1e6) / self.pitch));
     }
 
     pub fn reveal(self: *Window, row: u32) void {
@@ -126,7 +131,7 @@ test "virtualization keeps fractional offsets and small frame sizes in large lis
     var w = Window{};
     w.configure(1_000_000_000, 27.5, 200);
     w.scroll(27_499_999_312.75);
-    const slice = w.visible(2);
+    const slice = w.visible(2, .{ 0, 0 });
     try std.testing.expectEqual(999_999_973, slice.first);
     try std.testing.expectEqual(12, slice.end - slice.first);
     try std.testing.expectEqual(55.25, slice.scroll_top);
@@ -138,10 +143,21 @@ test "virtualization keeps fractional offsets and small frame sizes in large lis
     try std.testing.expectEqual(0, w.offset);
     w.configure(3, 32, 200);
     try std.testing.expectEqual(0, w.offset);
-    try std.testing.expectEqual(3, w.visible(8).end);
+    try std.testing.expectEqual(3, w.visible(8, .{ 0, 0 }).end);
     w.configure(0, 0, 0);
     w.reveal(0);
-    try std.testing.expectEqual(0, w.visible(2).end);
+    try std.testing.expectEqual(0, w.visible(2, .{ 0, 0 }).end);
+}
+
+test "rows are built as far ahead as asked, in either direction" {
+    var w = Window{};
+    w.configure(1000, 10, 100);
+    w.scroll(500);
+    try std.testing.expectEqual(Window.Slice{ .first = 49, .end = 72, .scroll_top = 10 }, w.visible(1, .{ 5, 111 }));
+    w.scroll(-480);
+    try std.testing.expectEqual(Window.Slice{ .first = 0, .end = 13, .scroll_top = 20 }, w.visible(1, .{ 300, 0 }));
+    w.scroll(1e9);
+    try std.testing.expectEqual(1000, w.visible(1, .{ 0, std.math.floatMax(f32) }).end);
 }
 
 test "outline retains child expansion across ancestor toggles" {

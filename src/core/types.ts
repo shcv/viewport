@@ -489,6 +489,8 @@ export interface PatchOp {
 export interface PatchMessage {
   type: MessageType.PATCH;
   ops: PatchOp[];
+  /** The last viewer message taken into account: the low 32 bits of its header's sequence number. */
+  answers?: number;
 }
 
 export interface DataMessage {
