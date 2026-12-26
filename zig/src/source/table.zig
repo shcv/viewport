@@ -23,12 +23,10 @@
 //!     if (did.pick) |p| app.selected = walls[order[p.first]].id;
 const std = @import("std");
 const types = @import("../core/types.zig");
-const looks = @import("controls.zig");
 const ui_mod = @import("ui.zig");
 const widgets = @import("widgets.zig");
 const interaction = @import("../viewer/interaction.zig");
 const Window = @import("collection.zig").Window;
-const Token = @import("../core/slots.zig").TokenSlot;
 const Ui = ui_mod.Ui;
 const Node = ui_mod.Node;
 const Mod = types.Modifiers;
@@ -44,10 +42,6 @@ const BAR = 10;
 const WIDEST = 480;
 /// The longest text that can be edited in a cell.
 const MAX_TEXT = 1024;
-
-fn tint(comptime style: looks.Style) types.ColorRef {
-    return comptime (looks.Controls{ .arena = undefined }).color(style);
-}
 
 pub const Column = struct {
     title: []const u8,
@@ -194,6 +188,7 @@ pub const Table = struct {
     pub fn row(t: *Table, key: u64, index: usize, selected: bool) *Node {
         const node = t.ui.begin(key, .box, .{ .role = .row, .interactive = .clickable, .tab_index = -1, .flags = .{ .preserve_focus = true } });
         node.look = t.row_look;
+        if (t.ui.style.finish) |finish| finish(t.ui, node, .table_row);
         node.props.states = states(.{ .selected = selected });
         t.ui.extra(node).collection = .{ .row = std.math.lossyCast(u32, index + 2) };
         t.at = .{ .row = index, .key = key };
@@ -594,7 +589,8 @@ pub const Table = struct {
         const ui = t.ui;
         const s = t.s;
         // A scroll area only to cut it off. It moves with the rows.
-        const clip = ui.begin("header", .scroll, .{ .border = .{ .width = .{ .sides = .{ 0, 0, 1, 0 } }, .color = .token(Token.border) }, .background = .token(Token.surface_raised) });
+        const clip = ui.begin("header", .scroll, .{});
+        ui.dress(clip, .table_header);
         t.clip = clip;
         ui.look(clip).height = .{ .number = t.o.row_height + 1 };
         clip.props.scroll_left = @floatCast(s.x - t.starts[t.shown[0]]);
@@ -605,7 +601,8 @@ pub const Table = struct {
         ui.extra(line).collection = .{ .row = 1 };
         for (t.shown) |c| {
             const column = t.o.columns[c];
-            const node = ui.begin(c, .box, .{ .direction = .row, .@"align" = .center, .role = .columnheader, .tab_index = -1, .interactive = .clickable, .flags = .{ .preserve_focus = true }, .background = tint(.item) });
+            const node = ui.begin(c, .box, .{ .role = .columnheader, .tab_index = -1, .interactive = .clickable, .flags = .{ .preserve_focus = true } });
+            ui.dress(node, .table_title);
             const look = ui.look(node);
             look.width = .{ .number = t.widths[c] };
             look.height = .{ .number = t.o.row_height };
@@ -619,8 +616,9 @@ pub const Table = struct {
                 t.mark(node);
             }
             if (column.end) if (by) |b| arrow(ui, b.down, .{ 0, 6, 0, 0 });
-            const title = ui.add(null, .text, .{ .weight = .semibold, .color = .token(Token.text_secondary), .text_overflow = .ellipsis, .flex = 1 });
+            const title = ui.add(null, .text, .{});
             title.props.content = column.title;
+            ui.dress(title, .table_heading);
             if (column.end) ui.look(title).text_align = .right;
             if (!column.end) if (by) |b| arrow(ui, b.down, .{ 0, 4, 0, 6 });
             // Pressing it is not a click on the title.
@@ -628,7 +626,7 @@ pub const Table = struct {
             grip.props.name = std.fmt.allocPrint(ui.arena, "Width of {s}", .{column.title}) catch "Width";
             ui.look(grip).height = .{ .number = t.o.row_height };
             grip.props.value = std.fmt.allocPrint(ui.arena, "{d:.0}", .{t.widths[c]}) catch "";
-            _ = ui.add(null, .box, .{ .width = .{ .number = 1 }, .height = .{ .number = 16 }, .background = .token(Token.border) });
+            ui.dress(ui.add(null, .box, .{}), .table_line);
             ui.end();
             ui.end();
             if (ui.dragged(grip)) |by_| {
@@ -665,7 +663,9 @@ fn arrow(ui: *Ui, down: bool, comptime around: [4]f32) void {
     defer ui.end();
     var path = ui.outline();
     if (down) path.polygon(&.{ .{ 0, 0 }, .{ 8, 0 }, .{ 4, 5 } }) else path.polygon(&.{ .{ 0, 5 }, .{ 8, 5 }, .{ 4, 0 } });
-    ui.shape(ui.add(null, .box, .{ .width = .{ .number = 8 }, .height = .{ .number = 5 }, .background = .token(Token.text_secondary) }), &path, .{ 8, 5 });
+    const node = ui.add(null, .box, .{});
+    ui.shape(node, &path, .{ 8, 5 });
+    ui.dress(node, .table_arrow);
 }
 
 fn holds(node: *const Node, id: ?u32) bool {
@@ -805,16 +805,27 @@ fn build(t: *Table) !void {
     ui.extra(body).extent = .{ .width = t.total, .height = s.window.pitch * @as(f32, @floatFromInt(o.count)) + t.foot, .x = starts[t.shown[0]], .y = @floatCast(s.window.y(part.first)) };
 
     const row_look = try a.create(types.Look);
-    row_look.* = .{ .direction = .row, .@"align" = .center, .gap = 2 * PAD, .padding = .{ .sides = .{ 0, PAD, 0, PAD } }, .width = .{ .number = t.total }, .height = .{ .number = s.window.pitch }, .background = tint(.item), .cursor = .default };
+    row_look.* = ui.style.get(.table_row).*;
+    row_look.gap = 2 * PAD;
+    row_look.padding = .{ .sides = .{ 0, PAD, 0, PAD } };
+    row_look.width = .{ .number = t.total };
+    row_look.height = .{ .number = s.window.pitch };
     t.row_look = row_look;
     t.looks = try a.alloc(types.Look, n);
     t.extras = try a.alloc(types.Extra, n);
     for (t.shown) |i| {
-        t.looks[i] = .{ .direction = .row, .@"align" = .center, .width = .{ .number = widths[i] - 2 * PAD }, .color = tint(.item_text), .text_overflow = .ellipsis, .text_align = if (o.columns[i].end) .right else null, .justify = if (o.columns[i].end) .end else null };
+        const look = &t.looks[i];
+        look.* = ui.style.get(.table_cell).*;
+        look.width = .{ .number = widths[i] - 2 * PAD };
+        if (o.columns[i].end) {
+            look.text_align = .right;
+            look.justify = .end;
+        }
         t.extras[i] = .{ .collection = .{ .column = t.position(i) } };
     }
     if (o.count == 0 and o.empty.len > 0) {
-        const note = ui.add(null, .text, .{ .color = .token(Token.text_secondary), .padding = .{ .uniform = 16 } });
+        const note = ui.add(null, .text, .{});
         note.props.content = o.empty;
+        ui.dress(note, .table_empty);
     }
 }

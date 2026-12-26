@@ -132,7 +132,9 @@ pub const Gallery = struct {
     }
 
     pub fn build(g: *Gallery, ui: *Ui) void {
+        if (g.neon) ui.style = &neon.style;
         const app = ui.begin("app", .box, .{ .direction = .column, .flex = 1, .background = .token(Token.surface) });
+        if (g.neon) neon.grid(ui, app);
         g.header(ui);
         const page = ui.begin(pages[g.page], .box, .{ .direction = .column, .flex = 1, .padding = .{ .uniform = 16 } });
         page.props.name = pages[g.page];
@@ -153,7 +155,6 @@ pub const Gallery = struct {
         if (g.shortcuts) g.shortcutsDialog(ui);
         if (g.deleting) g.confirmDelete(ui);
         g.files(ui);
-        if (g.neon) neon.apply(ui, app);
     }
 
     fn header(g: *Gallery, ui: *Ui) void {
@@ -234,12 +235,9 @@ pub const Gallery = struct {
         {
             _ = line(ui, "values");
             defer ui.end();
-            if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = g.kind })) |i| g.kind = i;
-            ui.look(ui.last()).width = .{ .number = 130 };
-            if (w.number(ui, "count", .{ .name = "Count", .value = g.count, .min = 0, .max = 20 })) |v| g.count = v;
-            ui.look(ui.last()).width = .{ .number = 150 };
-            if (w.slider(ui, "volume", .{ .name = "Volume", .value = g.volume, .label = print(ui, "{d:.0}%", .{g.volume}) })) |v| g.volume = v;
-            ui.look(ui.last()).width = .{ .number = 160 };
+            if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = g.kind, .size = .{ .width = 130 } })) |i| g.kind = i;
+            if (w.number(ui, "count", .{ .name = "Count", .value = g.count, .min = 0, .max = 20, .size = .{ .width = 150 } })) |v| g.count = v;
+            if (w.slider(ui, "volume", .{ .name = "Volume", .value = g.volume, .label = print(ui, "{d:.0}%", .{g.volume}), .size = .{ .width = 160 } })) |v| g.volume = v;
             _ = small(ui, print(ui, "{d:.0}%", .{g.volume}));
             if (vp.forms.color(ui, "color", .{ .name = "Color", .value = g.color, .alpha = true })) |v| g.color = v;
         }
@@ -260,10 +258,8 @@ pub const Gallery = struct {
             if (ui.edited(node)) |now| typed.set(now);
             const off = i == forced.len - 1;
             _ = w.checkbox(ui, "check", .{ .label = "Check", .checked = i % 2 == 0, .disabled = off });
-            _ = w.slider(ui, "slider", .{ .name = print(ui, "Amount, {s}", .{label}), .value = 60, .disabled = off });
-            ui.look(ui.last()).width = .{ .number = 90 };
-            _ = w.select(ui, "select", .{ .name = print(ui, "Kind, {s}", .{label}), .labels = &kinds, .selected = i % kinds.len, .disabled = off });
-            ui.look(ui.last()).width = .{ .number = 120 };
+            _ = w.slider(ui, "slider", .{ .name = print(ui, "Amount, {s}", .{label}), .value = 60, .disabled = off, .size = .{ .width = 90 } });
+            _ = w.select(ui, "select", .{ .name = print(ui, "Kind, {s}", .{label}), .labels = &kinds, .selected = i % kinds.len, .disabled = off, .size = .{ .width = 120 } });
         }
     }
 
@@ -427,11 +423,10 @@ pub const Gallery = struct {
                 1 => if (t.editing(c)) {
                     _ = t.cell(c);
                     defer t.endCell();
-                    if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = part.kind })) |k| {
+                    if (w.select(ui, "kind", .{ .name = "Kind", .labels = &kinds, .selected = part.kind, .size = .{ .flex = 1 } })) |k| {
                         part.kind = k;
                         g.changed = true;
                     }
-                    ui.look(ui.last()).flex = 1;
                 } else t.text(c, kinds[part.kind]),
                 2 => if (t.number(c, .{ .name = "Quantity", .value = part.quantity, .min = 1, .max = 500 })) |v| {
                     part.quantity = v;
@@ -668,13 +663,13 @@ pub const Gallery = struct {
         defer ui.end();
         _ = w.row(ui, 12);
         _ = w.text(ui, "Text size");
-        if (w.slider(ui, "size", .{ .name = "Text size", .value = g.text_size, .min = 85, .max = 150, .step = 5, .label = print(ui, "{d:.0}%", .{g.text_size}) })) |v| g.text_size = v;
-        ui.look(ui.last()).flex = 1;
+        if (w.slider(ui, "size", .{ .name = "Text size", .value = g.text_size, .min = 85, .max = 150, .step = 5, .label = print(ui, "{d:.0}%", .{g.text_size}), .size = .{ .flex = 1 } })) |v| g.text_size = v;
         ui.end();
         if (w.checkbox(ui, "dark", .{ .label = "Dark theme", .checked = g.dark })) g.dark = !g.dark;
         if (w.checkbox(ui, "neon", .{ .label = "Neon style", .checked = g.neon })) {
             g.neon = !g.neon;
-            neon.turn(ui, g.neon) catch |err| ui.fail(err);
+            const own: []const vp.embedded.Viewer.Colors.Color = if (g.neon) &neon.colors else &.{};
+            ui.host.viewer.setColors(.{ .light = own, .dark = own }) catch |err| ui.fail(err);
         }
         if (w.button(ui, "done", .{ .label = "Done", .primary = true }) or ui.dismissed(box)) {
             g.appearance = false;

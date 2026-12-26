@@ -2,109 +2,48 @@
 //! copy any of these and change it.
 const std = @import("std");
 const types = @import("../core/types.zig");
-const looks = @import("controls.zig");
+const Part = @import("style.zig").Part;
 const ui_mod = @import("ui.zig");
 const Window = @import("collection.zig").Window;
-const Token = @import("../core/slots.zig").TokenSlot;
 const Ui = ui_mod.Ui;
 const Node = ui_mod.Node;
-const Props = types.NodeProps;
+const Size = ui_mod.Size;
 const states = ui_mod.states;
 
-fn tint(comptime style: looks.Style) types.ColorRef {
-    return comptime (looks.Controls{ .arena = undefined }).color(style);
-}
-
-// Each look is a constant. Making a control copies it once and fills in the rest.
-const pressable: Props = .{ .direction = .row, .@"align" = .center, .interactive = .clickable, .min_height = looks.HEIGHT, .border_radius = 6, .transition = .{ .duration = 100 } };
-pub const button_look = look: {
-    var p = pressable;
-    p.role = .button;
-    p.justify = .center;
-    p.gap = 6;
-    p.padding = .{ .axis = .{ 0, 12 } };
-    p.background = tint(.button);
-    p.border = .{ .width = .{ .uniform = 1 }, .color = tint(.button_border) };
-    break :look p;
-};
-const primary_look = look: {
-    var p = button_look;
-    p.background = tint(.primary);
-    p.border = .{ .width = .{ .uniform = 1 }, .color = tint(.primary) };
-    break :look p;
-};
-const flat_look = look: {
-    var p = button_look;
-    p.background = tint(.item);
-    p.border = null;
-    break :look p;
-};
-const check_look = look: {
-    var p = pressable;
-    p.role = .checkbox;
-    p.gap = 8;
-    p.padding = .{ .axis = .{ 0, 4 } };
-    p.background = tint(.item);
-    break :look p;
-};
-const empty_mark_look: Props = .{
-    .width = .{ .number = 18 },
-    .height = .{ .number = 18 },
-    .border_radius = 4,
-    .background = tint(.field),
-    .border = .{ .width = .{ .uniform = 1 }, .color = tint(.button_border) },
-};
-const mark_look = look: {
-    var p = empty_mark_look;
-    p.background = tint(.primary);
-    p.border = .{ .width = .{ .uniform = 1 }, .color = tint(.primary) };
-    break :look p;
-};
-const tab_look = look: {
-    var p = pressable;
-    p.role = .tab;
-    p.padding = .{ .axis = .{ 0, 12 } };
-    p.background = tint(.item);
-    break :look p;
-};
-pub const field_look: Props = .{
-    .role = .textbox,
-    .min_height = looks.HEIGHT,
-    .padding = .{ .axis = .{ 4, 8 } },
-    .background = tint(.field),
-    .border = .{ .width = .{ .uniform = 1 }, .color = tint(.field_border) },
-    .border_radius = 6,
-    .color = tint(.field_text),
-};
-
-/// A raised panel over the page. It grows from its source and shrinks back.
-pub const sheet_look: Props = .{
-    .direction = .column,
-    .background = .token(Token.surface_raised),
-    .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.border) },
-    .border_radius = 8,
-    .shadow = .{ .y = 6, .blur = 18, .color = .{ .literal = "#00000040" } },
-    .transition = .{ .duration = 240, .easing = .spring },
-    .enter = .{ .opacity = 0, .scale = 0.8 },
-    .exit = .{ .opacity = 0, .scale = 0.8 },
-};
-
 pub fn text(ui: *Ui, content: []const u8) *Node {
-    const node = ui.add(null, .text, .{ .color = .token(Token.text_primary) });
+    const node = ui.add(null, .text, .{});
     node.props.content = content;
+    ui.dress(node, .text);
     return node;
 }
 
 pub fn heading(ui: *Ui, content: []const u8) *Node {
-    const node = ui.add(null, .text, .{ .color = .token(Token.text_primary), .role = .heading, .weight = .bold });
+    const node = ui.add(null, .text, .{ .role = .heading });
     node.props.content = content;
+    ui.dress(node, .heading);
     return node;
 }
 
-fn caption(ui: *Ui, content: []const u8, comptime color: types.ColorRef, on: []const []const u8) void {
-    const p = &ui.add(null, .text, .{ .text_overflow = .ellipsis, .color = color }).props;
-    p.content = content;
-    p.states = on;
+fn caption(ui: *Ui, content: []const u8, part: Part, on: []const []const u8) void {
+    const node = ui.add(null, .text, .{});
+    node.props.content = content;
+    node.props.states = on;
+    ui.dress(node, part);
+}
+
+/// A part of a control without anything in it.
+fn piece(ui: *Ui, part: Part, on: []const []const u8) *Node {
+    const node = ui.add(null, .box, .{});
+    node.props.states = on;
+    ui.dress(node, part);
+    return node;
+}
+
+fn iconPart(ui: *Ui, kind: types.Icon, part: Part, on: []const []const u8) void {
+    const node = ui.add(null, .image, .{});
+    node.props.picture = .{ .icon = kind };
+    node.props.states = on;
+    ui.dress(node, part);
 }
 
 pub fn icon(ui: *Ui, kind: types.Icon, comptime size: f32, comptime color: types.ColorRef, on: []const []const u8) void {
@@ -160,6 +99,7 @@ pub const Button = struct {
     /// button is built, and a keymap can give it others. Only `button` looks
     /// at them.
     shortcut: ?[]const u8 = null,
+    size: Size = .{},
 };
 
 /// Returns whether it was clicked.
@@ -188,38 +128,36 @@ pub fn buttonNode(ui: *Ui, key: anytype, o: Button) *Node {
 }
 
 fn openButton(ui: *Ui, key: anytype, o: Button) *Node {
-    return if (o.primary)
-        buttonFrom(ui, key, o, primary_look, tint(.primary_text))
+    const box: Part, const label: Part, const picture_part: Part = if (o.primary)
+        .{ .primary, .primary_label, .primary_icon }
     else if (o.flat)
-        buttonFrom(ui, key, o, flat_look, tint(.item_text))
+        .{ .flat, .flat_label, .flat_icon }
     else
-        buttonFrom(ui, key, o, button_look, tint(.button_text));
-}
-
-fn buttonFrom(ui: *Ui, key: anytype, o: Button, comptime look: Props, comptime color: types.ColorRef) *Node {
-    const square = comptime square: {
-        var p = look;
-        p.width = .{ .number = looks.HEIGHT };
-        p.padding = null;
-        break :square p;
-    };
+        .{ .button, .button_label, .button_icon };
+    const node = ui.begin(key, .box, .{ .role = .button, .interactive = .clickable });
+    ui.dress(node, box);
     const bare = (o.icon != null or o.drawing != null) and o.icon_only;
-    const node = if (bare) ui.begin(key, .box, square) else ui.begin(key, .box, look);
+    if (bare) {
+        const look = ui.look(node);
+        look.padding = null;
+        if (look.min_height) |h| look.width = .{ .number = h };
+    }
+    o.size.set(ui, node);
     const on = states(.{ .selected = o.selected, .disabled = o.disabled });
     node.props.name = o.label;
     node.props.states = on;
     node.props.action = o.action;
     node.props.description = o.description;
     if (o.toggle) node.props.flags = .{ .toggle = true };
-    if (o.icon) |kind| icon(ui, kind, 18, color, on);
+    if (o.icon) |kind| iconPart(ui, kind, picture_part, on);
     if (o.drawing) |d| {
-        const drawn = ui.add(null, .box, .{ .width = .{ .number = 18 }, .height = .{ .number = 18 }, .border = .{ .width = .{ .uniform = 1.65 }, .color = color } });
-        drawn.props.states = on;
+        const drawn = piece(ui, picture_part, on);
+        ui.look(drawn).border = .{ .width = .{ .uniform = 1.65 }, .color = drawn.look.color };
         var path = ui.outline();
         path.svg(d);
         ui.shape(drawn, &path, .{ 24, 24 });
     }
-    if (!bare) caption(ui, o.label, color, on);
+    if (!bare) caption(ui, o.label, label, on);
     return node;
 }
 
@@ -236,17 +174,19 @@ pub fn checkbox(ui: *Ui, key: anytype, o: Check) bool {
 }
 
 pub fn checkboxNode(ui: *Ui, key: anytype, o: Check) *Node {
-    const node = ui.begin(key, .box, check_look);
+    const node = ui.begin(key, .box, .{ .role = .checkbox, .interactive = .clickable });
+    ui.dress(node, .check);
     defer ui.end();
     const on = states(.{ .checked = o.checked, .disabled = o.disabled });
     node.props.name = o.label;
     node.props.states = on;
     node.props.action = o.action;
-    const mark = if (o.checked) ui.begin(null, .box, mark_look) else ui.begin(null, .box, empty_mark_look);
+    const mark = ui.begin(null, .box, .{});
     mark.props.states = on;
-    if (o.checked) icon(ui, .check, 16, tint(.primary_text), on);
+    ui.dress(mark, if (o.checked) .check_mark_on else .check_mark);
+    if (o.checked) iconPart(ui, .check, .check_tick, on);
     ui.end();
-    caption(ui, o.label, tint(.button_text), on);
+    caption(ui, o.label, .check_label, on);
     return node;
 }
 
@@ -258,12 +198,15 @@ pub const Field = struct {
     input_mode: ?types.InputMode = null,
     disabled: bool = false,
     invalid: bool = false,
+    size: Size = .{},
 };
 
 /// A text field, for components which need the element itself. Ask
 /// `ui.edited` and `ui.submitted` about it.
 pub fn fieldNode(ui: *Ui, key: anytype, o: Field) *Node {
-    const node = ui.add(key, .input, field_look);
+    const node = ui.add(key, .input, .{ .role = .textbox });
+    ui.dress(node, .field);
+    o.size.set(ui, node);
     node.props.name = o.name;
     node.props.value = o.value;
     node.props.placeholder = o.placeholder;
@@ -281,7 +224,8 @@ pub fn field(ui: *Ui, key: anytype, o: Field) ?[]const u8 {
 /// One choice out of a few. Returns the new choice. Arrow keys, Home and End
 /// move it, and Tab goes past the other tabs.
 pub fn tabs(ui: *Ui, key: anytype, name: []const u8, labels: []const []const u8, selected: usize) ?usize {
-    const strip = ui.begin(key, .box, .{ .direction = .row, .gap = 4, .role = .tablist });
+    const strip = ui.begin(key, .box, .{ .role = .tablist });
+    ui.dress(strip, .tabs);
     defer ui.end();
     strip.props.name = name;
     if (labels.len == 0) return null;
@@ -289,13 +233,14 @@ pub fn tabs(ui: *Ui, key: anytype, name: []const u8, labels: []const []const u8,
     const moved: ?usize = if (ui.pressed(strip, "ArrowRight")) (if (selected >= last) 0 else selected + 1) else if (ui.pressed(strip, "ArrowLeft")) (if (selected == 0) last else selected - 1) else if (ui.pressed(strip, "Home")) 0 else if (ui.pressed(strip, "End")) last else null;
     var chosen = moved;
     for (labels, 0..) |label, i| {
-        const tab = ui.begin(i, .box, tab_look);
+        const tab = ui.begin(i, .box, .{ .role = .tab, .interactive = .clickable });
         defer ui.end();
         const on = states(.{ .selected = i == selected });
         tab.props.name = label;
         tab.props.states = on;
         tab.props.tab_index = if (i == selected) 0 else -1;
-        caption(ui, label, tint(.item_text), on);
+        ui.dress(tab, .tab);
+        caption(ui, label, .tab_label, on);
         if (moved == i) ui.focus(tab);
         if (ui.clicked(tab)) chosen = i;
     }
@@ -315,6 +260,7 @@ pub const Number = struct {
     disabled: bool = false,
     /// Buttons to change it.
     steps: bool = true,
+    size: Size = .{},
 
     pub const Reading = union(enum) { value: f64, problem: []const u8 };
 
@@ -457,7 +403,9 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
         /// as undo, and that counts more.
         last: f64 = 0,
     };
-    const box = ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .gap = 4, .role = .group });
+    const box = ui.begin(key, .box, .{ .role = .group });
+    ui.dress(box, .number);
+    o.size.set(ui, box);
     defer ui.end();
     box.props.name = o.name;
     const draft = ui.state("draft", Draft, .{});
@@ -466,8 +414,7 @@ pub fn number(ui: *Ui, key: anytype, o: Number) ?f64 {
     const bad = reading != null and reading.? == .problem;
     var buffer: [64]u8 = undefined;
     const shown = if (draft.on) draft.text[0..draft.len] else o.write(&buffer, o.value);
-    const input = fieldNode(ui, "value", .{ .name = o.name, .value = ui.arena.dupe(u8, shown) catch "", .placeholder = o.placeholder, .input_mode = if (o.format) |f| f.input_mode else .decimal, .disabled = o.disabled });
-    ui.look(input).flex = 1;
+    const input = fieldNode(ui, "value", .{ .name = o.name, .value = ui.arena.dupe(u8, shown) catch "", .placeholder = o.placeholder, .input_mode = if (o.format) |f| f.input_mode else .decimal, .disabled = o.disabled, .size = .{ .flex = 1 } });
     // In a form, problems can wait until the user goes on, and then stay to be
     // solved. Elsewhere nobody would ask, so the last good value returns.
     const form = ui.keeper != null;
@@ -589,20 +536,40 @@ const Choices = struct {
     }
 };
 
-const CHOICE_HEIGHT = 32;
-const LINE_HEIGHT = 9;
 const SUB_WIDTH = 160;
 const MOST_LEVELS = 8;
 /// How long the pointer rests on an item before its menu opens, or another
 /// one closes. It may cross other items on its way into an open menu.
 const REST = 200;
 
-/// Where an item is in its list. The number of items gives the whole height.
-fn topOf(items: []const Item, at: usize) f64 {
-    var y: f64 = 0;
-    for (0..at) |i| y += CHOICE_HEIGHT + if (i > 0 and items[i].apart) @as(f64, LINE_HEIGHT) else 0;
-    return y + if (at > 0 and at < items.len and items[at].apart) @as(f64, LINE_HEIGHT) else 0;
-}
+/// How high the items of a menu are, and what is between some of them.
+const Heights = struct {
+    item: f64,
+    gap: f64,
+    /// Above and below all of them.
+    around: f64,
+
+    fn of(ui: *Ui) Heights {
+        const around: f64 = if (ui.style.get(.menu).padding) |p| switch (p) {
+            .uniform => |v| 2 * v,
+            .axis => |v| 2 * v[0],
+            .sides => |v| v[0] + v[2],
+        } else 0;
+        return .{ .item = one(ui, .menu_item, 32), .gap = one(ui, .menu_gap, 9), .around = around };
+    }
+
+    fn one(ui: *Ui, part: Part, otherwise: f64) f64 {
+        const height = ui.style.get(part).height orelse return otherwise;
+        return if (height == .number) height.number else otherwise;
+    }
+
+    /// Where an item is in its list. The number of items gives the whole height.
+    fn top(h: Heights, items: []const Item, at: usize) f64 {
+        var y: f64 = 0;
+        for (0..at) |i| y += h.item + if (i > 0 and items[i].apart) h.gap else 0;
+        return y + if (at > 0 and at < items.len and items[at].apart) h.gap else 0;
+    }
+};
 
 /// How many menus can open one from another.
 fn levelsOf(items: []const Item) usize {
@@ -618,23 +585,6 @@ fn levelsOf(items: []const Item) usize {
 fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, all: []const Item, selected: ?usize, s: *Choices) ?usize {
     if (all.len == 0) s.open = false;
     if (!s.open) return null;
-    const sheet = comptime sheet: {
-        var p = sheet_look;
-        p.role = if (menu_role) .menu else .listbox;
-        p.padding = .{ .uniform = 4 };
-        p.place = .{ .gap = 4 };
-        break :sheet p;
-    };
-    const item_look = comptime look: {
-        var p = pressable;
-        p.role = if (menu_role) .menuitem else .option;
-        p.height = .{ .number = CHOICE_HEIGHT };
-        p.min_height = null;
-        p.gap = 8;
-        p.padding = .{ .axis = .{ 0, 10 } };
-        p.background = tint(.item);
-        break :look p;
-    };
     // The list to show, and the number of its first item.
     var items = all;
     var first: usize = 0;
@@ -663,8 +613,9 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, al
     // Another level to show in place of this one.
     var go: ?struct { depth: usize, at: usize } = null;
     const opener = ui.parent().?.id;
-    const node = ui.begin("choices", .scroll, sheet);
+    const node = ui.begin("choices", .scroll, .{ .role = if (menu_role) .menu else .listbox, .place = .{ .gap = 4 } });
     defer ui.end();
+    ui.dress(node, .menu);
     ui.extra(node).layer = ui.host.layers.floating;
     ui.extra(node).source = opener;
     if (nested) {
@@ -690,8 +641,9 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, al
     if (stacked) s.sub = null;
     node.props.name = if (back) title else name;
     var chosen: ?usize = null;
-    const height: f64 = @max(0, ui.size(node)[1] - 8);
-    const limit = topOf(items, items.len) - height;
+    const tall: Heights = .of(ui);
+    const height: f64 = @max(0, ui.size(node)[1] - tall.around);
+    const limit = tall.top(items, items.len) - height;
     // Keys pressed in a menu that opened from this one are not for this one.
     const mine = s.sub == null or std.mem.indexOfScalar(u32, ui.input.path, s.sub_list) == null;
     const pointed = !std.mem.eql(f32, &s.pointer, &ui.host.pointer);
@@ -722,22 +674,22 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, al
     const moved = s.at != before or (!s.entered and !s.beside);
     var inside = false;
     if (moved and height > 0) {
-        const top = topOf(items, s.at);
-        s.offset = std.math.clamp(s.offset, @max(0, top + CHOICE_HEIGHT - height), top);
+        const top = tall.top(items, s.at);
+        s.offset = std.math.clamp(s.offset, @max(0, top + tall.item - height), top);
     }
     var number_of: usize = first;
     for (items, 0..) |item, i| {
         const returns = back and i == 0;
         if (i > 0 and item.apart) {
-            _ = ui.begin(null, .box, .{ .height = .{ .number = LINE_HEIGHT }, .padding = .{ .uniform = 4 } });
-            _ = ui.add(null, .box, .{ .height = .{ .number = 1 }, .background = .token(Token.border) });
+            ui.dress(ui.begin(null, .box, .{}), .menu_gap);
+            _ = piece(ui, .menu_line, &.{});
             ui.end();
         }
         defer if (!returns) {
             number_of += 1 + countItems(item.items);
         };
         const more = item.items.len > 0 and !item.disabled;
-        const option = ui.begin(i + s.depth * 65536, .box, item_look);
+        const option = ui.begin(i + s.depth * 65536, .box, .{ .role = if (menu_role) .menuitem else .option, .interactive = .clickable });
         defer ui.end();
         const on = states(.{ .selected = selected == i or s.sub == i, .disabled = item.disabled, .expanded = s.sub == i });
         option.props.name = item.label;
@@ -745,18 +697,18 @@ fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, al
         option.props.action = item.action;
         option.props.states = on;
         option.props.tab_index = if (i == s.at) 0 else -1;
-        if (item.icon) |kind| icon(ui, kind, 16, tint(.item_text), on);
-        caption(ui, item.label, tint(.item_text), on);
+        ui.dress(option, .menu_item);
+        if (item.icon) |kind| iconPart(ui, kind, .menu_icon, on);
+        caption(ui, item.label, .menu_label, on);
         if (item.items.len > 0) {
             ui.extra(option).collection = .{ .branch = true };
             _ = ui.add(null, .box, .{ .flex = 1, .min_width = 12 });
-            icon(ui, .chevron_right, 14, tint(.item_text), on);
+            iconPart(ui, .chevron_right, .menu_arrow, on);
         } else if (ui.keysFor(item.action, item.shortcut)) |keys| {
             _ = ui.add(null, .box, .{ .flex = 1, .min_width = 12 });
-            const hint = ui.add(null, .text, .{ .color = tint(.item_text), .size = 12 });
-            hint.props.content = keysLabel(ui, keys);
-            hint.props.states = on;
-            option.props.description = hint.props.content;
+            const shown = keysLabel(ui, keys);
+            caption(ui, shown, .menu_keys, on);
+            option.props.description = shown;
         }
         if (moved and i == s.at) ui.focus(option);
         const inner = ui.state("sub", Choices, .{});
@@ -827,22 +779,16 @@ pub const Select = struct {
     selected: ?usize,
     placeholder: []const u8 = "",
     disabled: bool = false,
+    size: Size = .{},
 };
 
 /// One choice out of many. It shows the one chosen, and the others in a list
 /// that opens. Returns the new choice.
 pub fn select(ui: *Ui, key: anytype, o: Select) ?usize {
-    const look = comptime look: {
-        var p = field_look;
-        p.role = .combobox;
-        p.direction = .row;
-        p.@"align" = .center;
-        p.gap = 6;
-        p.interactive = .clickable;
-        break :look p;
-    };
-    const node = ui.begin(key, .box, look);
+    const node = ui.begin(key, .box, .{ .role = .combobox, .interactive = .clickable });
     defer ui.end();
+    ui.dress(node, .select);
+    o.size.set(ui, node);
     const s = ui.state("choices", Choices, .{});
     const at = if (o.selected) |i| (if (i < o.labels.len) i else null) else null;
     if (ui.clicked(node)) s.toggle(at orelse 0);
@@ -853,10 +799,8 @@ pub fn select(ui: *Ui, key: anytype, o: Select) ?usize {
     node.props.name = o.name;
     node.props.value = if (at) |i| o.labels[i] else "";
     node.props.states = on;
-    const shown = ui.add(null, .text, .{ .flex = 1, .text_overflow = .ellipsis, .color = tint(.field_text) });
-    shown.props.content = if (at) |i| o.labels[i] else o.placeholder;
-    shown.props.states = on;
-    icon(ui, .chevron_down, 16, tint(.field_text), on);
+    caption(ui, if (at) |i| o.labels[i] else o.placeholder, .select_label, on);
+    iconPart(ui, .chevron_down, .select_icon, on);
     if (!s.open) return null;
     const items = ui.arena.alloc(Item, o.labels.len) catch |err| {
         ui.fail(err);
@@ -870,21 +814,10 @@ pub fn select(ui: *Ui, key: anytype, o: Select) ?usize {
 /// One choice out of a few, all in view. Returns the new choice. Arrow keys
 /// move it, and Tab goes past the others.
 pub fn radio(ui: *Ui, key: anytype, o: Select) ?usize {
-    const look = comptime look: {
-        var p = check_look;
-        p.role = .radio;
-        break :look p;
-    };
-    const ring = comptime ring: {
-        var p = empty_mark_look;
-        p.border_radius = 9;
-        p.@"align" = .center;
-        p.justify = .center;
-        p.direction = .row;
-        break :ring p;
-    };
-    const set = ui.begin(key, .box, .{ .direction = .row, .wrap = true, .gap = 8, .role = .group });
+    const set = ui.begin(key, .box, .{ .role = .group });
     defer ui.end();
+    ui.dress(set, .radios);
+    o.size.set(ui, set);
     set.props.name = o.name;
     if (o.labels.len == 0) return null;
     const last = o.labels.len - 1;
@@ -892,16 +825,19 @@ pub fn radio(ui: *Ui, key: anytype, o: Select) ?usize {
     const moved: ?usize = if (ui.pressed(set, "ArrowRight") or ui.pressed(set, "ArrowDown")) (if (at == last) 0 else at + 1) else if (ui.pressed(set, "ArrowLeft") or ui.pressed(set, "ArrowUp")) (if (at == 0) last else at - 1) else null;
     var chosen = moved;
     for (o.labels, 0..) |label, i| {
-        const node = ui.begin(i, .box, look);
+        const node = ui.begin(i, .box, .{ .role = .radio, .interactive = .clickable });
         defer ui.end();
         const on = states(.{ .checked = o.selected == i, .disabled = o.disabled });
         node.props.name = label;
         node.props.states = on;
         node.props.tab_index = if (i == at) 0 else -1;
-        ui.begin(null, .box, ring).props.states = on;
-        if (o.selected == i) _ = ui.add(null, .box, .{ .width = .{ .number = 10 }, .height = .{ .number = 10 }, .border_radius = 5, .background = tint(.primary) });
+        ui.dress(node, .radio);
+        const mark = ui.begin(null, .box, .{});
+        mark.props.states = on;
+        ui.dress(mark, .radio_mark);
+        if (o.selected == i) _ = piece(ui, .radio_dot, &.{});
         ui.end();
-        caption(ui, label, tint(.button_text), on);
+        caption(ui, label, .radio_label, on);
         if (moved == i) ui.focus(node);
         if (ui.clicked(node)) chosen = i;
     }
@@ -917,12 +853,15 @@ pub const Slider = struct {
     /// The value in words, such as "40%", for screen readers.
     label: []const u8 = "",
     disabled: bool = false,
+    size: Size = .{},
 };
 
 /// Returns the new value.
 pub fn slider(ui: *Ui, key: anytype, o: Slider) ?f32 {
-    const node = ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .min_height = looks.HEIGHT, .min_width = 60, .border_radius = 5, .role = .slider, .interactive = .focusable });
+    const node = ui.begin(key, .box, .{ .role = .slider, .interactive = .focusable });
     defer ui.end();
+    ui.dress(node, .slider);
+    o.size.set(ui, node);
     var range: types.ValueRange = .{ .value = o.value, .min = o.min, .max = o.max, .step = o.step };
     if (!range.valid()) {
         ui.fail(error.InvalidRange);
@@ -935,11 +874,12 @@ pub fn slider(ui: *Ui, key: anytype, o: Slider) ?f32 {
     node.props.name = o.name;
     node.props.value = if (o.label.len > 0) o.label else std.fmt.allocPrint(ui.arena, "{d}", .{range.value}) catch "";
     node.props.states = on;
-    const done = ui.add(null, .box, .{ .height = .{ .number = 4 }, .background = tint(.primary), .border_radius = 2 });
-    ui.look(done).flex = at;
-    done.props.states = on;
-    ui.add(null, .box, .{ .width = .{ .number = 18 }, .height = .{ .number = 18 }, .border_radius = 9, .background = .token(Token.surface_raised), .border = .{ .width = .{ .uniform = 3 }, .color = tint(.primary) } }).props.states = on;
-    ui.look(ui.add(null, .box, .{ .height = .{ .number = 4 }, .background = .token(Token.border), .border_radius = 2 })).flex = 1 - at;
+    const track = [_]struct { Part, f32 }{ .{ .slider_done, at }, .{ .slider_rest, 1 - at } };
+    for (track, 0..) |part, i| {
+        if (i == 1) _ = piece(ui, .slider_handle, on);
+        const stretch = piece(ui, part[0], if (i == 0) on else &.{});
+        ui.look(stretch).flex = part[1];
+    }
     return if (o.disabled) null else ui.adjusted(node);
 }
 
@@ -958,8 +898,9 @@ pub const Splitter = struct {
 /// is open. Returns the new percentage. Use it, and what is left of 100, as
 /// the `flex` of the parts. The arrow keys move it, and Enter centers it.
 pub fn splitter(ui: *Ui, key: anytype, o: Splitter) ?f32 {
-    const node = ui.begin(key, .box, .{ .direction = .row, .@"align" = .center, .justify = .center, .role = .separator, .interactive = .focusable, .background = tint(.button), .border = .{ .width = .{ .uniform = 1 }, .color = tint(.field_border) } });
+    const node = ui.begin(key, .box, .{ .role = .separator, .interactive = .focusable });
     defer ui.end();
+    ui.dress(node, .splitter);
     const track = ui.levels[ui.depth - 2].node;
     var range: types.ValueRange = .{ .value = o.percent, .min = o.min, .max = o.max, .split = .{ .track = track.id, .stacked = o.stacked } };
     if (!range.valid() or range.min < 0 or range.max > 100) {
@@ -970,11 +911,11 @@ pub fn splitter(ui: *Ui, key: anytype, o: Splitter) ?f32 {
     ui.extra(node).range = range;
     node.props.name = o.name;
     node.props.value = std.fmt.allocPrint(ui.arena, "{d:.0}%", .{range.value}) catch "";
-    const grip = ui.add(null, .box, .{ .background = .token(Token.text_secondary), .border_radius = 2 });
-    const look = ui.look(node);
-    if (o.stacked) look.height = .{ .number = 12 } else look.width = .{ .number = 12 };
-    ui.look(grip).width = .{ .number = if (o.stacked) 32 else 3 };
-    ui.look(grip).height = .{ .number = if (o.stacked) 3 else 32 };
+    const grip = piece(ui, .splitter_grip, &.{});
+    if (o.stacked) for ([_]*Node{ node, grip }) |part| {
+        const look = ui.look(part);
+        std.mem.swap(?types.Dimension, &look.width, &look.height);
+    };
     return ui.adjusted(node);
 }
 
@@ -1064,23 +1005,16 @@ pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
     const cover = ui.add("dialog cover", .box, .{
         .place = .{ .side = .over, .@"align" = .fill, .align_y = .fill, .anchor = types.Place.WINDOW },
         .flags = .{ .pass_through = true },
-        .background = .{ .literal = "#00000066" },
-        .enter = .{ .opacity = 0 },
-        .exit = .{ .opacity = 0 },
-        .transition = sheet_look.transition,
     });
+    ui.dress(cover, .dialog_cover);
     ui.endGroup();
     ui.extra(cover).layer = ui.host.layers.dialog;
-    const node = ui.begin(key, .box, comptime look: {
-        var p = sheet_look;
-        p.role = .dialog;
-        p.padding = .{ .uniform = 20 };
-        p.gap = 14;
-        p.border_radius = 12;
-        p.place = .{ .side = .over, .@"align" = .center, .align_y = .center, .gap = 8, .anchor = types.Place.WINDOW };
-        p.flags = .{ .modal = true };
-        break :look p;
+    const node = ui.begin(key, .box, .{
+        .role = .dialog,
+        .place = .{ .side = .over, .@"align" = .center, .align_y = .center, .gap = 8, .anchor = types.Place.WINDOW },
+        .flags = .{ .modal = true },
     });
+    ui.dress(node, .dialog);
     ui.extra(node).layer = ui.host.layers.dialog;
     ui.extra(node).source = source;
     node.props.name = title;
@@ -1095,15 +1029,8 @@ pub fn dialog(ui: *Ui, key: anytype, title: []const u8, width: f32) *Node {
 pub fn note(ui: *Ui, node: *const Node, content: []const u8) void {
     ui.group(node.id);
     defer ui.endGroup();
-    const box = ui.begin("note", .box, comptime look: {
-        var p = sheet_look;
-        p.role = .status;
-        p.padding = .{ .axis = .{ 5, 9 } };
-        p.max_width = 280;
-        p.place = .{ .side = .below, .gap = 4 };
-        p.flags = .{ .pass_through = true };
-        break :look p;
-    });
+    const box = ui.begin("note", .box, .{ .role = .status, .place = .{ .side = .below, .gap = 4 }, .flags = .{ .pass_through = true } });
+    ui.dress(box, .tooltip);
     defer ui.end();
     box.props.name = content;
     ui.extra(box).place.?.anchor = node.id;
@@ -1131,15 +1058,8 @@ pub fn tooltip(ui: *Ui, node: *Node, content: []const u8) void {
         rest.since = since;
         if (now - since < 500) return ui.wake(500 - (now - since));
     };
-    const box = ui.begin("tip", .box, comptime look: {
-        var p = sheet_look;
-        p.role = .tooltip;
-        p.padding = .{ .axis = .{ 5, 9 } };
-        p.max_width = 280;
-        p.place = .{ .side = .above, .@"align" = .center, .gap = 4 };
-        p.flags = .{ .pass_through = true };
-        break :look p;
-    });
+    const box = ui.begin("tip", .box, .{ .role = .tooltip, .place = .{ .side = .above, .@"align" = .center, .gap = 4 }, .flags = .{ .pass_through = true } });
+    ui.dress(box, .tooltip);
     defer ui.end();
     box.props.name = content;
     ui.extra(box).place.?.anchor = node.id;

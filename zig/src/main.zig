@@ -45,6 +45,7 @@ pub const source = @import("source/source.zig");
 pub const Navigation = @import("source/navigation.zig").Navigation;
 pub const collection = @import("source/collection.zig");
 pub const controls = @import("source/controls.zig");
+pub const style = @import("source/style.zig");
 pub const ui = @import("source/ui.zig");
 pub const widgets = @import("source/widgets.zig");
 pub const forms = @import("source/forms.zig");
@@ -164,6 +165,7 @@ test {
     _ = Navigation;
     _ = collection;
     _ = controls;
+    _ = style;
     _ = ui;
     _ = widgets;
     _ = @import("source/ui_test.zig");

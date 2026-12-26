@@ -75,6 +75,17 @@ pub const Viewer = struct {
     animator: Animator,
     /// What the app supplied for elements to show.
     pictures: pictures.Pictures,
+    colors: Colors = .{},
+
+    /// An app's own colors, by day and by night. The others stay as they are,
+    /// and those that the user has set always win. Colors of controls, and of
+    /// text on the accent, follow from these.
+    pub const Colors = struct {
+        light: []const Color = &.{},
+        dark: []const Color = &.{},
+
+        pub const Color = struct { @import("../core/slots.zig").TokenSlot, []const u8 };
+    };
 
     pub fn init(a: Allocator) !Viewer {
         var core = try core_mod.ViewerCore.init(a, ignore, null);
@@ -88,8 +99,22 @@ pub const Viewer = struct {
 
     pub fn setDark(self: *Viewer, dark: bool) !void {
         if (self.core.theme_is_dark == dark) return;
+        try self.applyColors(dark);
+    }
+
+    /// The colors are borrowed for as long as they are in use.
+    pub fn setColors(self: *Viewer, colors: Colors) !void {
+        self.colors = colors;
+        try self.applyColors(self.core.theme_is_dark);
+    }
+
+    fn applyColors(self: *Viewer, dark: bool) !void {
         var changed = try self.core.setTheme(dark);
         changed.deinit();
+        for (if (dark) self.colors.dark else self.colors.light) |color| {
+            var result = try self.core.slots.define(@intFromEnum(color[0]), .{ .cell = .{ .string = color[1] } }, .viewer);
+            result.changed.deinit();
+        }
     }
 
     pub fn deinit(self: *Viewer) void {

@@ -406,7 +406,7 @@ const App = struct {
                 p.text_align = if (n.flags & c.VP_CENTER != 0) .center else .left;
             },
             .input => inline for (std.meta.fields(vp.types.Look)) |f| {
-                @field(p, f.name) = @field(vp.widgets.field_look, f.name);
+                @field(p, f.name) = @field(vp.style.standard.get(.field), f.name);
             },
             else => {},
         }

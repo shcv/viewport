@@ -23,7 +23,7 @@
 //!     }
 const std = @import("std");
 const types = @import("../core/types.zig");
-const Token = @import("../core/slots.zig").TokenSlot;
+const Part = @import("style.zig").Part;
 const ui_mod = @import("ui.zig");
 const w = @import("widgets.zig");
 const Ui = ui_mod.Ui;
@@ -126,9 +126,9 @@ pub const Form = struct {
         const key = o.key orelse name;
         const node = if (f.stacked) ui.begin(key, .box, .{ .direction = .column, .gap = 4 }) else ui.begin(key, .box, .{ .direction = .row, .@"align" = .start, .gap = 12 });
         const label = ui.begin("label", .box, .{ .direction = .row, .@"align" = .center, .interactive = .clickable, .tab_index = -1, .role = .group });
-        const words = ui.add(null, .text, .{ .color = .token(Token.text_primary) });
+        const words = ui.add(null, .text, .{});
         words.props.content = name;
-        if (o.disabled) ui.look(words).color = .token(Token.text_secondary);
+        ui.dress(words, if (o.disabled) .label_disabled else .label);
         ui.end();
         if (!f.stacked) {
             ui.look(label).min_height = 32;
@@ -164,8 +164,8 @@ pub const Form = struct {
         // and goes away as soon as it is solved.
         if (flaws.len == 0) touched.* = .{} else if (inside) touched.inside = true else if (touched.inside) touched.* = .{ .left = true };
         const message = if (flaws.len > 0 and (ui.strict or touched.left)) flaws[0].message else "";
-        if (r.o.hint.len > 0) note(ui, r.o.hint, Token.text_secondary);
-        if (message.len > 0) note(ui, message, Token.error_token);
+        if (r.o.hint.len > 0) note(ui, r.o.hint, .hint);
+        if (message.len > 0) note(ui, message, .problem);
         if (control) |c| {
             if (c.props.name == null or c.props.name.?.len == 0) c.props.name = r.name;
             if (r.o.hint.len + message.len > 0) c.props.description = if (message.len == 0) r.o.hint else if (r.o.hint.len == 0) message else std.fmt.allocPrint(ui.arena, "{s}. {s}", .{ message, r.o.hint }) catch message;
@@ -179,9 +179,10 @@ pub const Form = struct {
     /// Something that is not about one field, such as why applying failed.
     pub fn notice(f: *Form, message: []const u8) void {
         if (message.len == 0) return;
-        const node = f.ui.begin(null, .box, .{ .role = .status, .padding = .{ .axis = .{ 8, 10 } }, .border_radius = 6, .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.error_token) } });
+        const node = f.ui.begin(null, .box, .{ .role = .status });
+        f.ui.dress(node, .notice);
         node.props.name = message;
-        note(f.ui, message, Token.error_token);
+        note(f.ui, message, .problem);
         f.ui.end();
     }
 
@@ -263,8 +264,10 @@ fn first(node: *Node) ?*Node {
     return null;
 }
 
-fn note(ui: *Ui, content: []const u8, comptime tint: Token) void {
-    ui.add(null, .text, .{ .size = 13, .color = .token(tint) }).props.content = content;
+fn note(ui: *Ui, content: []const u8, part: Part) void {
+    const node = ui.add(null, .text, .{});
+    node.props.content = content;
+    ui.dress(node, part);
 }
 
 fn with(ui: *Ui, on: ?[]const []const u8, state: []const u8) []const []const u8 {
@@ -337,32 +340,22 @@ pub fn color(ui: *Ui, key: anytype, o: Color) ?[4]u8 {
         /// Of unfinished text.
         len: ?u8 = null,
     };
-    const node = ui.begin(key, .box, comptime look: {
-        var p = w.button_look;
-        p.min_width = 56;
-        p.padding = .{ .axis = .{ 5, 6 } };
-        break :look p;
-    });
+    const node = ui.begin(key, .box, .{ .role = .button, .interactive = .clickable });
     defer ui.end();
+    ui.dress(node, .color);
     const s = ui.state("picker", Picker, .{});
     node.props.name = o.name;
     node.props.value = hex(ui, o.value);
     if (ui.clicked(node)) s.* = .{ .open = !s.open };
     node.props.states = ui_mod.states(.{ .expanded = s.open, .disabled = o.disabled });
-    const shown = ui.add(null, .box, .{ .flex = 1, .height = .{ .number = 18 }, .border_radius = 3 });
+    const shown = ui.add(null, .box, .{});
+    ui.dress(shown, .color_shown);
     ui.look(shown).background = .{ .literal = hex(ui, o.value) };
     if (!s.open or o.disabled) return null;
 
-    const panel = ui.begin("panel", .box, comptime look: {
-        var p = w.sheet_look;
-        p.role = .dialog;
-        p.width = .{ .number = 240 };
-        p.padding = .{ .uniform = 12 };
-        p.gap = 8;
-        p.place = .{ .gap = 4 };
-        break :look p;
-    });
+    const panel = ui.begin("panel", .box, .{ .role = .dialog, .place = .{ .gap = 4 } });
     defer ui.end();
+    ui.dress(panel, .panel);
     ui.extra(panel).layer = ui.host.layers.floating;
     ui.extra(panel).source = node.id;
     panel.props.name = o.name;
@@ -372,7 +365,8 @@ pub fn color(ui: *Ui, key: anytype, o: Color) ?[4]u8 {
     for (o.swatches, 0..) |swatch, i| {
         ui.group(i);
         defer ui.endGroup();
-        const one = ui.add("swatch", .box, .{ .width = .{ .number = 32 }, .height = .{ .number = 32 }, .border_radius = 5, .border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.border) }, .interactive = .clickable, .role = .button });
+        const one = ui.add("swatch", .box, .{ .interactive = .clickable, .role = .button });
+        ui.dress(one, .swatch);
         ui.look(one).background = .{ .literal = hex(ui, swatch.value) };
         one.props.name = swatch.name;
         one.props.states = ui_mod.states(.{ .selected = std.mem.eql(u8, &swatch.value, &o.value) });
@@ -397,11 +391,9 @@ pub fn color(ui: *Ui, key: anytype, o: Color) ?[4]u8 {
 
     const typed = if (s.len) |n| s.text[0..n] else null;
     const good = if (typed) |text| read(text, o) else null;
-    const line = ui.begin(null, .box, .{ .direction = .row, .@"align" = .center, .gap = 8 });
-    _ = line;
+    _ = ui.begin(null, .box, .{ .direction = .row, .@"align" = .center, .gap = 8 });
     ui.look(w.text(ui, "Hex")).width = .{ .number = 74 };
-    const field = w.fieldNode(ui, "hex", .{ .name = "Hex", .value = ui.arena.dupe(u8, typed orelse hex(ui, o.value)) catch "", .invalid = typed != null and good == null });
-    ui.look(field).flex = 1;
+    const field = w.fieldNode(ui, "hex", .{ .name = "Hex", .value = ui.arena.dupe(u8, typed orelse hex(ui, o.value)) catch "", .invalid = typed != null and good == null, .size = .{ .flex = 1 } });
     ui.end();
     if (typed != null and !ui.focused(field)) {
         s.len = null;
@@ -423,8 +415,7 @@ fn slide(ui: *Ui, name: []const u8, value: f32, max: f32, unit: []const u8) ?f32
     ui.look(w.text(ui, name)).width = .{ .number = 74 };
     ui.group(name);
     defer ui.endGroup();
-    const box = ui.begin(null, .box, .{ .flex = 1 });
-    _ = box;
+    _ = ui.begin(null, .box, .{ .flex = 1 });
     defer ui.end();
     return w.slider(ui, "slider", .{ .name = name, .value = value, .max = max, .label = std.fmt.allocPrint(ui.arena, "{d:.0}{s}", .{ value, unit }) catch "" });
 }

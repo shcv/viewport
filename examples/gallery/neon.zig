@@ -1,105 +1,62 @@
-//! A very different look for the whole gallery, without a change to the
-//! library: other colors, and a pass over everything that was built. It is a
-//! test of what an app can restyle, and not yet the way to do it.
+//! A very different look for the whole gallery: other colors, a style of its
+//! own for the standard controls, and outlines where a look is not enough.
+//! Nothing here knows how a control works.
 const std = @import("std");
 const vp = @import("viewport");
 const Ui = vp.ui.Ui;
 const Node = vp.ui.Node;
 const Token = vp.slots.TokenSlot;
-const Value = vp.expr.CellValue;
+const Part = vp.style.Part;
 
 const PINK = "#ff2e88";
-/// Of the app's slots, one that no control uses.
-const GLOW = 900;
 
-const colors = [_]struct { Token, []const u8 }{
+pub const colors = [_]vp.embedded.Viewer.Colors.Color{
     .{ .surface, "#070912" },        .{ .surface_raised, "#0f1424" }, .{ .text_primary, "#d5f7ff" },
     .{ .text_secondary, "#7f95bd" }, .{ .border, "#28406b" },         .{ .accent, "#00e5ff" },
     .{ .error_token, PINK },         .{ .text_on_accent, "#04101a" }, .{ .focus_ring, "#fff04d" },
 };
 
-/// Set or take away the colors.
-pub fn turn(ui: *Ui, on: bool) !void {
-    const core = &ui.host.viewer.core;
-    for (colors) |c| {
-        var changed = try core.setUserOverride(@intFromEnum(c[0]), if (on) .{ .string = c[1] } else null);
-        changed.deinit();
-    }
-    var glow = [_]vp.expr.CompoundEntry{
-        .{ .state = "disabled", .value = .{ .string = "#00e5ff00" } },
-        .{ .state = "hover", .value = .{ .string = "#00e5ffb0" } },
-        .{ .state = "default", .value = .{ .string = "#00e5ff38" } },
-    };
-    _ = try core.handleDefine(GLOW, .{ .cell = .{ .compound = .{ .entries = &glow } } });
-}
+pub const style: vp.style.Style = style: {
+    var s = vp.style.Style.make(.{ .corner = 0, .sheet_corner = 0, .shadow = .{ .blur = 26, .color = .{ .literal = "#00e5ff66" } } });
+    s.finish = finish;
+    s.look(.heading).color = .{ .literal = PINK };
+    for ([_]Part{ .button_label, .primary_label, .flat_label, .tab_label, .table_heading }) |part| s.look(part).weight = .bold;
+    for ([_]Part{ .menu, .dialog, .panel, .tooltip }) |part| s.look(part).border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.accent) };
+    for ([_]Part{ .slider_done, .slider_rest }) |part| s.look(part).height = .{ .number = 10 };
+    s.look(.slider_handle).background = .token(Token.accent);
+    break :style s;
+};
 
-/// After everything is built.
-pub fn apply(ui: *Ui, app: *Node) void {
-    page(ui, app);
-    var it = ui.index.valueIterator();
-    while (it.next()) |n| restyle(ui, n.*);
-}
-
-fn restyle(ui: *Ui, node: *Node) void {
-    const children = node.children.items;
-    switch (node.props.role orelse return) {
-        .button => {
-            cut(ui, node, 9);
-            for (children) |child| capitals(ui, child);
-        },
+fn finish(ui: *Ui, node: *Node, part: Part) void {
+    switch (part) {
+        .button, .primary, .flat, .color => cut(ui, node, 9),
+        .field, .select => cut(ui, node, 6),
         .tab => {
-            // The chosen one leans, with a line under it.
             const size = ui.size(node);
+            outline(ui, node, &.{ .{ 8, 0 }, .{ size[0], 0 }, .{ size[0] - 8, size[1] }, .{ 0, size[1] } }, null);
+        },
+        .check_mark, .check_mark_on => outline(ui, node, &.{ .{ 5, 0 }, .{ 18, 0 }, .{ 18, 13 }, .{ 13, 18 }, .{ 0, 18 }, .{ 0, 5 } }, .{ 18, 18 }),
+        .radio_mark => outline(ui, node, &.{ .{ 9, 0 }, .{ 18, 9 }, .{ 9, 18 }, .{ 0, 9 } }, .{ 18, 18 }),
+        .radio_dot => outline(ui, node, &.{ .{ 5, 0 }, .{ 10, 5 }, .{ 5, 10 }, .{ 0, 5 } }, .{ 10, 10 }),
+        .slider_handle => outline(ui, node, &.{ .{ 6, 0 }, .{ 14, 0 }, .{ 12, 18 }, .{ 4, 18 } }, .{ 18, 18 }),
+        .slider_done, .slider_rest => {
             var path = ui.outline();
-            path.polygon(&.{ .{ 8, 0 }, .{ size[0], 0 }, .{ size[0] - 8, size[1] }, .{ 0, size[1] } });
-            ui.shape(node, &path, null);
-            for (children) |child| capitals(ui, child);
+            var x: f32 = 0;
+            while (x + 4 <= ui.size(node)[0]) : (x += 7) path.rect(x, 0, 4, 10);
+            if (x > 0) ui.shape(node, &path, null);
         },
-        .textbox => cut(ui, node, 6),
-        .combobox => cut(ui, node, 6),
-        .checkbox, .radio => if (children.len > 0) {
-            const mark = children[0];
-            var path = ui.outline();
-            if (node.props.role == .radio) path.polygon(&.{ .{ 9, 0 }, .{ 18, 9 }, .{ 9, 18 }, .{ 0, 9 } }) else path.polygon(&.{ .{ 5, 0 }, .{ 18, 0 }, .{ 18, 13 }, .{ 13, 18 }, .{ 0, 18 }, .{ 0, 5 } });
-            ui.shape(mark, &path, .{ 18, 18 });
-            if (node.props.role == .radio and mark.children.items.len > 0) {
-                var dot = ui.outline();
-                dot.polygon(&.{ .{ 5, 0 }, .{ 10, 5 }, .{ 5, 10 }, .{ 0, 5 } });
-                ui.shape(mark.children.items[0], &dot, .{ 10, 10 });
-            }
+        .heading, .button_label, .primary_label, .flat_label, .tab_label, .table_heading => {
+            // Screen readers get it as it was.
+            const s = node.props.content orelse return;
+            node.props.name = s;
+            node.props.content = std.ascii.allocUpperString(ui.arena, s) catch |err| return ui.fail(err);
         },
-        .slider => if (children.len == 3) {
-            const whole = ui.size(node)[0];
-            for ([_]*Node{ children[0], children[2] }) |part| {
-                const long = @max(0, (whole - 18) * (part.look.flex orelse 0));
-                ui.look(part).height = .{ .number = 10 };
-                var path = ui.outline();
-                var x: f32 = 0;
-                while (x + 4 <= long) : (x += 7) path.rect(x, 0, 4, 10);
-                if (x > 0) ui.shape(part, &path, null) else ui.look(part).background = null;
-            }
-            var path = ui.outline();
-            path.polygon(&.{ .{ 6, 0 }, .{ 14, 0 }, .{ 12, 18 }, .{ 4, 18 } });
-            ui.shape(children[1], &path, .{ 18, 18 });
-            ui.look(children[1]).background = .token(Token.accent);
-        },
-        .dialog, .menu, .listbox => {
-            const look = ui.look(node);
-            look.border_radius = 0;
-            look.border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.accent) };
-            look.shadow = .{ .blur = 26, .color = .{ .slot = GLOW } };
-        },
-        .heading => {
-            capitals(ui, node);
-            ui.look(node).color = .{ .literal = PINK };
-        },
-        .columnheader => for (children) |child| capitals(ui, child),
         else => {},
     }
 }
 
 /// Lines behind everything.
-fn page(ui: *Ui, node: *Node) void {
+pub fn grid(ui: *Ui, node: *Node) void {
     const w = ui.host.view.width;
     const h = ui.host.view.height;
     var path = ui.outline();
@@ -122,16 +79,11 @@ fn page(ui: *Ui, node: *Node) void {
 fn cut(ui: *Ui, node: *Node, by: f32) void {
     const size = ui.size(node);
     if (size[0] < 2 * by or size[1] < 2 * by) return;
-    var path = ui.outline();
-    path.polygon(&.{ .{ by, 0 }, .{ size[0], 0 }, .{ size[0], size[1] - by }, .{ size[0] - by, size[1] }, .{ 0, size[1] }, .{ 0, by } });
-    ui.shape(node, &path, null);
+    outline(ui, node, &.{ .{ by, 0 }, .{ size[0], 0 }, .{ size[0], size[1] - by }, .{ size[0] - by, size[1] }, .{ 0, size[1] }, .{ 0, by } }, null);
 }
 
-/// What it says to screen readers is the name of the control, which stays.
-fn capitals(ui: *Ui, node: *Node) void {
-    if (node.node_type != .text) return;
-    const s = node.props.content orelse return;
-    if (node.props.name == null) node.props.name = s;
-    node.props.content = std.ascii.allocUpperString(ui.arena, s) catch |err| return ui.fail(err);
-    ui.look(node).weight = .bold;
+fn outline(ui: *Ui, node: *Node, points: []const [2]f32, drawn_for: ?[2]f32) void {
+    var path = ui.outline();
+    path.polygon(points);
+    ui.shape(node, &path, drawn_for);
 }

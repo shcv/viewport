@@ -21,6 +21,7 @@ pub const keys = @import("keys.zig");
 pub const files = @import("files.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
+const styles = @import("style.zig");
 const Path = @import("path.zig").Path;
 const embedded = @import("../viewer/embedded.zig");
 const interaction = @import("../viewer/interaction.zig");
@@ -169,6 +170,9 @@ pub const Ui = struct {
     strict: bool = false,
     /// See `keep`.
     keeper: ?u64 = null,
+    /// How the standard controls look. Set it before building them, also for
+    /// one part of the window, and set it back after that. See style.zig.
+    style: *const styles.Style = &styles.standard,
     /// See `follow`.
     areas: std.ArrayList(struct { node: *Node, offset: *f64 }) = .empty,
     /// The first problem. Building goes on with a spare element, so components
@@ -231,6 +235,13 @@ pub const Ui = struct {
         const done = drawing.done(drawn_for) catch |err| return ui.fail(err);
         const rare = node.editExtra() catch |err| return ui.fail(err);
         rare.shape = done;
+    }
+
+    /// Give a new element the look of this part of a control. For components
+    /// that should follow the app's style.
+    pub fn dress(ui: *Ui, node: *Node, part: styles.Part) void {
+        node.look = ui.style.get(part);
+        if (ui.style.finish) |finish| finish(ui, node, part);
     }
 
     /// The same for its rare properties.
@@ -861,6 +872,22 @@ pub const Ui = struct {
         if (level.first == std.math.maxInt(usize)) return;
         level.node.children = .fromOwnedSlice(ui.arena.dupe(*Node, ui.pending.items[level.first..]) catch |err| return ui.fail(err));
         ui.pending.shrinkRetainingCapacity(level.first);
+    }
+};
+
+/// How big to make a control, if not as its style and content say.
+pub const Size = struct {
+    width: ?f32 = null,
+    height: ?f32 = null,
+    /// A share of the space left over in the row or column.
+    flex: ?f32 = null,
+
+    pub fn set(size: Size, ui: *Ui, node: *Node) void {
+        if (size.width == null and size.height == null and size.flex == null) return;
+        const look = ui.look(node);
+        if (size.width) |w| look.width = .{ .number = w };
+        if (size.height) |h| look.height = .{ .number = h };
+        if (size.flex) |f| look.flex = f;
     }
 };
 
