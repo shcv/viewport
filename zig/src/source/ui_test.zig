@@ -862,3 +862,70 @@ test "files are asked for by name, and the window waits before it closes" {
     try t.expect(host.unsaved and app.asks == 1);
     try t.expect(host.files.requests.items[0].what == .close);
 }
+
+test "a style changes how controls look, for as long as it is set, and not what they do" {
+    const styles = @import("style.zig");
+    const Finish = struct {
+        var labels: usize = 0;
+        fn finish(ui: *Ui, node: *ui_mod.Node, part: styles.Part) void {
+            _ = ui;
+            if (part == .button_label and node.props.content != null) labels += 1;
+        }
+    };
+    var mine: styles.Style = .make(.{ .height = 50, .corner = 0 });
+    mine.look(.button_label).weight = .bold;
+    mine.finish = Finish.finish;
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var pressed: usize = 0;
+    var nodes: [3]u32 = undefined;
+    for (0..2) |i| {
+        const at = if (host.frame) |f| f.bounds(nodes[1]).? else types.ComputedLayout{};
+        try host.begin(.{ .width = 400, .height = 500 }, if (i == 0) .none else .{ .action = "go" });
+        while (try host.next()) |ui| {
+            _ = w.button(ui, "before", .{ .label = "Before", .size = .{ .width = 77 } });
+            nodes[0] = ui.last().id;
+            ui.style = &mine;
+            if (w.button(ui, "mine", .{ .label = "Mine", .action = "go" })) pressed += 1;
+            nodes[1] = ui.last().id;
+            ui.style = &styles.standard;
+            _ = w.button(ui, "icon", .{ .label = "Icon", .icon = .plus, .icon_only = true });
+            nodes[2] = ui.last().id;
+        }
+        const f = try host.finish();
+        try t.expectEqual(77, f.bounds(nodes[0]).?.width);
+        try t.expectEqual(32, f.bounds(nodes[0]).?.height);
+        try t.expectEqual(50, f.bounds(nodes[1]).?.height);
+        try t.expectEqual(32, f.bounds(nodes[2]).?.width);
+        try t.expectEqual(0, f.tree.node_index.get(nodes[1]).?.look.border_radius.?);
+        if (i == 1) try t.expectEqual(50, at.height);
+    }
+    try t.expect(pressed == 1 and Finish.labels > 0);
+}
+
+test "an app's colors go below the user's, and by day and night" {
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    const v = &host.viewer;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const accent = @intFromEnum(@import("../core/slots.zig").TokenSlot.accent);
+    const now = struct {
+        fn now(viewer: anytype, a: std.mem.Allocator, slot: u32) ![]const u8 {
+            return (try viewer.core.slots.resolve(a, slot, &.{})).string;
+        }
+    }.now;
+    const plain = try arena.allocator().dupe(u8, try now(v, arena.allocator(), accent));
+    try v.setColors(.{ .light = &.{.{ .accent, "#112233" }}, .dark = &.{.{ .accent, "#445566" }} });
+    try t.expectEqualStrings("#112233", try now(v, arena.allocator(), accent));
+    try v.setDark(true);
+    try t.expectEqualStrings("#445566", try now(v, arena.allocator(), accent));
+    var changed = try v.core.setUserOverride(accent, .{ .string = "#ffffff" });
+    changed.deinit();
+    try t.expectEqualStrings("#ffffff", try now(v, arena.allocator(), accent));
+    changed = try v.core.setUserOverride(accent, null);
+    changed.deinit();
+    try v.setDark(false);
+    try v.setColors(.{});
+    try t.expectEqualStrings(plain, try now(v, arena.allocator(), accent));
+}

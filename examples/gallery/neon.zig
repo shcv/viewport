@@ -19,6 +19,19 @@ pub const colors = [_]vp.embedded.Viewer.Colors.Color{
 pub const style: vp.style.Style = style: {
     var s = vp.style.Style.make(.{ .corner = 0, .sheet_corner = 0, .shadow = .{ .blur = 26, .color = .{ .literal = "#00e5ff66" } } });
     s.finish = finish;
+    // Two corners less.
+    for ([_]Part{ .button, .primary, .flat, .color, .field, .select, .dialog, .check_mark, .check_mark_on }) |part| {
+        s.look(part).corners = .{ .top_left = .cut, .top_right = .square, .bottom_right = .cut, .bottom_left = .square };
+        s.look(part).border_radius = switch (part) {
+            .dialog => 18,
+            .field, .select => 6,
+            .check_mark, .check_mark_on => 5,
+            else => 9,
+        };
+    }
+    s.look(.primary).shadow = .{ .blur = 12, .color = .{ .literal = "#00e5ff70" } };
+    s.look(.tab).shadow = .{ .blur = 9, .color = vp.style.tint(.item) };
+    s.look(.slider_handle).shadow = .{ .blur = 8, .color = .{ .literal = "#00e5ff70" } };
     s.look(.heading).color = .{ .literal = PINK };
     for ([_]Part{ .button_label, .primary_label, .flat_label, .tab_label, .table_heading }) |part| s.look(part).weight = .bold;
     for ([_]Part{ .menu, .dialog, .panel, .tooltip }) |part| s.look(part).border = .{ .width = .{ .uniform = 1 }, .color = .token(Token.accent) };
@@ -29,13 +42,10 @@ pub const style: vp.style.Style = style: {
 
 fn finish(ui: *Ui, node: *Node, part: Part) void {
     switch (part) {
-        .button, .primary, .flat, .color => cut(ui, node, 9),
-        .field, .select => cut(ui, node, 6),
         .tab => {
             const size = ui.size(node);
             outline(ui, node, &.{ .{ 8, 0 }, .{ size[0], 0 }, .{ size[0] - 8, size[1] }, .{ 0, size[1] } }, null);
         },
-        .check_mark, .check_mark_on => outline(ui, node, &.{ .{ 5, 0 }, .{ 18, 0 }, .{ 18, 13 }, .{ 13, 18 }, .{ 0, 18 }, .{ 0, 5 } }, .{ 18, 18 }),
         .radio_mark => outline(ui, node, &.{ .{ 9, 0 }, .{ 18, 9 }, .{ 9, 18 }, .{ 0, 9 } }, .{ 18, 18 }),
         .radio_dot => outline(ui, node, &.{ .{ 5, 0 }, .{ 10, 5 }, .{ 5, 10 }, .{ 0, 5 } }, .{ 10, 10 }),
         .slider_handle => outline(ui, node, &.{ .{ 6, 0 }, .{ 14, 0 }, .{ 12, 18 }, .{ 4, 18 } }, .{ 18, 18 }),
@@ -73,13 +83,6 @@ pub fn grid(ui: *Ui, node: *Node) void {
     }
     ui.shape(node, &path, null);
     ui.look(node).border = .{ .width = .{ .uniform = 1 }, .color = .{ .literal = "#00e5ff14" } };
-}
-
-/// Two corners less.
-fn cut(ui: *Ui, node: *Node, by: f32) void {
-    const size = ui.size(node);
-    if (size[0] < 2 * by or size[1] < 2 * by) return;
-    outline(ui, node, &.{ .{ by, 0 }, .{ size[0], 0 }, .{ size[0], size[1] - by }, .{ size[0] - by, size[1] }, .{ 0, size[1] }, .{ 0, by } }, null);
 }
 
 fn outline(ui: *Ui, node: *Node, points: []const [2]f32, drawn_for: ?[2]f32) void {

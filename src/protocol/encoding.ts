@@ -27,7 +27,7 @@ import type {
   SlotValue,
   VNode,
 } from '../core/types.js';
-import { FLAGS, MessageType, SESSION_NONE } from '../core/types.js';
+import { CORNERS, FLAGS, MessageType, SESSION_NONE, type Corner } from '../core/types.js';
 import { encodeHeader, decodeHeader, HEADER_SIZE } from '../core/wire.js';
 import { resolveBudgets } from '../vendor/isoform/errors.js';
 import { TaggedReader, TaggedWriter } from '../vendor/isoform/tagged.js';
@@ -140,6 +140,17 @@ const SCALARS: Record<number, Codec> = {
   11: number(8, (v, n) => v.setFloat64(0, n, true), (v) => v.getFloat64(0, true), () => true),
   0: { write: (v) => v as Uint8Array, read: (b) => b.slice() },
   12: { write: (v) => utf8.encode(v as string), read: (b) => text.decode(b) },
+};
+
+/** Two bits for each corner. */
+const CORNER_BITS: Codec = {
+  write(value) {
+    const kinds = (value as readonly Corner[]).map((c) => CORNERS.indexOf(c));
+    if (kinds.length !== 4 || kinds.includes(-1)) throw new Error(`not four corners: ${value}`);
+    return Uint8Array.of(kinds.reduce((bits, kind, i) => bits | (kind << (2 * i)), 0));
+  },
+  // A kind from a newer version is a round corner.
+  read: (b) => [0, 2, 4, 6].map((shift) => CORNERS[(b[0] >> shift) & 3] ?? 'round'),
 };
 
 /** Names as bits. A bit without a name stays a number. */
@@ -287,6 +298,7 @@ class Messages {
           const { kind } = f;
           let codec: Codec;
           if (f.name === 'flags') codec = FLAG_BITS;
+          else if (f.name === 'corners') codec = CORNER_BITS;
           else if (kind.type === 'message') codec = this.message(kind.message);
           else if (kind.type === 'list') codec = this.list(kind.element, f, rule && this.names(schema.profile.enums[rule.enum].variants));
           else if (rule) codec = this.names(schema.profile.enums[rule.enum].variants);

@@ -157,11 +157,11 @@ pub fn paintWithStack(allocator: Allocator, core: *ViewerCore, root: ?*RenderNod
     if (root) |r| try paintNode(&ctx, r, fb);
 }
 
-fn paintShape(ctx: *Ctx, s: types.Shape, rect: types.ComputedLayout, stroke: ?f32, color: RGBA, fb: *Framebuffer) !void {
+fn paintShape(ctx: *Ctx, s: types.Shape, rect: types.ComputedLayout, ink: @import("shape.zig").Ink, color: RGBA, fb: *Framebuffer) !void {
     const shape_mod = @import("shape.zig");
     const fit: shape_mod.Fit = .in(s, rect.width, rect.height);
     const b = shape_mod.bounds(s, fit) orelse return;
-    const more = 1 + (stroke orelse 0) / 2;
+    const more = 1 + ink.reach();
     const x = @round(rect.x);
     const y = @round(rect.y);
     // From the top left of the element, but only what is in the picture.
@@ -172,7 +172,7 @@ fn paintShape(ctx: *Ctx, s: types.Shape, rect: types.ComputedLayout, stroke: ?f3
     if (x1 <= x0 or y1 <= y0) return;
     const w: u32 = @intFromFloat(x1 - x0);
     const h: u32 = @intFromFloat(y1 - y0);
-    fb.drawGlyphBitmap(x + x0, y + y0, w, h, try shape_mod.cover(ctx.arena, s, fit, stroke, .{ x0, y0 }, w, h), color, .shape);
+    fb.drawGlyphBitmap(x + x0, y + y0, w, h, try shape_mod.cover(ctx.arena, s, fit, ink, .{ x0, y0 }, w, h), color, .shape);
 }
 
 fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
@@ -182,12 +182,19 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
     const radius = node.look.border_radius orelse 0;
     const states = ctx.statesFor(node);
     const shape = node.extra.shape;
+    fb.corners = types.Corners.bits(node.look.corners);
     if (shape) |s| {
-        if (node.look.background) |ref| if (ctx.resolveColorRef(ref, states)) |c| try paintShape(ctx, s, rect, null, c, fb);
+        if (node.look.shadow) |shadow| if (ctx.resolveColorRef(shadow.color, states)) |c| {
+            var there = rect;
+            there.x += shadow.x;
+            there.y += shadow.y;
+            try paintShape(ctx, s, there, if (shadow.blur > 0) .{ .glow = shadow.blur } else .fill, c, fb);
+        };
+        if (node.look.background) |ref| if (ctx.resolveColorRef(ref, states)) |c| try paintShape(ctx, s, rect, .fill, c, fb);
         if (node.look.border) |b| {
             const c = if (b.color) |ref| ctx.resolveColorRef(ref, states) orelse FALLBACK_BORDER else FALLBACK_BORDER;
             const width = b.along();
-            if (width > 0) try paintShape(ctx, s, rect, width, c, fb);
+            if (width > 0) try paintShape(ctx, s, rect, .{ .stroke = width }, c, fb);
         }
     }
     if (shape == null) if (node.look.shadow) |shadow| if (ctx.resolveColorRef(shadow.color, states)) |c| {
@@ -219,6 +226,8 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
             fb.strokeRect(rect.x, rect.y, rect.width, rect.height, bw, bc);
         }
     };
+
+    fb.corners = 0;
 
     switch (node.node_type) {
         .text => try paintText(ctx, node, fb, rect),
@@ -257,8 +266,20 @@ fn paintNode(ctx: *Ctx, node: *RenderNode, fb: *Framebuffer) !void {
 
     if (ctx.focusRing(node, states)) |c| {
         const d = FOCUS_GAP + FOCUS_WIDTH;
-        fb.strokeRoundedRect(rect.x - d, rect.y - d, rect.width + 2 * d, rect.height + 2 * d, radius + d, FOCUS_WIDTH, c);
+        if (shape) |s| return paintShape(ctx, s, rect, .{ .ring = .{ FOCUS_GAP, d } }, c, fb);
+        fb.corners = types.Corners.bits(node.look.corners);
+        defer fb.corners = 0;
+        fb.strokeRoundedRect(rect.x - d, rect.y - d, rect.width + 2 * d, rect.height + 2 * d, outerRadius(node, d), FOCUS_WIDTH, c);
     }
+}
+
+/// The radius of a line this far around an element. A cut corner grows less, to
+/// stay as far away as the sides.
+pub fn outerRadius(node: *const RenderNode, d: f32) f32 {
+    const radius = node.look.border_radius orelse 0;
+    const c = node.look.corners orelse return radius + d;
+    const cut = c.top_left == .cut or c.top_right == .cut or c.bottom_right == .cut or c.bottom_left == .cut;
+    return radius + if (cut and radius > 0) d * (2 - std.math.sqrt2) else d;
 }
 
 pub const RunStyle = struct { color: RGBA, underline: bool, strikethrough: bool };

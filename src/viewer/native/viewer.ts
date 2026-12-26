@@ -317,6 +317,7 @@ export class NativeViewer implements ViewerBackend {
     // Background: state-resolved through the slot table; real alpha
     // compositing (painter's order) — no terminal-style flattening.
     const radius = node.props.borderRadius ?? 0;
+    fb.corners = node.props.corners?.some((kind) => kind !== 'round') ? node.props.corners : undefined;
     const background = this.color(this.core.resolveProp(node, 'background'));
     const borderColor =
       (node.props.border &&
@@ -347,6 +348,8 @@ export class NativeViewer implements ViewerBackend {
         fb.strokeRect(rect.x, rect.y, rect.width, rect.height, bw, bc);
       }
     }
+
+    fb.corners = undefined;
 
     switch (node.type) {
       case 'text':

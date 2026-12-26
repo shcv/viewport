@@ -7,12 +7,12 @@ pub const RectInstance = extern struct {
     // r, g, b, a (0..1). Negative alpha: part of a shape, whose `style` is
     // where its coverage is in the atlas (u0, v0, u1, v1). A negative u0 means
     // that all of it is covered.
-    // -2 or less: a picture. Red has its number, green the corner radius, and
+    // -2 or less: a picture. Red has its number, green the corner radius, blue their kinds, and
     // `style` the part that shows. Alpha is minus two minus its opacity.
     color: [4]f32,
     clip: [4]f32, // x0, y0, x1, y1
     // corner radius (negative: filled up to the inner edge of a border as wide
-    // as the next number), border width (negative: a shadow's blur), optional stroke axis (x, y) — packed into one
+    // as the next number), border width (negative: a shadow's blur), optional stroke axis (x, y) or, if y is two, the kinds of the corners in x — packed into one
     // vec4f slot rather than two separate f32 attributes, since WGSL
     // vertex attributes are most naturally declared in vec4 chunks and
     // this avoids a 5th/6th attribute slot for two scalars.
@@ -55,7 +55,7 @@ pub fn rectInstance(r: scene_mod.RectPrimitive, scale: f32) RectInstance {
     }
     if (r.picture) |p| return .{
         .rect = if (p.scaled) .{ r.x * scale, r.y * scale, r.w * scale, r.h * scale } else scaleBox(r.x, r.y, r.w, r.h, scale),
-        .color = .{ @floatFromInt(p.id), r.corner_radius * scale, 0, -2 - r.color.a },
+        .color = .{ @floatFromInt(p.id), r.corner_radius * scale, @floatFromInt(r.corners), -2 - r.color.a },
         .clip = scaleClip(r.clip, scale),
         .style = .{ p.uv.u0, p.uv.v0, p.uv.u1, p.uv.v1 },
     };
@@ -66,17 +66,20 @@ pub fn rectInstance(r: scene_mod.RectPrimitive, scale: f32) RectInstance {
         .clip = scaleClip(r.clip, scale),
         .style = .{ r.corner_radius * scale, 0, axis[0], axis[1] },
     };
+    // Two is no direction of a line.
+    const kinds: f32 = @floatFromInt(r.corners);
+    const mark: f32 = if (r.corners == 0) 0 else 2;
     if (r.under > 0 and r.corner_radius > 0) return .{
         .rect = scaleBox(r.x, r.y, r.w, r.h, scale),
         .color = colorToArray(r.color),
         .clip = scaleClip(r.clip, scale),
-        .style = .{ -r.corner_radius * scale, scaleBorder(r.under, scale), 0, 0 },
+        .style = .{ -r.corner_radius * scale, scaleBorder(r.under, scale), kinds, mark },
     };
     return .{
         .rect = scaleBox(r.x, r.y, r.w, r.h, scale),
         .color = colorToArray(r.color),
         .clip = scaleClip(r.clip, scale),
-        .style = .{ r.corner_radius * scale, if (r.blur > 0) -r.blur * scale else scaleBorder(r.border_width, scale), 0, 0 },
+        .style = .{ r.corner_radius * scale, if (r.blur > 0) -r.blur * scale else scaleBorder(r.border_width, scale), kinds, mark },
     };
 }
 

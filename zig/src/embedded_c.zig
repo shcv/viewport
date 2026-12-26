@@ -32,7 +32,7 @@ const LOOK_FLAGS: u32 = c.VP_BOLD | c.VP_ITALIC | c.VP_WRAP_ROW;
 /// The fields of a `VpNode` that decide its look.
 const Style = struct {
     from: ?*const Look,
-    bits: [9]u32,
+    bits: [10]u32,
     /// Those of the motion come last, and may be negative.
     numbers: [21 + 14]f32,
     colors: [4]?[]const u8,
@@ -52,6 +52,7 @@ const Style = struct {
                 @intFromBool(n.motion != null),
                 m.easing << 1 | @intFromBool(m.glide != 0),
                 n.fit,
+                n.corners,
             },
             .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur } ++ parts(m.pose) ++ parts(m.enter) ++ parts(m.exit) ++ .{ m.duration, m.delay },
             .colors = .{ text(n.foreground), text(n.background), text(n.border), text(n.shadow) },
@@ -99,6 +100,15 @@ const App = struct {
     stack: ?vp.text_stack.TextStack = null,
     arena: Arena = .init(alloc),
     scratch: Arena = .init(alloc),
+    /// The app's own style, once it has one.
+    style_set: bool = false,
+    look_of: vp.style.Style = undefined,
+    /// Its colors by day and by night.
+    colors: [2]std.EnumArray(Token, ?[]const u8) = @splat(.initFill(null)),
+    color_lists: [2][std.enums.values(Token).len]vp.embedded.Viewer.Colors.Color = undefined,
+    /// Colors in use. The frame on screen may still have old ones.
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    names_memory: Arena = .init(alloc),
     /// The user's keymap.
     keys: Arena = .init(alloc),
     frame: ?Frame = null,
@@ -108,6 +118,54 @@ const App = struct {
     /// The frame was made with vp_begin and vp_next.
     components: bool = false,
     last: [*:0]const u8 = "",
+
+    fn keepName(self: *App, name: []const u8) ![]const u8 {
+        const slot = try self.names.getOrPut(alloc, name);
+        errdefer if (!slot.found_existing) self.names.removeByPtr(slot.key_ptr);
+        if (!slot.found_existing) slot.key_ptr.* = try self.names_memory.allocator().dupe(u8, name);
+        return slot.key_ptr.*;
+    }
+
+    fn setLook(self: *App, part: u32, n: *const c.VpNode) !void {
+        const which = std.enums.fromInt(vp.style.Part, part) orelse return error.InvalidPart;
+        var scratch: Arena = .init(alloc);
+        defer scratch.deinit();
+        var next = if (self.style_set) self.look_of.get(which).* else vp.style.standard.get(which).*;
+        try style(scratch.allocator(), n, &next);
+        const refs = [_]?*vp.types.ColorRef{
+            if (next.color) |*r| r else null,
+            if (next.background) |*r| r else null,
+            if (next.border) |*b| (if (b.color) |*r| r else null) else null,
+            if (next.shadow) |*s| &s.color else null,
+        };
+        for (refs) |ref| if (ref) |r| if (r.* == .literal) {
+            r.literal = try self.keepName(r.literal);
+        };
+        if (!self.style_set) self.look_of = vp.style.standard;
+        self.style_set = true;
+        self.look_of.look(which).* = next;
+    }
+
+    fn setColor(self: *App, name: [*c]const u8, both: [2][*c]const u8) !void {
+        const token = std.meta.stringToEnum(Token, if (name == null) "" else std.mem.span(name)) orelse return error.UnknownColor;
+        var kept: [2]?[]const u8 = @splat(null);
+        for (both, &kept) |from, *to| if (from != null) {
+            const s = std.mem.span(from);
+            if (vp.color.parseColor(s) == null) return error.UnknownColor;
+            to.* = try self.keepName(s);
+        };
+        var lists: [2][]const vp.embedded.Viewer.Colors.Color = undefined;
+        for (&self.colors, &self.color_lists, kept, &lists) |*all, *list, one, *out| {
+            all.set(token, one);
+            var n: usize = 0;
+            for (std.enums.values(Token)) |t| if (all.get(t)) |s| {
+                list[n] = .{ t, s };
+                n += 1;
+            };
+            out.* = list[0..n];
+        }
+        try self.host.viewer.setColors(.{ .light = lists[0], .dark = lists[1] });
+    }
 
     fn fail(self: *App, err: anyerror) i32 {
         self.last = @errorName(err);
@@ -448,6 +506,8 @@ const App = struct {
         if (n.text_overflow > c.VP_SCROLL_TEXT) return error.InvalidTextOverflow;
         if (n.text_overflow != 0) p.text_overflow = @enumFromInt(n.text_overflow);
         if (n.radius > 0) p.border_radius = n.radius;
+        if (n.corners > 0xff) return error.InvalidCorner;
+        if (n.corners != 0) p.corners = @bitCast(@as(u8, @intCast(n.corners)));
         if (n.fit > c.VP_STRETCH) return error.InvalidFit;
         if (n.fit != 0) p.fit = @enumFromInt(n.fit);
         if (try paintColor(a, n.foreground)) |color| p.color = color;
@@ -588,6 +648,8 @@ export fn vp_ui_free(maybe: ?*App) void {
     app.arena.deinit();
     app.scratch.deinit();
     app.keys.deinit();
+    app.names.deinit(alloc);
+    app.names_memory.deinit();
     alloc.destroy(app);
 }
 
@@ -763,7 +825,10 @@ export fn vp_next(app: *App) i32 {
     app.building = ui;
     // They are in the frame's memory, which starts afresh.
     app.looks = @splat(null);
-    if (ui) |u| u.look(u.root).background = .token(Token.surface) else app.frame = app.host.frame;
+    if (ui) |u| {
+        u.look(u.root).background = .token(Token.surface);
+        if (app.style_set) u.style = &app.look_of;
+    } else app.frame = app.host.frame;
     return @intFromBool(ui != null);
 }
 
@@ -1239,6 +1304,40 @@ fn fill(ui: *vp.ui.Ui, name: [*c]const u8, out: *c.VpFile) !void {
         .canceled => out.last = 1,
         .failed => |why| out.* = .{ .last = 1, .problem = try ui.arena.dupeZ(u8, why) },
         .file => |file| out.* = .{ .place = try ui.arena.dupeZ(u8, file.place), .name = try ui.arena.dupeZ(u8, file.name), .data = bytes(file.data), .last = @intFromBool(file.last) },
+    }
+}
+
+export fn vp_style(app: *App, m: ?*const c.VpMeasures) i32 {
+    if (app.building != null) return app.fail(error.Building);
+    var b: vp.style.Basics = .{};
+    if (m) |from| inline for (std.meta.fields(c.VpMeasures)) |f| {
+        const v = @field(from, f.name);
+        if (!std.math.isFinite(v) or v > 1e6) return app.fail(error.InvalidSize);
+        if (v != 0) @field(b, f.name) = @max(0, v);
+    };
+    app.look_of = .make(b);
+    app.style_set = true;
+    return 0;
+}
+
+export fn vp_look(app: *App, part: u32, look: ?*const c.VpNode) i32 {
+    if (app.building != null) return app.fail(error.Building);
+    app.setLook(part, look orelse return app.fail(error.InvalidNode)) catch |err| return app.fail(err);
+    return 0;
+}
+
+export fn vp_theme_color(app: *App, name: [*c]const u8, light: [*c]const u8, dark: [*c]const u8) i32 {
+    app.setColor(name, .{ light, dark }) catch |err| return app.fail(err);
+    return 0;
+}
+
+comptime {
+    // The header names the same parts in the same order.
+    @setEvalBranchQuota(20_000);
+    for (std.enums.values(vp.style.Part)) |part| {
+        var name = @tagName(part)[0..].*;
+        for (&name) |*letter| letter.* = std.ascii.toUpper(letter.*);
+        if (@field(c, "VP_PART_" ++ name) != @intFromEnum(part)) @compileError("not the same part: " ++ name);
     }
 }
 

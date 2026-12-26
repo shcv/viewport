@@ -258,6 +258,32 @@ pub const Flags = packed struct(u16) {
     rest: u9 = 0,
 };
 
+pub const Corner = enum(u2) {
+    round,
+    /// Straight across, from where a round one begins to where it ends.
+    cut,
+    /// As without a radius.
+    square,
+    /// From a newer version. Drawn round.
+    _,
+};
+
+pub const Corners = packed struct(u8) {
+    top_left: Corner = .round,
+    top_right: Corner = .round,
+    bottom_right: Corner = .round,
+    bottom_left: Corner = .round,
+
+    pub fn all(kind: Corner) Corners {
+        return .{ .top_left = kind, .top_right = kind, .bottom_right = kind, .bottom_left = kind };
+    }
+
+    /// Zero if all are round.
+    pub fn bits(c: ?Corners) u8 {
+        return @bitCast(c orelse Corners{});
+    }
+};
+
 /// An outline of any form, in place of an element's box: the background fills
 /// it and the border runs along it. It does not clip what is inside.
 pub const Shape = struct {
@@ -346,7 +372,21 @@ pub const Transition = struct {
 };
 
 /// Names as in CSS.
-pub const Cursor = enum { default, pointer, text, crosshair, grab, grabbing, move, ew_resize, ns_resize, nwse_resize, nesw_resize, not_allowed, wait, none,
+pub const Cursor = enum {
+    default,
+    pointer,
+    text,
+    crosshair,
+    grab,
+    grabbing,
+    move,
+    ew_resize,
+    ns_resize,
+    nwse_resize,
+    nesw_resize,
+    not_allowed,
+    wait,
+    none,
 
     pub fn name(c: Cursor) []const u8 {
         return switch (c) {
@@ -510,6 +550,8 @@ pub const NodeProps = struct {
     // Visual
     border: ?BorderStyle = null,
     border_radius: ?f32 = null,
+    /// What the radius does to each corner. All are round by default.
+    corners: ?Corners = null,
     background: ?ColorRef = null,
     shadow: ?ShadowStyle = null,
     pose: ?Pose = null,
@@ -625,18 +667,18 @@ pub const NodeProps = struct {
 /// like a prototype. There is only one level: a look has no parent. To change
 /// it for one element, take a private copy with `RenderNode.editLook`.
 pub const Look = Part(&.{
-    "direction",     "wrap",          "justify",    "align",      "gap",        "padding",
-    "border",        "border_radius", "background", "shadow",     "width",      "height",
-    "flex",          "min_width",     "min_height", "max_width",  "max_height", "face",
-    "size",          "weight",        "color",      "decoration", "text_align", "text_overflow",
-    "min_text_size", "line_height",   "italic",     "fit",        "cursor",     "pose",
-    "transition",    "enter",         "exit",
+    "direction",     "wrap",          "justify",     "align",      "gap",        "padding",
+    "border",        "border_radius", "corners",     "background", "shadow",     "width",
+    "height",        "flex",          "min_width",   "min_height", "max_width",  "max_height",
+    "face",          "size",          "weight",      "color",      "decoration", "text_align",
+    "text_overflow", "min_text_size", "line_height", "italic",     "fit",        "cursor",
+    "pose",          "transition",    "enter",       "exit",
 });
 
 /// What belongs to one element.
 pub const Own = Part(&.{
-    "content",     "name",   "value",     "placeholder", "description",    "action",
-    "states",      "role",   "picture",   "interactive", "tab_index",      "scroll_top",
+    "content",     "name",       "value",      "placeholder", "description", "action",
+    "states",      "role",       "picture",    "interactive", "tab_index",   "scroll_top",
     "scroll_left", "input_mode", "max_length", "flags",
 });
 

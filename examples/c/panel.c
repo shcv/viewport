@@ -519,6 +519,44 @@ static int check_files(const VpTextTable *table) {
     return 0;
 }
 
+/* The app's own style, colors and corners, and back. */
+static int check_style(const VpTextTable *table) {
+    VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
+    VpDevice *device = vp_device_new(200, 100, VP_AUTO);
+    uint8_t *pixels = (uint8_t *)malloc(200 * 100 * 4);
+    CHECK(ui && device && pixels);
+    CHECK(vp_look(ui, 9999, &(VpNode){0}) < 0 && vp_theme_color(ui, "surfaces", "#ffffff", NULL) < 0 && vp_theme_color(ui, "surface", "blueish", NULL) < 0);
+    for (int i = 0; i < 3; ++i) {
+        if (i == 1) {
+            CHECK(!vp_style(ui, &(VpMeasures){.height = 50, .corner = 10}));
+            CHECK(!vp_look(ui, VP_PART_BUTTON, &(VpNode){.background = "#00ff00", .border = "#00ff00", .corners = VP_CORNERS(VP_CUT, VP_SQUARE, VP_ROUND, VP_ROUND)}));
+            CHECK(!vp_theme_color(ui, "surface", "#0000ff", NULL));
+        } else if (i == 2) {
+            CHECK(!vp_style(ui, NULL) && !vp_theme_color(ui, "surface", NULL, NULL));
+        }
+        uint32_t button = 0;
+        CHECK(!vp_begin(ui, NULL, 200, 100, 1, 0));
+        while (vp_next(ui) > 0) {
+            CHECK(vp_look(ui, VP_PART_BUTTON, &(VpNode){0}) < 0);
+            button = vp_add(ui, "go", &(VpNode){.kind = VP_BUTTON, .label = "Go", .width = 100});
+        }
+        VpFrame frame;
+        VpRect box;
+        CHECK(!vp_ui_frame(ui, &frame) && !vp_ui_bounds(ui, button, &box));
+        CHECK(!vp_device_render(device, &frame.scene) && !vp_device_read(device, pixels, 200 * 100 * 4));
+        CHECK(box.height == (i == 1 ? 50 : 32));
+#define GREEN(left, down) (pixels[(200 * (size_t)(box.y + (down)) + (size_t)(box.x + (left))) * 4 + 1] == 255 && pixels[(200 * (size_t)(box.y + (down)) + (size_t)(box.x + (left))) * 4] == 0)
+        /* A cut corner has less than a round one, and a square one all of it. */
+        if (i == 1) CHECK(!GREEN(3, 4) && GREEN(6, 6) && GREEN(99, 0) && !GREEN(0, 49) && GREEN(4, 45));
+        const uint8_t *page = pixels + (200 * 99 + 199) * 4;
+        CHECK((page[2] == 255 && page[0] == 0) == (i == 1));
+    }
+    free(pixels);
+    vp_device_free(device);
+    vp_ui_free(ui);
+    return 0;
+}
+
 static int check_layers(const VpTextTable *table) {
     VpUi *ui = vp_ui_new(VP_ABI_VERSION, table);
     VpDevice *device = vp_device_new(400, 300, VP_AUTO);
@@ -778,7 +816,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check")) {
         status = check_library(&table);
         if (!status) status = check_looks(&table) || check_form(&table) || check_table(&table);
-        if (!status) status = check_keys(&table) || check_files(&table) || check_layers(&table);
+        if (!status) status = check_keys(&table) || check_files(&table) || check_style(&table) || check_layers(&table);
         if (!status) status = check_panel(app);
     } else {
         VpWindow options = {.title = "Viewport C example", .width = 640, .height = 400};

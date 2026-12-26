@@ -112,8 +112,8 @@ test "the tables say what the schema says" {
     try checkMessage(schema, "Look", NodeProps, tables.look);
     try checkMessage(schema, "Own", NodeProps, tables.own);
     inline for (.{
-        .{ "Data", types.DataMessage },     .{ "Schema", types.SchemaMessage }, .{ "Env", types.EnvInfo },
-        .{ "Error", types.ErrorMessage },   .{ "Update", types.UpdateMessage }, .{ "Subscribe", types.SubscribeMessage },
+        .{ "Data", types.DataMessage },   .{ "Schema", types.SchemaMessage }, .{ "Env", types.EnvInfo },
+        .{ "Error", types.ErrorMessage }, .{ "Update", types.UpdateMessage }, .{ "Subscribe", types.SubscribeMessage },
     }) |m| try checkContent(schema, m[0], m[1]);
     // The fields of the top message are the message types.
     for (find(schema.get("messages").?, "name", "Message").?.get("fields").?.array.items) |f| {
@@ -187,6 +187,11 @@ fn from(comptime T: type, a: Allocator, v: std.json.Value) anyerror!T {
                 std.mem.replaceScalar(u8, &buf, '_', '-');
                 if (std.mem.eql(u8, &buf, item.string)) @field(out, f.name) = true;
             };
+            return out;
+        },
+        types.Corners => {
+            var out: types.Corners = .{};
+            inline for (std.meta.fields(types.Corners), 0..) |f, i| @field(out, f.name) = std.meta.stringToEnum(types.Corner, v.array.items[i].string).?;
             return out;
         },
         types.SlotValue => return .{ .cell = try from(CellValue, a, v.object.get("value").?) },

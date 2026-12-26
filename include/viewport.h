@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 4u
+#define VP_ABI_VERSION 5u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -197,6 +197,9 @@ typedef struct VpShape {
 
 /* How an element is drawn with everything in it, compared to its place in the
  * layout. All zero changes nothing. */
+enum VpCorner { VP_ROUND, VP_CUT, VP_SQUARE };
+#define VP_CORNERS(top_left, top_right, bottom_right, bottom_left) \
+    ((uint32_t)(top_left) | (uint32_t)(top_right) << 2 | (uint32_t)(bottom_right) << 4 | (uint32_t)(bottom_left) << 6)
 typedef struct VpPose {
     float fade; /* 1 is invisible. */
     float x, y;
@@ -270,6 +273,9 @@ typedef struct VpNode {
      * what it shows. Without one, screen readers skip it. Its natural size
      * is a unit for each pixel, and its proportions hold if one side is set. */
     uint32_t picture, fit;
+    /* What the radius does to each corner: VP_CORNERS(VP_CUT, VP_ROUND, ...),
+     * from the top left clockwise. Zero rounds all. */
+    uint32_t corners;
 } VpNode;
 
 enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
@@ -392,6 +398,41 @@ int32_t vp_shortcut(VpUi *ui, const char *keys);
 /* The same for a command with a name. The user can give it other keys, and
  * agents can ask for it. keys may be null. */
 int32_t vp_command(VpUi *ui, const char *name, const char *keys);
+/* The parts of the standard controls. See zig/src/source/style.zig. */
+enum VpPart {
+    VP_PART_TEXT, VP_PART_HEADING, VP_PART_LABEL, VP_PART_LABEL_DISABLED, VP_PART_HINT,
+    VP_PART_PROBLEM, VP_PART_BUTTON, VP_PART_BUTTON_LABEL, VP_PART_BUTTON_ICON, VP_PART_PRIMARY,
+    VP_PART_PRIMARY_LABEL, VP_PART_PRIMARY_ICON, VP_PART_FLAT, VP_PART_FLAT_LABEL,
+    VP_PART_FLAT_ICON, VP_PART_CHECK, VP_PART_CHECK_LABEL, VP_PART_CHECK_MARK,
+    VP_PART_CHECK_MARK_ON, VP_PART_CHECK_TICK, VP_PART_RADIOS, VP_PART_RADIO, VP_PART_RADIO_LABEL,
+    VP_PART_RADIO_MARK, VP_PART_RADIO_DOT, VP_PART_TABS, VP_PART_TAB, VP_PART_TAB_LABEL,
+    VP_PART_FIELD, VP_PART_NUMBER, VP_PART_SELECT, VP_PART_SELECT_LABEL, VP_PART_SELECT_ICON,
+    VP_PART_SLIDER, VP_PART_SLIDER_DONE, VP_PART_SLIDER_HANDLE, VP_PART_SLIDER_REST,
+    VP_PART_SPLITTER, VP_PART_SPLITTER_GRIP, VP_PART_COLOR, VP_PART_COLOR_SHOWN, VP_PART_SWATCH,
+    VP_PART_MENU, VP_PART_MENU_ITEM, VP_PART_MENU_LABEL, VP_PART_MENU_ICON, VP_PART_MENU_ARROW,
+    VP_PART_MENU_KEYS, VP_PART_MENU_GAP, VP_PART_MENU_LINE, VP_PART_DIALOG, VP_PART_DIALOG_COVER,
+    VP_PART_PANEL, VP_PART_TOOLTIP, VP_PART_NOTICE, VP_PART_TABLE_HEADER, VP_PART_TABLE_TITLE,
+    VP_PART_TABLE_HEADING, VP_PART_TABLE_LINE, VP_PART_TABLE_ARROW, VP_PART_TABLE_ROW,
+    VP_PART_TABLE_CELL, VP_PART_TABLE_EMPTY,
+};
+/* The standard look with other measures. Zero keeps one; for none, use a
+ * number below zero. */
+typedef struct VpMeasures {
+    float height, corner, sheet_corner, line, padding, gap;
+    float quick, slow; /* How long changes take, in milliseconds. */
+} VpMeasures;
+/* How the standard controls look. Set it once, or when it should change, and
+ * not while building. vp_style begins again from the standard one (measures
+ * may be null), and vp_look then changes what is set in the node for one part.
+ * The node's ID, texts, kind and what else is not about its look are ignored.
+ * Give a color without opacity to hide a border or shadow. */
+int32_t vp_style(VpUi *ui, const VpMeasures *measures);
+int32_t vp_look(VpUi *ui, uint32_t part, const VpNode *look);
+/* The app's own color for a name such as "surface" or "accent" (see VpNode,
+ * without the @), by day and by night. Null is the standard one. Those that the
+ * user has set always win, and the colors of controls follow from these. */
+int32_t vp_theme_color(VpUi *ui, const char *name, const char *light, const char *dark);
+
 /* The user's own keys, before vp_begin. One on each line, with the command
  * last, such as "ctrl+x ctrl+s file.save", or "mod+n -" for nothing. Returns 0,
  * or the number of the line that is wrong, and then changes nothing. */

@@ -27,7 +27,7 @@ fn vs_main(
   let axis = style.zw;
   // Part of a shape: `style` is a place in the atlas.
   let part = color.a < 0.0;
-  if (!part && any(axis != vec2f(0.0))) {
+  if (!part && isLine(axis)) {
     // Pad for the antialiasing fringe. The clip stays in pixel coordinates.
     let offset = (corner - vec2f(0.5)) * (rect.zw + vec2f(2.0));
     px = rect.xy + rect.zw * 0.5 + axis * offset.x + vec2f(-axis.y, axis.x) * offset.y;
@@ -46,6 +46,28 @@ fn vs_main(
   out.rect = rect;
   out.style = style;
   return out;
+}
+
+// The last two numbers of a style are the direction of a line, or the kinds of
+// a box's corners and then a two, which no direction has.
+fn isLine(axis: vec2f) -> bool {
+  return any(axis != vec2f(0.0)) && axis.y < 1.5;
+}
+
+// Signed distance to a box whose corners are not all round. Same
+// as raster.zig's `cornered`.
+fn corneredBoxSdf(p: vec2f, b: vec2f, r: f32, kinds: f32) -> f32 {
+  let shift = select(select(6u, 0u, p.y < 0.0), select(4u, 2u, p.y < 0.0), p.x >= 0.0);
+  let kind = (u32(kinds) >> shift) & 3u;
+  let q = abs(p) - b;
+  let flat_side = max(q.x, q.y);
+  if (kind == 1u) {
+    return max(flat_side, (q.x + q.y + r) * 0.70710678);
+  }
+  if (kind == 2u) {
+    return length(max(q, vec2f(0.0))) + min(flat_side, 0.0);
+  }
+  return roundedBoxSdf(p, b, r);
 }
 
 // Inigo Quilez rounded-box SDF: signed distance from point p (rect-
@@ -73,7 +95,7 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
     let size = in.rect.zw * 0.5;
     var a = c.a * (-2.0 - in.color.a);
     if (in.color.g > 0.0) {
-      let d = roundedBoxSdf(in.pos.xy - in.rect.xy - size, size, min(in.color.g, min(size.x, size.y)));
+      let d = corneredBoxSdf(in.pos.xy - in.rect.xy - size, size, min(in.color.g, min(size.x, size.y)), in.color.b);
       a = a * clamp(0.5 - d, 0.0, 1.0);
     }
     return vec4f(c.rgb / max(c.a, 0.001), a);
@@ -95,17 +117,37 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
   let center = in.rect.xy + half;
   var p = in.pos.xy - center;
   let axis = in.style.zw;
-  if (any(axis != vec2f(0.0))) {
+  if (isLine(axis)) {
     p = vec2f(dot(p, axis), dot(p, vec2f(-axis.y, axis.x)));
   }
   if (border_width < 0.0) {
     // A shadow. Same as raster.zig's fillShadow.
     let blur = -border_width;
     let corner = min(max(corner_radius, blur * 0.5), min(half.x, half.y));
-    let d = roundedBoxSdf(p, half, corner);
+    var d = roundedBoxSdf(p, half, corner);
+    if (axis.y > 1.5) {
+      d = corneredBoxSdf(p, half, corner, axis.x);
+    }
     return vec4f(in.color.rgb, in.color.a * smoothstep(0.0, 1.0, (blur - d) / (2.0 * blur)));
   }
   let r = min(abs(corner_radius), min(half.x, half.y));
+  if (axis.y > 1.5) {
+    let d = corneredBoxSdf(p, half, r, axis.x);
+    if (corner_radius < 0.0) {
+      if (d + border_width >= 0.5) {
+        discard;
+      }
+      return in.color;
+    }
+    var covered = clamp(0.5 - d, 0.0, 1.0);
+    if (border_width > 0.0) {
+      covered = covered * clamp(0.5 + d + border_width, 0.0, 1.0);
+    }
+    if (covered <= 0.0) {
+      discard;
+    }
+    return vec4f(in.color.rgb, in.color.a * covered);
+  }
   if (corner_radius < 0.0) {
     // Below a solid border, which smooths this edge.
     let inner = max(half - vec2f(border_width), vec2f(0.0));

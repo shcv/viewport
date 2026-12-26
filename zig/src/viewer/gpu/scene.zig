@@ -104,6 +104,8 @@ pub const RectPrimitive = struct {
     /// this field existed (the shader's SDF degenerates to a plain box test
     /// at `corner_radius = 0`, but see the CPU-parity note below).
     corner_radius: f32 = 0,
+    /// The kinds of the corners, as `types.Corners.bits`.
+    corners: u8 = 0,
     /// `0` = filled rect. `> 0` = a border *ring* of this stroke width,
     /// evaluated as outer-SDF-minus-inner-SDF in the fragment shader (the
     /// GPU equivalent of `raster.zig`'s `strokeRoundedRect`/`strokeRect`,
@@ -228,6 +230,10 @@ const Mover = struct {
         } else if (m.scale != 1) item.scaled = true;
     }
 };
+
+fn moved(rect: ComputedLayout, x: f32, y: f32) ComputedLayout {
+    return .{ .x = rect.x + x, .y = rect.y + y, .width = rect.width, .height = rect.height };
+}
 
 /// For stacks when the node gives no size. The text engine uses the same.
 const DEFAULT_SIZE: f32 = 14;
@@ -373,13 +379,17 @@ const Builder = struct {
         }
 
         const radius = node.look.border_radius orelse 0;
+        const corners = types.Corners.bits(node.look.corners);
         const states = self.ctx.statesFor(node);
         if (shape) |s| {
-            if (if (shown) |now| now.background else self.colorOf(node.look.background, states)) |c| try self.buildShape(s, rect, null, c, clip);
+            if (node.look.shadow) |shadow| if (self.ctx.resolveColorRef(shadow.color, states)) |c| {
+                try self.buildShape(s, moved(rect, shadow.x, shadow.y), if (shadow.blur > 0) .{ .glow = shadow.blur } else .fill, Color.from(c), clip);
+            };
+            if (if (shown) |now| now.background else self.colorOf(node.look.background, states)) |c| try self.buildShape(s, rect, .fill, c, clip);
             if (node.look.border) |b| {
                 const c = if (shown) |now| now.border orelse Color{ .a = 0 } else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
                 const width = b.along();
-                if (width > 0) try self.buildShape(s, rect, width, c, clip);
+                if (width > 0) try self.buildShape(s, rect, .{ .stroke = width }, c, clip);
             }
         }
         if (shape == null) if (node.look.shadow) |shadow| if (self.ctx.resolveColorRef(shadow.color, states)) |c| {
@@ -390,6 +400,7 @@ const Builder = struct {
                 .h = rect.height,
                 .color = Color.from(c),
                 .corner_radius = radius,
+                .corners = corners,
                 .blur = @max(0, shadow.blur),
                 .clip = clip,
             });
@@ -401,6 +412,7 @@ const Builder = struct {
             .h = rect.height,
             .color = bg,
             .corner_radius = radius,
+            .corners = corners,
             .under = under: {
                 const b = node.look.border orelse break :under 0;
                 const width = b.even() orelse break :under 0;
@@ -413,7 +425,7 @@ const Builder = struct {
         if (shape == null) if (node.look.border) |b| {
             const bc = if (shown) |s| s.border orelse Color{ .a = 0 } else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
             if (b.even()) |width| {
-                if (width > 0) try self.pushStrokeRect(rect, width, bc, clip, radius);
+                if (width > 0) try self.pushStrokeRect(rect, width, bc, clip, radius, corners);
             } else for (b.lines(rect.x, rect.y, rect.width, rect.height)) |l| {
                 if (l[2] > 0 and l[3] > 0) try self.scene.pushRect(.{ .x = l[0], .y = l[1], .w = l[2], .h = l[3], .color = bc, .clip = clip });
             }
@@ -467,13 +479,14 @@ const Builder = struct {
                         .h = at.box.height,
                         .color = .{},
                         .corner_radius = @max(0, radius - line),
+                        .corners = corners,
                         .picture = .{ .id = picture.id, .uv = at.uv },
                         .clip = clip,
                     });
                     break :image;
                 };
                 const alt = node.props.name orelse (if (node.node_type == .canvas) "[canvas]" else "[image]");
-                try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip, 0);
+                try self.pushStrokeRect(rect, 1, Color.from(paint.FALLBACK_BORDER), clip, 0, 0);
                 const inner_clip = clip.intersect(rect.x, rect.y, rect.width, rect.height);
                 _ = try self.buildGlyphRun(alt, rect.x + 3, rect.y + 3, node.look.size, Color.from(paint.FALLBACK_MUTED), .{}, inner_clip);
             },
@@ -515,7 +528,7 @@ const Builder = struct {
             // of something that is inside.
             const inside = rect.x >= clip.x0 and rect.y >= clip.y0 and rect.x + rect.width <= clip.x1 and rect.y + rect.height <= clip.y1;
             const around: ClipRect = if (inside) .{ .x0 = clip.x0 - d, .y0 = clip.y0 - d, .x1 = clip.x1 + d, .y1 = clip.y1 + d } else clip;
-            try self.pushStrokeRect(outer, paint.FOCUS_WIDTH, Color.from(c), around, radius + d);
+            if (shape) |s| try self.buildShape(s, rect, .{ .ring = .{ paint.FOCUS_GAP, d } }, Color.from(c), around) else try self.pushStrokeRect(outer, paint.FOCUS_WIDTH, Color.from(c), around, paint.outerRadius(node, d), corners);
         }
     }
 
@@ -529,13 +542,13 @@ const Builder = struct {
 
     /// In tiles, so that a large shape needs coverage only along its edges.
     /// They are kept in the atlas until it is full.
-    fn buildShape(self: *Builder, shape: types.Shape, rect: ComputedLayout, stroke: ?f32, color: Color, clip: ClipRect) !void {
+    fn buildShape(self: *Builder, shape: types.Shape, rect: ComputedLayout, ink: shape_mod.Ink, color: Color, clip: ClipRect) !void {
         if (color.a <= 0) return;
         const s = self.scale;
         const fit = shape_mod.Fit.in(shape, rect.width, rect.height).scaled(s);
-        const line = if (stroke) |w| w * s else null;
+        const line = ink.scaled(s);
         var area = shape_mod.bounds(shape, fit) orelse return;
-        const more = 1 + (line orelse 0) / 2;
+        const more = 1 + line.reach();
         const x = @round(rect.x * s);
         const y = @round(rect.y * s);
         for (&area, 0..) |*v, i| v.* = if (i < 2) @floor(v.* - more) else @ceil(v.* + more);
@@ -552,7 +565,7 @@ const Builder = struct {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.sliceAsBytes(shape.points));
         h.update(std.mem.sliceAsBytes(shape.steps));
-        h.update(std.mem.asBytes(&[_]f32{ fit.k, fit.at[0], fit.at[1], line orelse -1 } ++ area));
+        h.update(std.mem.asBytes(&[_]f32{ fit.k, fit.at[0], fit.at[1] } ++ line.numbers() ++ area));
         const hash = h.final();
         const pieces = self.atlas.shapePieces(hash) orelse made: {
             const cut_up = self.cut(shape, fit, line, area, hash) catch |err| return if (err == error.AtlasFull and self.crowded) {} else err;
@@ -570,7 +583,7 @@ const Builder = struct {
         });
     }
 
-    fn cut(self: *Builder, shape: types.Shape, fit: shape_mod.Fit, line: ?f32, area: [4]f32, hash: u64) ![]const atlas_mod.Piece {
+    fn cut(self: *Builder, shape: types.Shape, fit: shape_mod.Fit, line: shape_mod.Ink, area: [4]f32, hash: u64) ![]const atlas_mod.Piece {
         const TILE = atlas_mod.Atlas.tile_size - 2;
         const a = self.atlas.allocator;
         var scratch: std.heap.ArenaAllocator = .init(a);
@@ -626,7 +639,7 @@ const Builder = struct {
     /// `radius > 0`: a single ring `RectPrimitive` (`border_width > 0`) that
     /// the rect shader evaluates as outer-SDF-minus-inner-SDF — the GPU
     /// equivalent of `raster.zig`'s `strokeRoundedRect`.
-    fn pushStrokeRect(self: *Builder, rect: ComputedLayout, width: f32, color: Color, clip: ClipRect, radius: f32) !void {
+    fn pushStrokeRect(self: *Builder, rect: ComputedLayout, width: f32, color: Color, clip: ClipRect, radius: f32, corners: u8) !void {
         const bw = @max(1.0, @round(width));
         const x = rect.x;
         const y = rect.y;
@@ -640,6 +653,7 @@ const Builder = struct {
                 .h = h,
                 .color = color,
                 .corner_radius = radius,
+                .corners = corners,
                 .border_width = bw,
                 .clip = clip,
             });
@@ -793,7 +807,7 @@ const Builder = struct {
         };
         if (node.look.border == null) {
             const border = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
-            try self.pushStrokeRect(rect, 1, Color.from(border), clip, 0);
+            try self.pushStrokeRect(rect, 1, Color.from(border), clip, 0, 0);
         }
         _, const color = self.ctx.inputText(node);
         const view = try @import("../field.zig").View.build(self.ctx.arena, node, self.text_stack, self.ctx.core.editorFor(node.id));

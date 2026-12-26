@@ -189,6 +189,36 @@ export const SCENES: SceneSpec[] = [
     },
   },
   {
+    name: 'corners',
+    width: 160,
+    height: 60,
+    tree: {
+      id: 1,
+      type: 'box',
+      props: { background: '#ffffff', direction: 'row', gap: 8, padding: 8 },
+      children: [
+        // Every kind on one box, with a solid border.
+        {
+          id: 2,
+          type: 'box',
+          props: { background: '#3355cc', border: { width: 2, color: '#112244' }, borderRadius: 9, corners: ['cut', 'round', 'square', 'cut'], width: 40, height: 40 },
+        },
+        // The radius is more than half the height.
+        {
+          id: 3,
+          type: 'box',
+          props: { background: '#cc3355', borderRadius: 100, corners: ['cut', 'cut', 'cut', 'cut'], width: 50, height: 24 },
+        },
+        // Only a line.
+        {
+          id: 4,
+          type: 'box',
+          props: { border: { width: 3, color: '#33aa66' }, borderRadius: 10, corners: ['round', 'round', 'square', 'square'], width: 36, height: 36 },
+        },
+      ],
+    },
+  },
+  {
     name: 'input-field',
     width: 160,
     height: 90,

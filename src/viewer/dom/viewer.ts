@@ -361,7 +361,12 @@ function pushVisual(parts: string[], props: NodeProps): void {
     const b = props.border as BorderStyle;
     parts.push(`border: solid ${b.color ?? '#000'}`, `border-width: ${cssSpacing(b.width ?? 1)}`);
   }
-  if (props.borderRadius !== undefined) parts.push(`border-radius: ${props.borderRadius}px`);
+  if (props.borderRadius !== undefined) {
+    const kinds = props.corners ?? ['round', 'round', 'round', 'round'];
+    parts.push(`border-radius: ${kinds.every((k) => k !== 'square') ? `${props.borderRadius}px` : kinds.map((k) => (k === 'square' ? '0' : `${props.borderRadius}px`)).join(' ')}`);
+    // Browsers that do not know it draw round corners.
+    if (kinds.includes('cut')) parts.push(`corner-shape: ${kinds.map((k) => (k === 'cut' ? 'bevel' : 'round')).join(' ')}`);
+  }
   if (props.shadow) {
     const s = props.shadow;
     parts.push(`box-shadow: ${s.x}px ${s.y}px ${s.blur}px ${s.color}`);

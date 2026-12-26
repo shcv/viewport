@@ -454,7 +454,7 @@ evidence for every property is in `research/property-review.org`.
 | Group | Properties |
 |---|---|
 | Layout | `direction` `wrap` `justify` `align` `gap` `padding` |
-| Look | `border` `borderRadius` `background` `shadow` |
+| Look | `border` `borderRadius` `corners` `background` `shadow` |
 | Change over time | `pose` `transition` `enter` `exit` (§4.5) |
 | Layer and place | `layer` `place` (§4.6) |
 | Outline | `shape` (§4.8) |
@@ -471,6 +471,8 @@ evidence for every property is in `research/property-review.org`.
   dotted lines, because no viewer drew them.
 - **`wrap`** applies to rows: children that do not fit continue on the next line, with `gap` between lines.
 - **`align: baseline`** lines up each child's first line of text in a row. Elsewhere it means `start`.
+- **`corners`** says what `borderRadius` does to each corner, from the top left clockwise: `round`, `cut` (straight across)
+  or `square`. Borders, shadows, pictures and the focus ring follow. A viewer that does not know it rounds all.
 - **`shadow`** is full under the element, fades over `blur` on both sides of its edge, and takes no room.
 - **`extent`** is `{width, height, x, y}`: the size of everything, and where the built part starts in it.
   `scrollTop` and `scrollLeft` count from that part, so they stay exact in a list of a billion rows.
@@ -651,8 +653,8 @@ it, so states and transitions work as for a box. It serves icons, charts, sample
   and does not scale with the shape.
 - **Size.** Without children or a size of its own, the element takes the shape's `width` and `height`.
 - **The pointer** hits what is drawn: inside, if there is a background, or within 4 units of the line.
-- **Not affected:** what is in the element is not clipped, and the focus ring stays a rectangle. Radius and shadow do
-  nothing.
+- **The shadow and the focus ring** follow the outline.
+- **Not affected:** what is in the element is not clipped. Radius and corners do nothing.
 - **A viewer that does not know a step** ignores the shape and draws the box. The TypeScript viewers do not draw shapes
   yet and also draw the box.
 

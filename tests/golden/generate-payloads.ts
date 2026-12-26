@@ -61,6 +61,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
             props: {
               shadow: { x: 0, y: 2, blur: 8, color: '#00000055' },
               borderRadius: 6,
+              corners: ['cut', 'round', 'square', 'round'],
             },
             textAlt: 'a decorative box',
           },

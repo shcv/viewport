@@ -60,6 +60,9 @@ pub const Framebuffer = struct {
     data: []u8,
     clips: std.ArrayList(Clip),
     allocator: Allocator,
+    /// The kinds of the corners that the next boxes have, as
+    /// `types.Corners.bits`. Zero if all are round.
+    corners: u8 = 0,
 
     pub fn init(allocator: Allocator, width: u32, height: u32) !Framebuffer {
         const w = @max(1, width);
@@ -127,7 +130,10 @@ pub const Framebuffer = struct {
 
     fn blend8(dst: u8, src: u8, a: f32) u8 {
         const v = @as(f32, @floatFromInt(src)) * a + @as(f32, @floatFromInt(dst)) * (1 - a);
-        return @intFromFloat(@max(0.0, @min(255.0, @round(v))));
+        // Halves go to the even number, as in TypeScript's Uint8ClampedArray.
+        const down = @floor(v);
+        const up = v - down > 0.5 or (v - down == 0.5 and @mod(down, 2) == 1);
+        return @intFromFloat(@max(0.0, @min(255.0, if (up) down + 1 else down)));
     }
 
     /// Capsule centered in an unrotated w by h box, then rotated about
@@ -193,6 +199,7 @@ pub const Framebuffer = struct {
             self.fillRect(x, y, w, h, color);
             return;
         }
+        if (self.corners != 0) return self.cornered(x, y, w, h, radius, .fill, color);
         const c = self.clip();
         const x0 = @max(c.x0, ifloor(x));
         const x1 = @min(c.x1, iceil(x + w));
@@ -232,6 +239,7 @@ pub const Framebuffer = struct {
     /// `strokeRoundedRect` smooths that edge and the outer one. Were the filling
     /// smoothed as well, pixels on the corner would be covered twice.
     pub fn fillInsideBorder(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: RGBA) void {
+        if (self.corners != 0) return self.cornered(x, y, w, h, radius, .{ .under = width }, color);
         const c = self.clip();
         const bw: f64 = @max(1.0, @round(width));
         const hw: f64 = @as(f64, w) / 2.0;
@@ -254,12 +262,56 @@ pub const Framebuffer = struct {
         }
     }
 
+    /// A box whose corners are not all round. Must match
+    /// ../../../src/viewer/native/raster.ts and gpu/rect.wgsl. Lines and what is
+    /// under them follow from the distance to the outer edge.
+    fn cornered(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, what: union(enum) { fill, under: f64, line: f64, shadow: f64 }, color: RGBA) void {
+        const c = self.clip();
+        const hw = @as(f64, w) / 2;
+        const hh = @as(f64, h) / 2;
+        const r = @min(@as(f64, radius), hw, hh);
+        const more: f32 = if (what == .shadow) @floatCast(what.shadow) else 0;
+        var py = @max(c.y0, ifloor(y - more));
+        while (py < @min(c.y1, iceil(y + h + more))) : (py += 1) {
+            const dy = @as(f64, @floatFromInt(py)) + 0.5 - (@as(f64, y) + hh);
+            var px = @max(c.x0, ifloor(x - more));
+            while (px < @min(c.x1, iceil(x + w + more))) : (px += 1) {
+                const dx = @as(f64, @floatFromInt(px)) + 0.5 - (@as(f64, x) + hw);
+                const at: u3 = if (dy < 0) (if (dx < 0) 0 else 2) else (if (dx < 0) 6 else 4);
+                const qx = @abs(dx) - hw;
+                const qy = @abs(dy) - hh;
+                const d = switch (@as(u2, @truncate(self.corners >> at))) {
+                    1 => @max(qx, qy, (qx + qy + r) * std.math.sqrt1_2),
+                    2 => box(qx, qy, 0),
+                    else => box(qx + r, qy + r, r),
+                };
+                const covered = switch (what) {
+                    .fill => std.math.clamp(0.5 - d, 0, 1),
+                    .under => |line| if (d + @max(1, @round(line)) < 0.5) @as(f64, 1) else 0,
+                    .line => |line| std.math.clamp(0.5 - d, 0, 1) * std.math.clamp(0.5 + d + @max(1, @round(line)), 0, 1),
+                    .shadow => |blur| soft: {
+                        const t = std.math.clamp((blur - d) / (2 * blur), 0, 1);
+                        break :soft t * t * (3 - 2 * t);
+                    },
+                };
+                if (covered > 0) self.blend(px, py, .{ .r = color.r, .g = color.g, .b = color.b, .a = @floatCast(color.a * covered) });
+            }
+        }
+    }
+
+    fn box(qx: f64, qy: f64, r: f64) f64 {
+        const ox = @max(qx, 0);
+        const oy = @max(qy, 0);
+        return @sqrt(ox * ox + oy * oy) + @min(@max(qx, qy), 0) - r;
+    }
+
     /// A box with soft edges: full inside, gone `blur` outside.
     pub fn fillShadow(self: *Framebuffer, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: RGBA) void {
         if (blur <= 0) return self.fillRoundedRect(x, y, w, h, radius, color);
         const c = self.clip();
         const half = [2]f32{ w / 2, h / 2 };
         const corner = @min(@max(radius, blur / 2), half[0], half[1]);
+        if (self.corners != 0) return self.cornered(x, y, w, h, corner, .{ .shadow = blur }, color);
         var py = @max(c.y0, ifloor(y - blur));
         while (py < @min(c.y1, iceil(y + h + blur))) : (py += 1) {
             const dy = @abs(@as(f32, @floatFromInt(py)) + 0.5 - y - half[1]) - (half[1] - corner);
@@ -285,6 +337,7 @@ pub const Framebuffer = struct {
             self.strokeRect(x, y, w, h, width, color);
             return;
         }
+        if (self.corners != 0) return self.cornered(x, y, w, h, radius, .{ .line = width }, color);
         const c = self.clip();
         const x0 = @max(c.x0, ifloor(x));
         const x1 = @min(c.x1, iceil(x + w));

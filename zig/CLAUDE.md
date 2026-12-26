@@ -40,6 +40,7 @@ src/
     keys.zig                 Shortcuts: sequences, the user's keymap, translators
     files.zig                What the app asks of the host: open, save, close
     widgets.zig              Standard controls, built only from ui.zig's public parts
+    style.zig                A look for each part of them, which an app can replace
     table.zig                Tables: columns, cells, editing, selection
     forms.zig                Forms: labels, problems, pages; color choice; confirm
     remote.zig               App side of a connection: sends frames of `ui.zig` (../specs/remote.md, prototype)

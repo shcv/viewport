@@ -224,11 +224,53 @@ const Stroker = struct {
     }
 };
 
+/// What to draw of a shape. Numbers are in pixels.
+pub const Ink = union(enum) {
+    /// What is inside: a point that the outlines go around, not counting turns
+    /// that cancel out (the nonzero rule).
+    fill,
+    /// This wide along the outline, half of it inside.
+    stroke: f32,
+    /// Full inside, and gone this far outside.
+    glow: f32,
+    /// Outside, from this far away to that far.
+    ring: [2]f32,
+
+    /// How far it reaches outside.
+    pub fn reach(ink: Ink) f32 {
+        return switch (ink) {
+            .fill => 0,
+            .stroke => |w| w / 2,
+            .glow => |blur| blur,
+            .ring => |r| r[1],
+        };
+    }
+
+    pub fn scaled(ink: Ink, s: f32) Ink {
+        return switch (ink) {
+            .fill => .fill,
+            .stroke => |w| .{ .stroke = w * s },
+            .glow => |blur| .{ .glow = blur * s },
+            .ring => |r| .{ .ring = .{ r[0] * s, r[1] * s } },
+        };
+    }
+
+    /// Different for all that look different.
+    pub fn numbers(ink: Ink) [3]f32 {
+        return switch (ink) {
+            .fill => .{ 0, 0, 0 },
+            .stroke => |w| .{ 1, w, 0 },
+            .glow => |blur| .{ 2, blur, 0 },
+            .ring => |r| .{ 3, r[0], r[1] },
+        };
+    }
+};
+
 /// How much of each pixel is covered, from 0 to 255, in an area of `width` by
-/// `height` pixels whose top left is `origin`. With a stroke, that many pixels
-/// wide along the outline. Otherwise what is inside: a point that the outlines
-/// go around, not counting turns that cancel out (the nonzero rule).
-pub fn cover(a: Allocator, shape: Shape, fit: Fit, stroke: ?f32, origin: [2]f32, width: usize, height: usize) ![]u8 {
+/// `height` pixels whose top left is `origin`.
+pub fn cover(a: Allocator, shape: Shape, fit: Fit, ink: Ink, origin: [2]f32, width: usize, height: usize) Allocator.Error![]u8 {
+    if (ink == .glow or ink == .ring) return around(a, shape, fit, ink, origin, width, height);
+    const stroke: ?f32 = if (ink == .stroke) ink.stroke else null;
     var here = fit;
     here.at = .{ fit.at[0] - origin[0], fit.at[1] - origin[1] };
     var edges: Edges = .{ .a = a };
@@ -306,6 +348,61 @@ pub fn cover(a: Allocator, shape: Shape, fit: Fit, stroke: ?f32, origin: [2]f32,
     return out;
 }
 
+/// `cover` for what depends on the distance to the outline.
+fn around(a: Allocator, shape: Shape, fit: Fit, ink: Ink, origin: [2]f32, width: usize, height: usize) Allocator.Error![]u8 {
+    const Lines = struct {
+        a: Allocator,
+        list: std.ArrayList([4]f32) = .empty,
+        first: Point = .{ 0, 0 },
+        last: Point = .{ 0, 0 },
+
+        fn start(self: *@This(), p: Point) !void {
+            self.first = p;
+            self.last = p;
+        }
+        fn to(self: *@This(), p: Point) !void {
+            try self.list.append(self.a, .{ self.last[0], self.last[1], p[0], p[1] });
+            self.last = p;
+        }
+        fn end(self: *@This(), _: bool) !void {
+            try self.to(self.first);
+        }
+    };
+    var here = fit;
+    here.at = .{ fit.at[0] - origin[0], fit.at[1] - origin[1] };
+    var lines: Lines = .{ .a = a };
+    try walk(shape, here, &lines);
+    const inside = try cover(a, shape, fit, .fill, origin, width, height);
+    // Nothing further away than this matters.
+    const far = ink.reach() + 1;
+    for (0..height) |row| {
+        const y = @as(f32, @floatFromInt(row)) + 0.5;
+        for (inside[row * width ..][0..width], 0..) |*o, column| {
+            const x = @as(f32, @floatFromInt(column)) + 0.5;
+            var near = far * far;
+            for (lines.list.items) |l| {
+                if (@min(l[1], l[3]) - y > far or y - @max(l[1], l[3]) > far) continue;
+                const d = .{ l[2] - l[0], l[3] - l[1] };
+                const long = d[0] * d[0] + d[1] * d[1];
+                const t = if (long > 0) std.math.clamp(((x - l[0]) * d[0] + (y - l[1]) * d[1]) / long, 0, 1) else 0;
+                const p = .{ x - l[0] - d[0] * t, y - l[1] - d[1] * t };
+                near = @min(near, p[0] * p[0] + p[1] * p[1]);
+            }
+            const d = if (o.* >= 128) -@sqrt(near) else @sqrt(near);
+            const c = switch (ink) {
+                .glow => |blur| soft: {
+                    const t = std.math.clamp((blur - d) / (2 * blur), 0, 1);
+                    break :soft t * t * (3 - 2 * t);
+                },
+                .ring => |r| std.math.clamp(0.5 + d - r[0], 0, 1) * std.math.clamp(0.5 - d + r[1], 0, 1),
+                else => unreachable,
+            };
+            o.* = @intFromFloat(@round(c * 255));
+        }
+    }
+    return inside;
+}
+
 const Finder = struct {
     p: Point,
     turns: i32 = 0,
@@ -369,14 +466,14 @@ test "a circle of four curves has the area of a circle, and so has its line" {
         .points = &.{ 90, 50, 90, 50 + k, 50 + k, 90, 50, 90, 50 - k, 90, 10, 50 + k, 10, 50, 10, 50 - k, 50 - k, 10, 50, 10, 50 + k, 10, 90, 50 - k, 90, 50 },
         .steps = &.{ .cubic, .cubic, .cubic, .cubic, .close },
     };
-    const inside = try cover(a, circle, .{}, null, .{ 0, 0 }, 100, 100);
+    const inside = try cover(a, circle, .{}, .fill, .{ 0, 0 }, 100, 100);
     try testing.expectApproxEqRel(@as(f64, std.math.pi * 40 * 40), total(inside), 0.004);
     try testing.expectEqual(255, inside[50 * 100 + 50]);
     try testing.expectEqual(0, inside[0]);
-    const line = try cover(a, circle, .{}, 4, .{ 0, 0 }, 100, 100);
+    const line = try cover(a, circle, .{}, .{ .stroke = 4 }, .{ 0, 0 }, 100, 100);
     try testing.expectApproxEqRel(@as(f64, std.math.tau * 40 * 4), total(line), 0.01);
     // In a part of it, the same pixels.
-    const part = try cover(a, circle, .{}, null, .{ 60, 10 }, 40, 30);
+    const part = try cover(a, circle, .{}, .fill, .{ 60, 10 }, 40, 30);
     for (0..30) |y| try testing.expectEqualSlices(u8, inside[(y + 10) * 100 + 60 ..][0..40], part[y * 40 ..][0..40]);
     try testing.expect(hit(circle, 0, 0, true, null, 50, 50) and !hit(circle, 0, 0, true, null, 15, 15));
     try testing.expect(!hit(circle, 0, 0, false, 2, 50, 50) and hit(circle, 0, 0, false, 2, 87, 50));
@@ -391,15 +488,15 @@ test "holes, open lines, sharp corners and broken input" {
         .points = &.{ 0, 0, 20, 0, 20, 20, 0, 20, 5, 5, 5, 15, 15, 15, 15, 5 },
         .steps = &.{ .line, .line, .line, .close, .move, .line, .line, .line, .close },
     };
-    try testing.expectApproxEqAbs(@as(f64, 300), total(try cover(a, frame, .{}, null, .{ 0, 0 }, 20, 20)), 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 300), total(try cover(a, frame, .{}, .fill, .{ 0, 0 }, 20, 20)), 0.01);
     try testing.expect(!hit(frame, 0, 0, true, null, 10, 10) and hit(frame, 0, 0, true, null, 2, 10));
     // Overlapping parts of a line do not cancel out.
     const cross: Shape = .{ .points = &.{ 0, 10, 20, 10, 10, 0, 10, 20 }, .steps = &.{ .line, .move, .line } };
-    const pixels = try cover(a, cross, .{}, 4, .{ 0, 0 }, 20, 20);
+    const pixels = try cover(a, cross, .{}, .{ .stroke = 4 }, .{ 0, 0 }, 20, 20);
     try testing.expectEqual(255, pixels[10 * 20 + 10]);
     // Made to fit, in the middle.
     const small: Shape = .{ .points = &.{ 0, 0, 2, 0, 2, 1, 0, 1 }, .steps = &.{ .line, .line, .line, .close }, .width = 2, .height = 1 };
-    const fitted = try cover(a, small, .in(small, 20, 20), null, .{ 0, 0 }, 20, 20);
+    const fitted = try cover(a, small, .in(small, 20, 20), .fill, .{ 0, 0 }, 20, 20);
     try testing.expectApproxEqAbs(@as(f64, 200), total(fitted), 0.01);
     try testing.expectEqual(0, fitted[4 * 20 + 10]);
     try testing.expectEqual(255, fitted[5 * 20 + 10]);
@@ -413,7 +510,33 @@ test "holes, open lines, sharp corners and broken input" {
         var steps: [16]Shape.Step = undefined;
         for (&steps) |*s| s.* = r.enumValue(Shape.Step);
         const any: Shape = .{ .points = points[0..r.uintLessThan(usize, 41)], .steps = &steps };
-        _ = try cover(a, any, .{}, if (r.boolean()) r.float(f32) * 9 else null, .{ 0, 0 }, 20, 20);
+        _ = try cover(a, any, .{}, switch (r.uintLessThan(u8, 4)) {
+            0 => .fill,
+            1 => .{ .stroke = r.float(f32) * 9 },
+            2 => .{ .glow = 1 + r.float(f32) * 9 },
+            else => .{ .ring = .{ 2, 4 } },
+        }, .{ 0, 0 }, 20, 20);
         _ = hit(any, 0, 0, true, 1, 5, 5);
     }
+}
+
+test "a glow and a ring follow the outline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A triangle, so that its box is far from the slope in the top right.
+    const s: Shape = .{ .points = &.{ 10, 10, 30, 30, 10, 30 }, .steps = &.{ .line, .line, .close } };
+    const at = struct {
+        fn at(pixels: []const u8, x: usize, y: usize) u8 {
+            return pixels[y * 40 + x];
+        }
+    }.at;
+    const glow = try cover(a, s, .{}, .{ .glow = 6 }, .{ 0, 0 }, 40, 40);
+    try testing.expectEqual(0, at(glow, 28, 12));
+    try testing.expect(at(glow, 22, 18) > 20 and at(glow, 22, 18) < 128 and at(glow, 14, 26) > 200);
+    const ring = try cover(a, s, .{}, .{ .ring = .{ 2, 4 } }, .{ 0, 0 }, 40, 40);
+    // Beside the left edge, three away. Nothing inside, and nothing further out.
+    try testing.expectEqual(255, at(ring, 7, 20));
+    try testing.expect(at(ring, 9, 20) == 0 and at(ring, 14, 26) == 0 and at(ring, 4, 20) == 0 and at(ring, 28, 12) == 0);
+    try testing.expect(at(ring, 22, 18) > 200);
 }

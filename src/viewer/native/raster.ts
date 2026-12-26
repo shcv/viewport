@@ -10,6 +10,7 @@
  * byte-deterministic across platforms.
  */
 
+import type { Corners } from '../../core/types.js';
 import { parseColor, colorToSrgb, type Color } from '../../core/color.js';
 import { glyph, scaleFor, ADVANCE, LINE_HEIGHT, ASCENT_PAD, GLYPH_W, GLYPH_H, DESCENDERS } from './font.js';
 
@@ -41,6 +42,8 @@ interface Clip {
 }
 
 export class Framebuffer {
+  /** The corners of the next boxes, if not all are round. */
+  corners?: Corners;
   readonly width: number;
   readonly height: number;
   /** RGBA8, row-major. */
@@ -155,6 +158,7 @@ export class Framebuffer {
       this.fillRect(x, y, w, h, color);
       return;
     }
+    if (this.corners) return this.cornered(x, y, w, h, radius, 'fill', 0, color);
     const c = this.clip();
     const x0 = Math.max(c.x0, Math.floor(x));
     const y0 = Math.max(c.y0, Math.floor(y));
@@ -182,6 +186,29 @@ export class Framebuffer {
     }
   }
 
+  /** A box whose corners are not all round. Matches raster.zig's `cornered`. */
+  private cornered(x: number, y: number, w: number, h: number, radius: number, what: 'fill' | 'under' | 'line', width: number, color: RGBA): void {
+    const c = this.clip();
+    const hw = w / 2;
+    const hh = h / 2;
+    const r = Math.min(radius, hw, hh);
+    const line = Math.max(1, Math.round(width));
+    const clamp = (v: number) => Math.min(1, Math.max(0, v));
+    const box = (qx: number, qy: number) => Math.sqrt(Math.max(qx, 0) ** 2 + Math.max(qy, 0) ** 2) + Math.min(Math.max(qx, qy), 0);
+    for (let py = Math.max(c.y0, Math.floor(y)); py < Math.min(c.y1, Math.ceil(y + h)); py++) {
+      const dy = py + 0.5 - (y + hh);
+      for (let px = Math.max(c.x0, Math.floor(x)); px < Math.min(c.x1, Math.ceil(x + w)); px++) {
+        const dx = px + 0.5 - (x + hw);
+        const kind = this.corners![dy < 0 ? (dx < 0 ? 0 : 1) : dx < 0 ? 3 : 2];
+        const qx = Math.abs(dx) - hw;
+        const qy = Math.abs(dy) - hh;
+        const d = kind === 'cut' ? Math.max(qx, qy, (qx + qy + r) * Math.SQRT1_2) : kind === 'square' ? box(qx, qy) : box(qx + r, qy + r) - r;
+        const covered = what === 'under' ? (d + line < 0.5 ? 1 : 0) : clamp(0.5 - d) * (what === 'line' ? clamp(0.5 + d + line) : 1);
+        if (covered > 0) this.blend(px, py, { r: color.r, g: color.g, b: color.b, a: color.a * covered });
+      }
+    }
+  }
+
   /**
    * The filling of a box with a solid border, up to the border's inner edge.
    * `strokeRoundedRect` smooths that edge and the outer one. Were the filling
@@ -189,6 +216,7 @@ export class Framebuffer {
    * raster.zig's `fillInsideBorder`.
    */
   fillInsideBorder(x: number, y: number, w: number, h: number, radius: number, width: number, color: RGBA): void {
+    if (this.corners) return this.cornered(x, y, w, h, radius, 'under', width, color);
     const c = this.clip();
     const bw = Math.max(1, Math.round(width));
     const hw = w / 2;
@@ -219,6 +247,7 @@ export class Framebuffer {
       this.strokeRect(x, y, w, h, width, color);
       return;
     }
+    if (this.corners) return this.cornered(x, y, w, h, radius, 'line', width, color);
     const c = this.clip();
     const x0 = Math.max(c.x0, Math.floor(x));
     const y0 = Math.max(c.y0, Math.floor(y));

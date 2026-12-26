@@ -256,6 +256,11 @@ export const FLAGS = ['modal', 'pass-through', 'toggle', 'multiline', 'secret', 
 /** A number is the bit of a flag from a newer version. */
 export type Flag = (typeof FLAGS)[number] | number;
 
+/** In the order of their numbers in a message. */
+export const CORNERS = ['round', 'cut', 'square'] as const;
+export type Corner = (typeof CORNERS)[number];
+export type Corners = readonly [Corner, Corner, Corner, Corner];
+
 /**
  * Union of all possible node properties. Which fields are relevant
  * depends on the node type. This keeps the type system simple while
@@ -275,6 +280,9 @@ export interface NodeProps {
   // Visual
   border?: BorderStyle;
   borderRadius?: number;
+  /** What `borderRadius` does to each corner: top left, top right, bottom
+   * right, bottom left. All are round by default. */
+  corners?: Corners;
   background?: string | number;
   shadow?: ShadowStyle;
   pose?: Pose;

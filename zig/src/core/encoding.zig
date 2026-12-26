@@ -149,6 +149,7 @@ const look_fields = [_]Entry{
     .{ .id = 35, .prop = "transition" },
     .{ .id = 36, .prop = "enter" },
     .{ .id = 37, .prop = "exit" },
+    .{ .id = 38, .prop = "corners" },
 };
 
 /// Properties of one element, which it does not share.

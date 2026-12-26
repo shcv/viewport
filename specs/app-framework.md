@@ -531,12 +531,45 @@ in reading order. The viewer infers it. It leaves out words that the element aro
 says, so a field's label is not read twice. The three views of one tree are this one, the text projection, and a grid of
 characters.
 
-**Looks apart from behavior (planned).** Controls fix their radii, spacing and borders, so an app can recolor a standard
-button but not give it cut corners. Each control should be split into behavior and a replaceable set of looks that stay
-constants. The test is a second, very different style for the gallery (cyberpunk) that may not touch the library: what it
-cannot do is the list of missing primitives. Known already: gradients, blur, and motion other than fading, moving and
-scaling. **Repeat this review after each batch of components**: which primitives were missing, which defaults were
-overridden often, and what can be simpler.
+### Looks apart from behavior (2026-12-26)
+
+A standard control names its parts (`style.Part`: a slider has a track, what is done of it, and a handle), and `ui.style`
+has a look for each. The control sets what it is and does: role, states, children, keys. So no style can break it for the
+keyboard or a screen reader.
+
+```zig
+const mine = style: {
+    var s = Style.make(.{ .corner = 0, .height = 28 }); // the standard one from other measures
+    s.look(.button).padding = .{ .axis = .{ 0, 20 } };  // one part of it
+    s.finish = finish;                                  // called for each part, for what no look can say
+    break :style s;
+};
+ui.style = &mine; // for all that follows, until it is set again
+```
+
+- **Looks are found through a pointer while running**, and are still shared constants. An app can switch styles, use another
+  in one part of the window, and set them from C (`vp_style`, `vp_look`). Measured on the gallery: no difference (68 µs
+  against 69 for a page of 211 elements).
+- **There are two places for freedom:** the look, which is data that every element points to, and the builder, which is
+  only a library. An app that wants one style fixed at build time, or controls with other parts, brings its own builder.
+  Several can exist, for speed or for comfort. Rejected: making the standard controls generic over a style.
+- **An app's colors** (`Viewer.setColors`, `vp_theme_color`) replace the standard ones by day and by night. The user's own
+  always win. Before, an app had to pretend to be the user.
+- **Controls take a `size`.** Of the 15 looks that the gallery changed by hand, 13 only set a width, height or share.
+- **`corners`** says what `border_radius` does to each corner: round, cut or square. Borders, shadows, pictures and the
+  focus ring follow. It needs no size and no outline.
+- **Shapes have shadows and focus rings** along their outline, by the distance to it.
+
+The test was a neon style for the gallery (`examples/gallery/neon.zig`), first without a change to the library, which
+gave the list above. It still takes longer than the standard one (106 µs against 68), because slanted tabs and the segments
+of sliders are outlines that need the size of the element, and so another pass.
+
+**Still missing,** until something needs it: gradients and patterns; letter spacing and capitals (the style changes the
+text itself); motion that goes on by itself; scroll bars and separators in the app's look; outlines that follow the
+element's size without another pass; an app's colors in a viewer elsewhere, which needs a message.
+
+**Repeat this review after each batch of components**: which primitives were missing, which defaults were overridden
+often, and what can be simpler.
 
 ### Files, and closing the window (2026-12-26)
 
@@ -572,7 +605,7 @@ answer to what an app elsewhere may read here.
 
 **Not done, in order:**
 0. Rows that open and close in tables; dropping files, and copying objects between
-   windows. Then the look review below.
+   windows. Then the look review above again.
 1. A window for agents and shells, or a markup layer in the style of QML that produces the same calls. The owner has
    not chosen which comes first.
 2. The open decisions in `remote.md`. Until then the remote parts are a prototype. Scrolling ahead of the app is
