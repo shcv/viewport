@@ -477,6 +477,11 @@ and rows inside rows. Text in a field is always on the left, also in a column of
   wants it, a browser shows its own menu. In a table it first selects the row, unless that is selected already.
 - *Shortcuts belong to the thing they do.* A button or a menu item has a `shortcut`, which shows beside it and works for
   as long as it is built, also in a closed menu. Users change them by command; see *Commands and keymaps*.
+- *Menus in menus (2026-12-26).* An item can hold more `items`, and `apart` draws a line above it. A nested menu opens on a
+  click, Enter or the right arrow, or when the pointer rests on its item for 0.2 seconds, so that it may cross others on
+  its way in. The left arrow or Escape closes one. It goes to the side with room, or under its item if neither has.
+  Items are counted from the top through all levels; `widgets.itemAt` finds one. Shortcuts of nested items work while
+  everything is closed.
 - *Scroll bars* can be dragged in every scroll area, without any code in components: a drag becomes an ordinary scroll
   of that area. Pressing beside the bar goes to what is there, because the bar lies over the content.
 - *A finger scrolls* in desktop windows as it does in browsers. It does not keep moving after it is lifted.

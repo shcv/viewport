@@ -513,7 +513,32 @@ pub const Item = struct {
     action: ?[]const u8 = null,
     /// Keys that choose it, as in `Ui.command`, also while the menu is closed.
     shortcut: ?[]const u8 = null,
+    /// A menu of its own, beside this one. The item itself is never chosen.
+    items: []const Item = &.{},
+    /// Draw a line above it, unless it is the first.
+    apart: bool = false,
 };
+
+/// The item that `menu` or `contextMenu` returned the number of. They count
+/// from the top, and what is in an item right after the item itself, so in a
+/// menu without others in it these are the places in `items`.
+pub fn itemAt(items: []const Item, number_of: usize) ?*const Item {
+    var left = number_of;
+    for (items) |*item| {
+        if (left == 0) return item;
+        left -= 1;
+        const inside = countItems(item.items);
+        if (left < inside) return itemAt(item.items, left);
+        left -= inside;
+    }
+    return null;
+}
+
+fn countItems(items: []const Item) usize {
+    var n = items.len;
+    for (items) |item| n += countItems(item.items);
+    return n;
+}
 
 const Choices = struct {
     open: bool = false,
@@ -523,6 +548,17 @@ const Choices = struct {
     offset: f64 = 0,
     /// A point in the element to open from, instead of beside it.
     from: ?[2]f32 = null,
+    /// The item whose own menu is open, and that menu's element.
+    sub: ?usize = null,
+    sub_list: u32 = 0,
+    /// The pointer opened it, and the focus stays where it was.
+    beside: bool = false,
+    /// The focus is in it, or in a menu that opened from it.
+    inside: bool = false,
+    /// What the pointer rests on, and since when.
+    rest: ?usize = null,
+    since: f64 = 0,
+    pointer: [2]f32 = .{ -1, -1 },
 
     fn toggle(self: *Choices, at: usize) void {
         self.* = .{ .open = !self.open, .at = at };
@@ -541,9 +577,22 @@ const Choices = struct {
 };
 
 const CHOICE_HEIGHT = 32;
+const LINE_HEIGHT = 9;
+const SUB_WIDTH = 160;
+/// How long the pointer rests on an item before its menu opens, or another
+/// one closes. It may cross other items on its way into an open menu.
+const REST = 200;
 
-/// A list that opens from the element around it. Returns the item chosen.
-fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const Item, selected: ?usize, s: *Choices) ?usize {
+/// Where an item is in its list. The number of items gives the whole height.
+fn topOf(items: []const Item, at: usize) f64 {
+    var y: f64 = 0;
+    for (0..at) |i| y += CHOICE_HEIGHT + if (i > 0 and items[i].apart) @as(f64, LINE_HEIGHT) else 0;
+    return y + if (at > 0 and at < items.len and items[at].apart) @as(f64, LINE_HEIGHT) else 0;
+}
+
+/// A list that opens from the element around it. Returns the item chosen, as
+/// `itemAt` counts them.
+fn choices(ui: *Ui, comptime menu_role: bool, nested: bool, name: []const u8, items: []const Item, selected: ?usize, s: *Choices) ?usize {
     if (items.len == 0) s.open = false;
     if (!s.open) return null;
     const sheet = comptime sheet: {
@@ -568,7 +617,13 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
     defer ui.end();
     ui.extra(node).layer = ui.host.layers.floating;
     ui.extra(node).source = opener;
-    if (s.from) |p| {
+    if (nested) {
+        // Without room on either side, as on a phone, it goes under its item.
+        const r = ui.host.frame.?.bounds(opener) orelse types.ComputedLayout{};
+        const room = @max(r.x, ui.host.view.width - r.x - r.width);
+        ui.extra(node).place.?.side = if (room < SUB_WIDTH + 16) .below else .right;
+        ui.look(node).min_width = SUB_WIDTH;
+    } else if (s.from) |p| {
         ui.extra(node).place.?.x = p[0];
         ui.extra(node).place.?.y = p[1];
         ui.extra(node).place.?.gap = 0;
@@ -581,39 +636,62 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
     node.props.name = name;
     var chosen: ?usize = null;
     const height: f64 = @max(0, ui.size(node)[1] - 8);
-    const limit = @as(f64, @floatFromInt(items.len * CHOICE_HEIGHT)) - height;
+    const limit = topOf(items, items.len) - height;
+    // Keys pressed in a menu that opened from this one are not for this one.
+    const mine = s.sub == null or std.mem.indexOfScalar(u32, ui.input.path, s.sub_list) == null;
+    const pointed = !std.mem.eql(f32, &s.pointer, &ui.host.pointer);
+    s.pointer = ui.host.pointer;
 
     const last = items.len - 1;
     s.at = @min(s.at, last);
     const before = s.at;
     if (!s.entered) s.step(items, s.at, 1);
-    if (ui.pressed(node, "ArrowDown")) s.step(items, s.at + 1, 1);
-    if (ui.pressed(node, "ArrowUp")) s.step(items, s.at + last, last);
-    if (ui.pressed(node, "Home")) s.step(items, 0, 1);
-    if (ui.pressed(node, "End")) s.step(items, last, last);
-    if (ui.typed(node)) |letter| for (1..items.len + 1) |i| {
-        const to = (s.at + i) % items.len;
-        if (items[to].disabled or !std.ascii.startsWithIgnoreCase(items[to].label, letter)) continue;
-        s.at = to;
-        break;
-    };
-    const moved = s.at != before or !s.entered;
+    if (mine) {
+        if (ui.pressed(node, "ArrowDown")) s.step(items, s.at + 1, 1);
+        if (ui.pressed(node, "ArrowUp")) s.step(items, s.at + last, last);
+        if (ui.pressed(node, "Home")) s.step(items, 0, 1);
+        if (ui.pressed(node, "End")) s.step(items, last, last);
+        if (ui.typed(node)) |letter| for (1..items.len + 1) |i| {
+            const to = (s.at + i) % items.len;
+            if (items[to].disabled or !std.ascii.startsWithIgnoreCase(items[to].label, letter)) continue;
+            s.at = to;
+            break;
+        };
+    }
+    if (nested and mine and ui.pressed(node, "ArrowLeft")) {
+        s.* = .{};
+        ui.refresh();
+        return null;
+    }
+    const moved = s.at != before or (!s.entered and !s.beside);
     var inside = false;
     if (moved and height > 0) {
-        const top: f64 = @floatFromInt(s.at * CHOICE_HEIGHT);
+        const top = topOf(items, s.at);
         s.offset = std.math.clamp(s.offset, @max(0, top + CHOICE_HEIGHT - height), top);
     }
+    var number_of: usize = 0;
     for (items, 0..) |item, i| {
+        if (i > 0 and item.apart) {
+            _ = ui.begin(null, .box, .{ .height = .{ .number = LINE_HEIGHT }, .padding = .{ .uniform = 4 } });
+            _ = ui.add(null, .box, .{ .height = .{ .number = 1 }, .background = .token(Token.border) });
+            ui.end();
+        }
+        defer number_of += 1 + countItems(item.items);
+        const more = item.items.len > 0 and !item.disabled;
         const option = ui.begin(i, .box, item_look);
         defer ui.end();
-        const on = states(.{ .selected = selected == i, .disabled = item.disabled });
+        const on = states(.{ .selected = selected == i or s.sub == i, .disabled = item.disabled, .expanded = s.sub == i });
         option.props.name = item.label;
         option.props.action = item.action;
         option.props.states = on;
         option.props.tab_index = if (i == s.at) 0 else -1;
         if (item.icon) |kind| icon(ui, kind, 16, tint(.item_text), on);
         caption(ui, item.label, tint(.item_text), on);
-        if (ui.keysFor(item.action, item.shortcut)) |keys| {
+        if (item.items.len > 0) {
+            ui.extra(option).collection = .{ .branch = true };
+            _ = ui.add(null, .box, .{ .flex = 1, .min_width = 12 });
+            icon(ui, .chevron_right, 14, tint(.item_text), on);
+        } else if (ui.keysFor(item.action, item.shortcut)) |keys| {
             _ = ui.add(null, .box, .{ .flex = 1, .min_width = 12 });
             const hint = ui.add(null, .text, .{ .color = tint(.item_text), .size = 12 });
             hint.props.content = keysLabel(ui, keys);
@@ -621,15 +699,47 @@ fn choices(ui: *Ui, comptime menu_role: bool, name: []const u8, items: []const I
             option.props.description = hint.props.content;
         }
         if (moved and i == s.at) ui.focus(option);
-        if (ui.clicked(option)) chosen = i;
+        const inner = ui.state("sub", Choices, .{});
+        if (ui.clicked(option) or (more and ui.focused(option) and ui.pressed(option, "ArrowRight"))) {
+            if (more) {
+                s.sub = i;
+                s.at = i;
+                inner.* = .{ .open = true };
+                ui.refresh();
+            } else chosen = number_of;
+        }
+        if (ui.hovered(option)) {
+            const now = ui.time() orelse REST;
+            if (pointed and s.rest != i) {
+                s.rest = i;
+                s.since = if (ui.time() == null) 0 else now;
+            }
+            if (s.rest == i and s.sub != i and (more or s.sub != null)) {
+                if (now - s.since < REST) ui.wake(REST - (now - s.since)) else {
+                    s.sub = if (more) i else null;
+                    inner.* = .{ .open = more, .beside = true };
+                    ui.refresh();
+                }
+            }
+        }
+        if (s.sub == i) {
+            if (choices(ui, menu_role, true, item.label, item.items, null, inner)) |k| chosen = number_of + 1 + k;
+            inside = inside or inner.inside;
+            s.sub_list = if (inner.open) ui.last().id else 0;
+            if (!inner.open) {
+                s.sub = null;
+                if (!mine) ui.focus(option);
+            }
+        } else if (inner.open) inner.* = .{};
         inside = inside or ui.focused(option);
     }
-    s.entered = height > 0;
+    s.entered = height > 0 and !s.beside;
+    s.inside = inside;
     _ = ui.scrolled(node, &s.offset, limit);
     s.offset = std.math.clamp(s.offset, 0, @max(0, limit));
     node.props.scroll_top = @floatCast(s.offset);
     // The Tab key went on to something else.
-    const left = !moved and !inside and ui.host.focus_after == null and ui.host.viewer.core.focus_node != null and ui.host.viewer.core.modality == .keyboard;
+    const left = !moved and !inside and !nested and ui.host.focus_after == null and ui.host.viewer.core.focus_node != null and ui.host.viewer.core.modality == .keyboard;
     if (chosen != null or ui.dismissed(node) or left) {
         s.* = .{};
         ui.refresh();
@@ -679,7 +789,7 @@ pub fn select(ui: *Ui, key: anytype, o: Select) ?usize {
         return null;
     };
     for (items, o.labels) |*item, label| item.* = .{ .label = label };
-    const chosen = choices(ui, false, o.name, items, at, s) orelse return null;
+    const chosen = choices(ui, false, false, o.name, items, at, s) orelse return null;
     return if (chosen != at) chosen else null;
 }
 
@@ -829,15 +939,21 @@ pub fn menu(ui: *Ui, key: anytype, o: Button, items: []const Item) ?usize {
     const s = ui.state("choices", Choices, .{});
     if (ui.clicked(node)) s.toggle(0);
     if (s.open) node.props.states = states(.{ .expanded = true, .selected = o.selected, .disabled = o.disabled });
-    if (choices(ui, true, o.label, items, null, s)) |i| return i;
+    if (choices(ui, true, false, o.label, items, null, s)) |i| return i;
     return if (o.disabled) null else byKeys(ui, items);
 }
 
 fn byKeys(ui: *Ui, items: []const Item) ?usize {
     var chosen: ?usize = null;
-    for (items, 0..) |item, i| if (ui.command(item.action, item.shortcut) and !item.disabled) {
-        chosen = i;
-    };
+    var at: usize = 0;
+    for (items) |item| {
+        if (item.items.len == 0) {
+            if (ui.command(item.action, item.shortcut) and !item.disabled) chosen = at;
+        } else if (!item.disabled) {
+            if (byKeys(ui, item.items)) |i| chosen = at + 1 + i;
+        }
+        at += 1 + countItems(item.items);
+    }
     return chosen;
 }
 
@@ -856,7 +972,7 @@ pub fn contextMenu(ui: *Ui, node: *const Node, name: []const u8, items: []const 
     defer ui.endGroup();
     const s = ui.state("choices", Choices, .{});
     if (ui.menuAsked(node)) |at| s.* = .{ .open = true, .from = at };
-    if (choices(ui, true, name, items, null, s)) |i| return i;
+    if (choices(ui, true, false, name, items, null, s)) |i| return i;
     return if (std.mem.indexOfScalar(u32, ui.input.path, node.id) != null) byKeys(ui, items) else null;
 }
 

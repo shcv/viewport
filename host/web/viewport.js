@@ -108,6 +108,10 @@ function updateControl(el, n, parent, active, composing, prefix) {
     attr(el, "aria-pressed", n.selected || n.toggle ? !!n.selected : null);
     attr(el, "aria-expanded", n.expanded || null);
   }
+  if (n.role === "menuitem" && n.collection?.branch) {
+    attr(el, "aria-haspopup", "menu");
+    attr(el, "aria-expanded", !!n.expanded);
+  }
   if (n.role === "heading") attr(el, "aria-level", n.level ?? 2);
   if (n.role === "combobox") {
     attr(el, "aria-expanded", !!n.expanded);

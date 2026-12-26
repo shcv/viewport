@@ -136,6 +136,140 @@ test "a menu opens in its own layer, and the keyboard and pointer work it" {
     try t.expectEqual(@as(?usize, 2), app.command);
 }
 
+test "menus in menus, by keyboard, by pointer and by name" {
+    const Nested = struct {
+        chosen: ?usize = null,
+        time: ?f64 = 1000,
+        width: f32 = 700,
+
+        const items = [_]w.Item{
+            .{ .label = "New", .shortcut = "mod+n" },
+            .{ .label = "Export", .apart = true, .items = &.{
+                .{ .label = "Picture", .items = &.{ .{ .label = "PNG", .action = "export.png", .shortcut = "mod+e" }, .{ .label = "SVG" } } },
+                .{ .label = "Text" },
+            } },
+            .{ .label = "Import", .disabled = true, .items = &.{.{ .label = "Hidden", .shortcut = "mod+i" }} },
+            .{ .label = "Close" },
+        };
+
+        fn step(app: *@This(), host: *Host, e: ui_mod.Event) !void {
+            try host.begin(.{ .width = app.width, .height = 400, .time = app.time }, e);
+            while (try host.next()) |ui| {
+                _ = w.row(ui, 0);
+                if (w.menu(ui, "file", .{ .label = "File" }, &items)) |i| app.chosen = i;
+                ui.end();
+            }
+            _ = try host.finish();
+        }
+        fn key(app: *@This(), host: *Host, name: []const u8, modifiers: u32) !void {
+            try app.step(host, .{ .input = .{ .input = .{ .kind = .key, .key_name = name, .modifiers = modifiers } } });
+        }
+        fn over(app: *@This(), host: *Host, name: []const u8) !void {
+            const b = (try find(host, .menuitem, name)).?.bounds;
+            try app.step(host, .{ .input = .{ .input = .{ .kind = .pointer_move, .x = b.x + 20, .y = b.y + 10 } } });
+        }
+        fn rest(app: *@This(), host: *Host, ms: f64) !void {
+            app.time.? += ms;
+            try app.step(host, .frame);
+        }
+        fn click(app: *@This(), host: *Host, role: types.Role, name: []const u8) !void {
+            const b = (try find(host, role, name)).?.bounds;
+            for ([_]types.InputKind{ .pointer_down, .pointer_up }) |kind| {
+                try app.step(host, .{ .input = .{ .input = .{ .kind = kind, .x = b.x + 20, .y = b.y + 10, .buttons = if (kind == .pointer_down) 1 else 0 } } });
+            }
+            app.time.? += 1000; // Until it is where it should be.
+            try app.step(host, .frame);
+        }
+        fn layers(host: *const Host) usize {
+            return host.frame.?.layers.items.len;
+        }
+    };
+    const beside = struct {
+        /// Where what is in Export opens, in a window this wide.
+        fn beside(app: *Nested, host: *Host, width: f32) !types.ComputedLayout {
+            app.width = width;
+            try app.step(host, .none);
+            if (Nested.layers(host) > 1) for (0..2) |_| try app.key(host, "Escape", 0);
+            try app.click(host, .button, "File");
+            try app.key(host, "ArrowDown", 0);
+            try app.key(host, "ArrowRight", 0);
+            return (try find(host, .menuitem, "Text")).?.bounds;
+        }
+    }.beside;
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Nested = .{};
+    try app.step(&host, .none);
+    try app.click(&host, .button, "File");
+    // The line takes space between the first two.
+    const first = (try find(&host, .menuitem, "New")).?.bounds;
+    try t.expectEqual(first.y + first.height + 9, (try find(&host, .menuitem, "Export")).?.bounds.y);
+    try app.key(&host, "ArrowDown", 0);
+    try app.key(&host, "ArrowRight", 0);
+    try t.expectEqualStrings("Picture", try focusName(&host));
+    try t.expectEqual(3, Nested.layers(&host));
+    // Only the menu with the focus moves.
+    try app.key(&host, "ArrowDown", 0);
+    try t.expectEqualStrings("Text", try focusName(&host));
+    try app.key(&host, "p", 0);
+    try app.key(&host, "Enter", 0);
+    try t.expectEqualStrings("PNG", try focusName(&host));
+    try t.expectEqual(4, Nested.layers(&host));
+    try app.key(&host, "ArrowLeft", 0);
+    try t.expectEqualStrings("Picture", try focusName(&host));
+    try app.key(&host, "ArrowRight", 0);
+    try app.key(&host, "End", 0);
+    try app.key(&host, "Enter", 0);
+    try t.expectEqualStrings("SVG", w.itemAt(&Nested.items, app.chosen.?).?.label);
+    try t.expectEqual(1, Nested.layers(&host));
+    try t.expectEqualStrings("File", try focusName(&host));
+
+    // By pointer, after it rests. The way into the open menu may cross others.
+    try app.click(&host, .button, "File");
+    try app.over(&host, "Export");
+    try t.expectEqual(2, Nested.layers(&host));
+    try app.rest(&host, 250);
+    try t.expectEqual(3, Nested.layers(&host));
+    try t.expectEqualStrings("New", try focusName(&host));
+    try app.rest(&host, 1000);
+    try app.over(&host, "Close");
+    try app.rest(&host, 50);
+    try app.over(&host, "Text");
+    try app.rest(&host, 1000);
+    try t.expectEqual(3, Nested.layers(&host));
+    try app.over(&host, "Close");
+    try app.rest(&host, 250);
+    try t.expectEqual(2, Nested.layers(&host));
+    try app.over(&host, "Import");
+    try app.rest(&host, 1000);
+    try t.expectEqual(2, Nested.layers(&host));
+    try app.over(&host, "Export");
+    try app.rest(&host, 250);
+    try app.rest(&host, 1000);
+    try app.click(&host, .menuitem, "Text");
+    try t.expectEqualStrings("Text", w.itemAt(&Nested.items, app.chosen.?).?.label);
+    try t.expectEqual(1, Nested.layers(&host));
+
+    // Beside it if there is room, else under it.
+    const right = try beside(&app, &host, 700);
+    try t.expect(right.x >= (try find(&host, .menuitem, "Export")).?.bounds.x + 100);
+    const under = try beside(&app, &host, 240);
+    const item = (try find(&host, .menuitem, "Export")).?.bounds;
+    try t.expect(under.width >= 150 and under.y >= item.y + item.height and under.x + under.width <= 240);
+
+    for (0..2) |_| try app.key(&host, "Escape", 0);
+    // Closed, by key and by name. What is in a disabled item is off too.
+    app.chosen = null;
+    try app.key(&host, "i", types.Modifiers.control);
+    try t.expectEqual(null, app.chosen);
+    try app.key(&host, "e", types.Modifiers.control);
+    try t.expectEqualStrings("PNG", w.itemAt(&Nested.items, app.chosen.?).?.label);
+    app.chosen = null;
+    try app.step(&host, .{ .action = "export.png" });
+    try t.expectEqualStrings("PNG", w.itemAt(&Nested.items, app.chosen.?).?.label);
+    try t.expectEqual(null, w.itemAt(&Nested.items, 10));
+}
+
 test "a long list fits the window and follows the keyboard and wheel" {
     var host = try Host.init(t.allocator);
     defer host.deinit();

@@ -1004,7 +1004,11 @@ export fn vp_select(app: *App, key: [*c]const u8, name: [*c]const u8, labels: ?[
     return widgets.select(ui, keyOf(key), .{ .name = str(ui, name), .labels = strings(ui, labels, count), .selected = selected }) orelse selected;
 }
 
-fn menuItems(ui: *vp.ui.Ui, items: ?[*]const c.VpItem, count: usize) []const widgets.Item {
+fn menuItems(ui: *vp.ui.Ui, items: ?[*]const c.VpItem, count: usize, depth: u8) []const widgets.Item {
+    if (depth > 8) {
+        ui.fail(error.TreeTooDeep);
+        return &.{};
+    }
     const from = items orelse return &.{};
     const list = ui.arena.alloc(widgets.Item, count) catch |err| {
         ui.fail(err);
@@ -1015,18 +1019,20 @@ fn menuItems(ui: *vp.ui.Ui, items: ?[*]const c.VpItem, count: usize) []const wid
         .shortcut = if (given.shortcut != null) str(ui, given.shortcut) else null,
         .action = if (given.action != null) str(ui, given.action) else null,
         .disabled = given.disabled != 0,
+        .apart = given.apart != 0,
+        .items = menuItems(ui, given.items, given.count, depth + 1),
     };
     return list;
 }
 
 export fn vp_menu(app: *App, key: [*c]const u8, label: [*c]const u8, items: ?[*]const c.VpItem, count: usize) usize {
-    const ui = build(app) orelse return count;
-    return widgets.menu(ui, keyOf(key), .{ .label = str(ui, label) }, menuItems(ui, items, count)) orelse count;
+    const ui = build(app) orelse return NONE;
+    return widgets.menu(ui, keyOf(key), .{ .label = str(ui, label) }, menuItems(ui, items, count, 0)) orelse NONE;
 }
 
 export fn vp_context_menu(app: *App, id: u32, name: [*c]const u8, items: ?[*]const c.VpItem, count: usize) usize {
-    const ui, const node = nodeOf(app, id) orelse return count;
-    return widgets.contextMenu(ui, node, str(ui, name), menuItems(ui, items, count)) orelse count;
+    const ui, const node = nodeOf(app, id) orelse return NONE;
+    return widgets.contextMenu(ui, node, str(ui, name), menuItems(ui, items, count, 0)) orelse NONE;
 }
 
 export fn vp_dialog(app: *App, key: [*c]const u8, title: [*c]const u8, width: f32) u32 {
@@ -1249,7 +1255,7 @@ export fn vp_table(app: *App, key: [*c]const u8, out: *c.VpTable) void {
         .current = someOf(out.current),
         .multiple = out.multiple != 0,
         .empty = str(ui, out.empty),
-        .menu = menuItems(ui, out.menu, out.menu_count),
+        .menu = menuItems(ui, out.menu, out.menu_count, 0),
     });
     out.first = t.first;
     out.end = t.end;

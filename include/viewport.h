@@ -425,18 +425,24 @@ size_t vp_tabs(VpUi *ui, const char *key, const char *name, const char *const *l
 double vp_number(VpUi *ui, const char *key, const char *name, double value, double min, double max, double step, uint32_t decimals);
 /* Returns the new choice, or selected. count means none is selected. */
 size_t vp_select(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected);
+#define VP_NONE ((size_t)-1)
 typedef struct VpItem {
     const char *label;
     const char *shortcut; /* Keys that choose it, as for vp_shortcut, also while the menu is closed. Or null. */
     const char *action;   /* Its name for agents, or null. */
     uint32_t disabled;
+    uint32_t apart;             /* Draw a line above it. */
+    const struct VpItem *items; /* A menu of its own, beside this one. The item itself is never chosen. */
+    size_t count;
 } VpItem;
-/* A button that opens a list of commands. Returns the one chosen, or count. */
+/* A button that opens a list of commands. Returns the number of the one chosen,
+ * or VP_NONE. They count from the top, and what is in an item right after it, so
+ * in a menu without others in it these are the places in items. */
 size_t vp_menu(VpUi *ui, const char *key, const char *label, const VpItem *items, size_t count);
 /* A menu for what an element shows. The user asks for it with the right button,
  * a long press or the menu key: send a "menu" event. Call this after building
  * what is in the element, before vp_close. The shortcuts work while the focus
- * is on it or inside it. Returns the one chosen, or count. */
+ * is on it or inside it. Returns the same as vp_menu. */
 size_t vp_context_menu(VpUi *ui, uint32_t id, const char *name, const VpItem *items, size_t count);
 /* One of a few, all in view. */
 size_t vp_radio(VpUi *ui, const char *key, const char *name, const char *const *labels, size_t count, size_t selected, uint32_t disabled);
@@ -563,7 +569,6 @@ void vp_list_close(VpUi *ui, const VpList *list);
  *     if (done.pick) selected = walls[done.first].id;
  *
  * Arrow keys move by cell. Enter, F2, a double click or typing changes one. */
-#define VP_NONE ((size_t)-1)
 enum VpColumnFlag {
     VP_COLUMN_RIGHT = 1,    /* Text against the right side, for numbers. */
     VP_COLUMN_HIDDEN = 2,

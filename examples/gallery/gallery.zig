@@ -187,10 +187,23 @@ pub const Gallery = struct {
             const more = [_]w.Item{
                 .{ .label = "Press", .shortcut = "mod+enter" },
                 .{ .label = "Start again", .icon = .undo },
-                .{ .label = "Not now", .disabled = true },
+                .{ .label = "Go to", .apart = true, .items = &.{
+                    .{ .label = "Form" },
+                    .{ .label = "Table", .items = &.{ .{ .label = "The first part" }, .{ .label = "The last part" } } },
+                } },
+                .{ .label = "Not now", .disabled = true, .apart = true },
             };
-            if (w.menu(ui, "more", .{ .label = "More", .icon = .menu }, &more)) |i| if (i == 0) g.press(ui) else {
-                g.presses = 0;
+            if (w.menu(ui, "more", .{ .label = "More", .icon = .menu }, &more)) |i| switch (i) {
+                0 => g.press(ui),
+                1 => g.presses = 0,
+                else => {
+                    const name = w.itemAt(&more, i).?.label;
+                    if (std.mem.eql(u8, name, "Form")) g.go(ui, 1) else {
+                        const last = std.mem.eql(u8, name, "The last part");
+                        if (g.order.items.len > 0) g.current = g.parts.items[g.order.items[if (last) g.order.items.len - 1 else 0]].id;
+                        g.go(ui, 2);
+                    }
+                },
             };
             const pressed = w.text(ui, print(ui, "Pressed {d} times", .{g.presses}));
             pressed.props.role = .status;

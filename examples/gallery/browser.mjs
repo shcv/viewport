@@ -93,6 +93,33 @@ try {
     await by("checkbox", "Dark theme").click();
     await by("button", "Done").click();
 
+    // A menu in a menu in a menu, by keyboard and by resting the pointer.
+    await by("button", "More").first().click();
+    const go = by("menuitem", "Go to");
+    assert.equal(await go.getAttribute("aria-haspopup"), "menu");
+    for (const k of ["ArrowUp", "ArrowRight", "ArrowDown", "ArrowRight"]) await key(k);
+    assert.equal(await focused(), "The first part");
+    assert.equal(await go.getAttribute("aria-expanded"), "true");
+    await key("ArrowLeft");
+    assert.equal(await focused(), "Table");
+    await key("Escape");
+    assert.equal(await focused(), "Go to");
+    await key("Escape");
+    assert.equal(await by("menu", "More").count(), 0);
+    await by("button", "More").first().click();
+    await rest(); // It grows, and is only then where it says.
+    const over = async item => { const b = await item.boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 4 }); };
+    await over(go);
+    await by("menuitem", "Form").waitFor();
+    await rest();
+    await over(by("menuitem", "Table"));
+    await by("menuitem", "The last part").waitFor();
+    await rest();
+    await by("menuitem", "The last part").click();
+    assert.equal(await by("tab", "Table").getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByRole("menu").count(), 0);
+    await open("Controls");
+
     // Commands have suggested keys, some of them in a row, and the user's own.
     const tab = name => by("tab", name).getAttribute("aria-selected");
     await key("g");
