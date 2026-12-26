@@ -69,6 +69,7 @@ src/
     place.zig                Where an element with a `place` goes
     editor.zig, field.zig    Text editing state; caret, selection and scroll geometry
     pictures.zig             Pictures from the app, by slot, and how they fit a box
+    effects.zig              Effects from the app, by slot, and their input. ../gfx/src/effect.rs checks them
     shape.zig                Outlines to pixels and hits; tiles are made in gpu/scene.zig
     look_test.zig            Whole-frame tests of layout, look and input properties
     paragraph.zig            Wrapping, clipping, "…" and shrinking for labels
@@ -86,6 +87,7 @@ src/
       atlas.zig               Alpha-only glyph atlas, grown as glyphs are needed
       instances.zig           C layout of the instances the shaders read
       rect.wgsl, glyph.wgsl   Shaders, compiled by ../gfx
+      effect_input.wgsl       What the effects of apps can use; the other effect_*.wgsl connect them to the shaders
   main.zig                  Root module, re-exports all public symbols
   embedded_c.zig            The C interface (../include/viewport.h); build with `zig build c`
   vendor/isoform/           Copied by ../tools/vendor-isoform.sh; do not edit

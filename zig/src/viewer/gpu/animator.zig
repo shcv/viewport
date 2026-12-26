@@ -77,6 +77,7 @@ pub fn finite(p: Pose) Pose {
 pub const Picture = struct {
     rects: std.ArrayList(scene.RectPrimitive) = .empty,
     glyphs: std.ArrayList(scene.GlyphPrimitive) = .empty,
+    paints: std.ArrayList(scene.Paint) = .empty,
     clip: scene.ClipRect = .FULL,
     /// The point it scales around.
     origin: [2]f32 = .{ 0, 0 },
@@ -84,6 +85,7 @@ pub const Picture = struct {
     fn deinit(self: *Picture, a: Allocator) void {
         self.rects.deinit(a);
         self.glyphs.deinit(a);
+        self.paints.deinit(a);
     }
 };
 

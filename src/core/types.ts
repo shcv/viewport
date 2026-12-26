@@ -93,6 +93,15 @@ export interface ShadowStyle {
   color: string | number; // color string or slot ref
 }
 
+/** Colors part of an element with a function in a slot. The plain color shows
+ * where there are no effects, as in all viewers here. */
+export interface EffectStyle {
+  slot: number;
+  on?: 'background' | 'border' | 'text';
+  /** Up to eight, which mean what the function makes of them. */
+  values?: number[];
+}
+
 /** Every side; or vertical, horizontal; or top, right, bottom, left. */
 export type Spacing = number | [number, number] | [number, number, number, number];
 
@@ -285,6 +294,7 @@ export interface NodeProps {
   corners?: Corners;
   background?: string | number;
   shadow?: ShadowStyle;
+  effect?: EffectStyle;
   pose?: Pose;
   transition?: Transition;
   /** The pose it starts from when it first appears. */

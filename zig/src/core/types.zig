@@ -503,6 +503,17 @@ pub const ShadowStyle = struct {
     color: ColorRef = .{ .literal = "#00000040" },
 };
 
+// ── Effect ─────────────────────────────────────────────────────────
+
+/// Colors part of an element with a function that the app supplied. The plain
+/// color of that part shows until it is ready, and where there are no effects.
+pub const Effect = struct {
+    slot: u32,
+    on: enum { background, border, text } = .background,
+    /// Up to eight, which mean what the function makes of them.
+    values: []const f32 = &.{},
+};
+
 // ── Text runs: inline styled spans within a text node ──────────────
 //
 // Mirrors ../../../src/core/text-runs.ts + the `TextRun` shape in
@@ -554,6 +565,7 @@ pub const NodeProps = struct {
     corners: ?Corners = null,
     background: ?ColorRef = null,
     shadow: ?ShadowStyle = null,
+    effect: ?Effect = null,
     pose: ?Pose = null,
     transition: ?Transition = null,
     /// The pose it starts from when it first appears, and the one it leaves in
@@ -672,7 +684,7 @@ pub const Look = Part(&.{
     "height",        "flex",          "min_width",   "min_height", "max_width",  "max_height",
     "face",          "size",          "weight",      "color",      "decoration", "text_align",
     "text_overflow", "min_text_size", "line_height", "italic",     "fit",        "cursor",
-    "pose",          "transition",    "enter",       "exit",
+    "pose",          "transition",    "enter",       "exit",       "effect",
 });
 
 /// What belongs to one element.

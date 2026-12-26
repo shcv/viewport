@@ -60,6 +60,7 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
             type: 'box',
             props: {
               shadow: { x: 0, y: 2, blur: 8, color: '#00000055' },
+              effect: { slot: 300, on: 'text', values: [0.5, 2] },
               borderRadius: 6,
               corners: ['cut', 'round', 'square', 'round'],
             },

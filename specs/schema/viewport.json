@@ -141,7 +141,8 @@
       {"id": 35, "name": "transition", "kind": {"type": "message", "message": "Transition", "length_encoding": "varint"}, "optional": true},
       {"id": 36, "name": "enter", "kind": {"type": "message", "message": "Pose", "length_encoding": "varint"}, "optional": true},
       {"id": 37, "name": "exit", "kind": {"type": "message", "message": "Pose", "length_encoding": "varint"}, "optional": true},
-      {"id": 38, "name": "corners", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "How borderRadius shapes each corner. Two bits each, from the lowest: top left, top right, bottom right, bottom left. 0 round, 1 cut, 2 square."}
+      {"id": 38, "name": "corners", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "How borderRadius shapes each corner. Two bits each, from the lowest: top left, top right, bottom right, bottom left. 0 round, 1 cut, 2 square."},
+      {"id": 39, "name": "effect", "kind": {"type": "message", "message": "Effect", "length_encoding": "varint"}, "optional": true}
     ]},
     {"name": "Own", "unknown_policy": "skip", "doc": "What belongs to one element.", "fields": [
       {"id": 1, "name": "content", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
@@ -187,6 +188,11 @@
       {"id": 3, "name": "blur", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": false},
       {"id": 4, "name": "color", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 5, "name": "colorSlot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true}
+    ]},
+    {"name": "Effect", "unknown_policy": "skip", "doc": "Colors part of an element with the function in a slot.", "fields": [
+      {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "on", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Absent: background."},
+      {"id": 3, "name": "values", "bind_type": 10, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "fixed", "width": 4}}, "optional": true, "doc": "At most 8."}
     ]},
     {"name": "Run", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "text", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": false},
@@ -286,6 +292,7 @@
       "Cursor": {"width": 1, "signed": false, "open": true, "variants": {"default": 0, "pointer": 1, "text": 2, "crosshair": 3, "grab": 4, "grabbing": 5, "move": 6, "ew-resize": 7, "ns-resize": 8, "nwse-resize": 9, "nesw-resize": 10, "not-allowed": 11, "wait": 12, "none": 13}},
       "Direction": {"width": 1, "signed": false, "open": true, "variants": {"row": 0, "column": 1}},
       "Easing": {"width": 1, "signed": false, "open": true, "variants": {"out": 0, "in-out": 1, "linear": 2, "spring": 3}},
+      "EffectPart": {"width": 1, "signed": false, "open": true, "variants": {"background": 0, "border": 1, "text": 2}},
       "Fit": {"width": 1, "signed": false, "open": true, "variants": {"contain": 0, "cover": 1, "fill": 2}},
       "Icon": {"width": 1, "signed": false, "open": true, "variants": {"check": 0, "chevron-down": 1, "chevron-right": 2, "plus": 3, "minus": 4, "undo": 5, "redo": 6, "save": 7, "fit": 8, "plan": 9, "cube": 10, "split": 11, "close": 12, "grid": 13, "home": 14, "arrow-left": 15, "arrow-right": 16, "settings": 17, "menu": 18, "edit": 19, "folder": 20, "typography": 21}},
       "InputMode": {"width": 1, "signed": false, "open": true, "variants": {"text": 0, "decimal": 1, "numeric": 2, "tel": 3, "search": 4, "email": 5, "url": 6}},
@@ -319,6 +326,7 @@
     "fields": [
       {"message": "Collection", "field_id": 10, "enum": "Sort"},
       {"message": "Column", "field_id": 3, "enum": "ColumnType"},
+      {"message": "Effect", "field_id": 2, "enum": "EffectPart"},
       {"message": "Elements", "field_id": 3, "enum": "NodeType"},
       {"message": "Env", "field_id": 2, "enum": "SizeUnit"},
       {"message": "Env", "field_id": 14, "enum": "TextMetrics"},

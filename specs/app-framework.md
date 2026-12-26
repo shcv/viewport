@@ -578,12 +578,66 @@ The test was a neon style for the gallery (`examples/gallery/neon.zig`), first w
 gave the list above. It still takes longer than the standard one (106 µs against 68), because slanted tabs and the segments
 of sliders are outlines that need the size of the element, and so another pass.
 
-**Still missing,** until something needs it: gradients and patterns; letter spacing and capitals (the style changes the
-text itself); motion that goes on by itself; scroll bars and separators in the app's look; outlines that follow the
+**Still missing,** until something needs it (gradients and patterns are effects now, below): letter spacing and capitals (the style changes the
+text itself); scroll bars and separators in the app's look; outlines that follow the
 element's size without another pass; an app's colors in a viewer elsewhere, which needs a message.
 
 **Repeat this review after each batch of components**: which primitives were missing, which defaults were overridden
 often, and what can be simpler.
+
+### Effects (2026-12-26; level 1 built)
+
+Gradients, metal, shimmer and light that follows the pointer are too many to give each a property. Instead an app gives the
+viewer a function in WGSL, the shader language of WebGPU, that says what color a pixel has:
+
+```zig
+ui.effect(256, "fn effect(p: Pixel) -> vec4f { return mix(p.color, vec4f(1.0), exp(-distance(p.at, p.pointer) / 40.0)); }");
+ui.look(node).effect = .{ .slot = 256, .on = .text, .values = &.{ 0.5, 2 } };
+```
+
+- **The input** (`Pixel`, in `zig/src/viewer/gpu/effect_input.wgsl`): the place in the element and its size, the plain color,
+  the distance to the edge, the pointer, the time, how far a hover and a press have come, the size of a pixel, and eight
+  numbers of the element. `vp_noise` and `vp_random` are there too. Lengths are in layout units.
+- **On** the background, the border or the text (with icons). One effect for an element. The function replaces the color, and
+  the element's outline, letters and opacity still apply. Layout, clicks and screen readers do not know about it.
+- **The plain color shows** until the shader is ready, if it is refused, if the user turns effects off
+  (`effects.allowed`), in viewers without them, and in the CPU painter. So choose one that works alone.
+- **Checked before the driver sees it** (`gfx/src/effect.rs`, with naga, which wgpu uses anyway): only functions, constants
+  and types; no loops, recursion, discard or derivatives; no names of the viewer's; at most 1 KiB for a value and 4000
+  steps for a pixel, counted through calls and with all branches. It cannot read any picture, so it cannot see the page.
+- **Time** counts from 0 to an hour and starts again. Only effects whose source has the word `time` ask for more frames, and
+  only while they can be seen. It stands still at 0 for people who prefer less motion.
+- **Hover and press** take 150 ms, or the element's transition. They follow its states, so something that is not
+  interactive has none; it still has the pointer.
+- **No cost without effects.** With them, each run of boxes or letters with the same input is a draw call with 112 bytes of
+  input. In C: `vp_effect` and `VpNode.effect`.
+
+The test is the gallery's Materials page: four metals on titles, a gold button and slider, an engraved coin, and bars that
+light up. Four functions of 88 to 405 steps. Checking one takes 12 to 16 ms in a debug build, once. Drawing the page at
+2200 by 1520 pixels took less than 0.05 ms longer with effects than without, on a desktop graphics card. Chromium on that
+card kept 60 frames a second. With software rendering a page that always moves is slow (12 to 15 frames in Chromium).
+*Not measured:* phones, and small graphics units.
+
+**What else was considered.** A language of our own for formulas: rejected, because it tends to grow into scripts, and the
+standard one can be checked. WebAssembly: runs on the processor, too slow for each pixel. Unchecked shaders: an endless loop
+stops the whole screen on some systems. A list of properties as in CSS: never complete.
+
+**Risks that remain.** Drivers have bugs that a correct shader can hit. Many large effects over each other can be slow,
+though each is limited. The edge is exact only for boxes; for text and shapes it is that of the box around them.
+
+**Next levels,** which this leaves room for:
+
+1. Color a pixel (built).
+2. Read a picture as well: the element itself, what is behind it, or a video. For blur, glass, tilting cards, reflections.
+3. Many copies of something, placed by a function: particles.
+4. Remember the last picture: ripples, trails.
+
+Real 3D stays in areas that the app draws. **Local or streamed:** what must react within a frame and needs little data is an
+effect; what needs large models, much computing or private data is drawn at the app's side and sent as video, which is one
+more picture that an effect can read.
+
+Not done: a message for remote apps, which should have a limit on size and number and the viewer's consent, and dropping
+the frame rate where drawing is slow.
 
 ### Files, and closing the window (2026-12-26)
 

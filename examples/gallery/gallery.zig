@@ -8,6 +8,7 @@ const Node = vp.ui.Node;
 const Token = vp.slots.TokenSlot;
 const Drawing = @import("drawing.zig").Drawing;
 const neon = @import("neon.zig");
+const materials = @import("materials.zig");
 
 pub const Text = struct {
     bytes: [256]u8 = undefined,
@@ -46,7 +47,7 @@ const Line = union(enum) { part: usize, kind: usize };
 
 const Leaving = enum { open, close };
 
-const pages = [_][]const u8{ "Controls", "Form", "Table", "Drawing" };
+const pages = [_][]const u8{ "Controls", "Form", "Table", "Drawing", "Materials" };
 
 pub const Gallery = struct {
     allocator: std.mem.Allocator,
@@ -101,6 +102,7 @@ pub const Gallery = struct {
     then: ?Leaving = null,
 
     drawing: Drawing = .{},
+    materials: materials.Materials = .{},
 
     const Draft = struct {
         part: Part = .{},
@@ -154,12 +156,13 @@ pub const Gallery = struct {
             0 => g.controls(ui),
             1 => g.form(ui),
             2 => g.table(ui),
-            else => g.drawing.build(ui),
+            3 => g.drawing.build(ui),
+            else => g.materials.build(ui),
         }
         ui.end();
         ui.end();
         // Two keys, one after the other.
-        for ([_][]const u8{ "g c", "g f", "g t", "g d" }, 0..) |keys, i| {
+        for ([_][]const u8{ "g c", "g f", "g t", "g d", "g m" }, 0..) |keys, i| {
             if (ui.command(print(ui, "page.{s}", .{pages[i]}), keys)) g.go(ui, i);
         }
         if (g.appearance) g.appearanceDialog(ui);
@@ -185,7 +188,14 @@ pub const Gallery = struct {
     fn go(g: *Gallery, ui: *Ui, page: usize) void {
         g.page = page;
         g.status = .{};
+        g.recolor(ui);
         ui.refresh();
+    }
+
+    /// Two of the looks have colors of their own.
+    fn recolor(g: *Gallery, ui: *Ui) void {
+        const own: []const vp.embedded.Viewer.Colors.Color = if (g.page == 4) &materials.colors else if (g.neon) &neon.colors else &.{};
+        ui.host.viewer.setColors(.{ .light = own, .dark = own }) catch |err| ui.fail(err);
     }
 
     /// Show the first keys of a sequence while it waits for the rest.
@@ -746,8 +756,7 @@ pub const Gallery = struct {
         if (w.checkbox(ui, "dark", .{ .label = "Dark theme", .checked = g.dark })) g.dark = !g.dark;
         if (w.checkbox(ui, "neon", .{ .label = "Neon style", .checked = g.neon })) {
             g.neon = !g.neon;
-            const own: []const vp.embedded.Viewer.Colors.Color = if (g.neon) &neon.colors else &.{};
-            ui.host.viewer.setColors(.{ .light = own, .dark = own }) catch |err| ui.fail(err);
+            g.recolor(ui);
         }
         if (w.button(ui, "done", .{ .label = "Done", .primary = true }) or ui.dismissed(box)) {
             g.appearance = false;

@@ -15,6 +15,16 @@ pub(crate) fn backends(which: u32) -> Result<Backends, String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn report(problem: &str) { eprintln!("viewport: {problem}"); }
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console, js_name = error)]
+    fn report(problem: &str);
+}
+
 pub struct Device {
     pub(crate) gfx: Gfx,
     scene: Scene,
@@ -36,7 +46,8 @@ impl Device {
         let limits = self.gfx.device.limits();
         if list.atlas.is_null() || list.atlas_width.max(list.atlas_height) > limits.max_texture_dimension_2d ||
             (list.rect_count != 0 && list.rects.is_null()) || (list.glyph_count != 0 && list.glyphs.is_null()) ||
-            (list.layer_count != 0 && list.layers.is_null()) {
+            (list.layer_count != 0 && list.layers.is_null()) || (list.effect_count != 0 && list.effects.is_null()) ||
+            (list.paint_count != 0 && list.paints.is_null()) {
             return Err("invalid scene buffers".into());
         }
         // SAFETY: called only while the producer lends all buffers.
@@ -50,7 +61,9 @@ impl Device {
             Some(p) => painted = p.0.paint(frame),
             None => frame.clear([1.; 4]),
         })?;
-        painted.map(|_| drawn)
+        for problem in self.gfx.problems() { report(&problem); }
+        // Draw again until all effects are ready.
+        painted.map(|_| drawn && !self.gfx.waiting())
     }
 }
 

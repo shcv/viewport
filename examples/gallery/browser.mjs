@@ -406,6 +406,25 @@ try {
     await page.mouse.up();
     assert(await wide() < first - 100);
 
+    // Effects follow the pointer, and stand still otherwise. One that is
+    // refused would be an error in the console.
+    await open("Materials");
+    const coin = page.getByRole("img", { name: "A coin of Gold" });
+    const at = await coin.boundingBox();
+    const look = () => pixels({ x: at.x, y: at.y, width: at.width, height: at.height });
+    await page.mouse.move(1270, 790);
+    await page.waitForTimeout(300);
+    const dim = await look();
+    await page.waitForTimeout(200);
+    assert(dim.equals(await look()), "motion that nobody asked for");
+    await page.mouse.move(at.x + 60, at.y + 60);
+    assert(!dim.equals(await look()));
+    assert(dim.length > 30000, "the coin has only its plain color");
+    await by("tab", "Copper").click();
+    await page.getByRole("img", { name: "A coin of Copper" }).waitFor({ state: "attached" });
+    await open("Drawing");
+    await sound();
+
     // A phone, whose keyboard covers most of the page.
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForFunction(() => window.viewport.snapshot().ui.nodes.find(n => n.role === "separator")?.bounds.height === 12);
@@ -423,7 +442,7 @@ try {
     assert.equal(await focused(), "Quantity");
     await sound();
     assert.deepEqual(errors, []);
-    console.log("PASS  gallery: controls, dialog, text, form, table, drawing, touch and narrow layout");
+    console.log("PASS  gallery: controls, dialog, text, form, table, drawing, effects, touch and narrow layout");
   } catch (e) {
     console.error(errors.join("\n"));
     if (process.env.FAILURE_PNG) await page.screenshot({ path: process.env.FAILURE_PNG });

@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 6u
+#define VP_ABI_VERSION 7u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -62,6 +62,16 @@ typedef struct VpPicture {
     const uint8_t *pixels; /* Straight RGBA, 4 * width bytes in a row */
     uint32_t id, width, height, revision;
 } VpPicture;
+typedef struct VpEffectSource {
+    const uint8_t *source;
+    size_t len;
+    uint32_t id, revision;
+} VpEffectSource;
+/* The instances that an effect colors, and its input in target pixels. */
+typedef struct VpPaint {
+    float box[4], light[4], state[4], values[8], opacity[4];
+    uint32_t effect, glyphs, first, count;
+} VpPaint;
 typedef struct VpDrawList {
     const VpBoxInstance *rects;
     size_t rect_count;
@@ -73,6 +83,10 @@ typedef struct VpDrawList {
     uint32_t atlas_width, atlas_height, atlas_revision;
     const VpPicture *pictures; /* All that the app has, for a renderer to keep. */
     size_t picture_count;
+    const VpEffectSource *effects; /* All that the app has. */
+    size_t effect_count;
+    const VpPaint *paints; /* For each kind of instance in its order. */
+    size_t paint_count;
 } VpDrawList;
 typedef struct VpFrame {
     VpDrawList scene;
@@ -218,6 +232,15 @@ typedef struct VpMotion {
     uint32_t source; /* The element it comes from: poses scale around that one. */
 } VpMotion;
 
+/* Colors part of an element with a function given to vp_effect. The part's
+ * plain color shows until that is ready, and where there are no effects. */
+enum VpEffectPart { VP_ON_BACKGROUND, VP_ON_BORDER, VP_ON_TEXT };
+typedef struct VpEffect {
+    uint32_t id;
+    uint32_t part;
+    float values[8]; /* What the function makes of them. */
+} VpEffect;
+
 /* A parent precedes its children. The first node is the root (parent 0).
  * IDs 1..0x7fffffff are app-owned and must be unique across all layers.
  * Use the same IDs on the next frame to preserve focus and local history.
@@ -276,6 +299,7 @@ typedef struct VpNode {
     /* What the radius does to each corner: VP_CORNERS(VP_CUT, VP_ROUND, ...),
      * from the top left clockwise. Zero rounds all. */
     uint32_t corners;
+    const VpEffect *effect;
 } VpNode;
 
 enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
@@ -325,6 +349,13 @@ const char *vp_ui_error(const VpUi *ui);
  * use of that frame. The pixels are copied: straight RGBA, 4 * width * height
  * bytes. id is 1 to 0xffffff, your own choice. Without pixels it is removed. */
 int32_t vp_picture(VpUi *ui, uint32_t id, uint32_t width, uint32_t height, const uint8_t *rgba);
+
+/* Supply an effect, or replace it, when vp_picture may be called: a function
+ * in WGSL, "fn effect(p: Pixel) -> vec4f", that gives the color of a pixel.
+ * specs/app-framework.md says what it can use. It cannot have loops or
+ * variables outside functions. One that is refused leaves the plain color, and
+ * the window or page reports why. Without a source it is removed. */
+int32_t vp_effect(VpUi *ui, uint32_t id, const char *source);
 
 /* The viewport is in logical units. scale = physical / logical pixels.
  * Rebuild from current app data after consuming the preceding event.

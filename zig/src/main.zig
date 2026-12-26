@@ -29,6 +29,7 @@ pub const viewer_core = @import("viewer/viewer_core.zig");
 pub const interaction = @import("viewer/interaction.zig");
 pub const embedded = @import("viewer/embedded.zig");
 pub const pictures = @import("viewer/pictures.zig");
+pub const effects = @import("viewer/effects.zig");
 pub const Surface = @import("viewer/surface.zig").Surface;
 pub const semantics = @import("viewer/semantics.zig");
 pub const icons = @import("viewer/icons.zig");
@@ -149,6 +150,7 @@ test {
     _ = @import("source/path.zig");
     _ = @import("source/layer_test.zig");
     _ = @import("source/shape_test.zig");
+    _ = @import("source/effect_test.zig");
     _ = @import("source/forms.zig");
     _ = @import("source/form_test.zig");
     _ = @import("source/table.zig");

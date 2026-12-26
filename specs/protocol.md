@@ -454,7 +454,7 @@ evidence for every property is in `research/property-review.org`.
 | Group | Properties |
 |---|---|
 | Layout | `direction` `wrap` `justify` `align` `gap` `padding` |
-| Look | `border` `borderRadius` `corners` `background` `shadow` |
+| Look | `border` `borderRadius` `corners` `background` `shadow` `effect` |
 | Change over time | `pose` `transition` `enter` `exit` (§4.5) |
 | Layer and place | `layer` `place` (§4.6) |
 | Outline | `shape` (§4.8) |
@@ -474,6 +474,9 @@ evidence for every property is in `research/property-review.org`.
 - **`corners`** says what `borderRadius` does to each corner, from the top left clockwise: `round`, `cut` (straight across)
   or `square`. Borders, shadows, pictures and the focus ring follow. A viewer that does not know it rounds all.
 - **`shadow`** is full under the element, fades over `blur` on both sides of its edge, and takes no room.
+- **`effect`** colors the background, border or text with a function that the app supplied for a slot, and up to eight
+  numbers for it (`app-framework.md`, "Effects"). A viewer that has no such function, or no effects at all, shows the plain
+  color. No message carries the function yet, so apps in another process always get the plain color.
 - **`extent`** is `{width, height, x, y}`: the size of everything, and where the built part starts in it.
   `scrollTop` and `scrollLeft` count from that part, so they stay exact in a list of a billion rows.
   A viewer may show placeholders for what `extent` says exists and was not sent.

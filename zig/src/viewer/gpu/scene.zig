@@ -40,6 +40,7 @@ const viewer_core_mod = @import("../viewer_core.zig");
 const shape_mod = @import("../shape.zig");
 const atlas_mod = @import("atlas.zig");
 const pictures_mod = @import("../pictures.zig");
+const effects_mod = @import("../effects.zig");
 const text_stack_mod = @import("../text_stack.zig");
 const TextStack = text_stack_mod.TextStack;
 
@@ -123,6 +124,8 @@ pub const RectPrimitive = struct {
     /// Part of a shape.
     mask: ?Mask = null,
     picture: ?struct { id: u32, uv: atlas_mod.UvRect, scaled: bool = false } = null,
+    /// Which of the scene's paints colors it, counted from one.
+    paint: u32 = 0,
     clip: ClipRect,
 
     /// The coverage in the atlas, or null where all of it is covered. `uv` is
@@ -143,6 +146,21 @@ pub const GlyphPrimitive = struct {
     clip: ClipRect,
     /// It is being scaled, so it need not lie on whole pixels.
     scaled: bool = false,
+    paint: u32 = 0,
+};
+
+/// What the effect of one element gets, besides what is the same for all.
+pub const Paint = struct {
+    slot: u32,
+    box: ComputedLayout,
+    corner_radius: f32,
+    corners: u8,
+    values: [8]f32,
+    hover: f32,
+    press: f32,
+    opacity: f32 = 1,
+    /// It is drawn this much larger.
+    scale: f32 = 1,
 };
 
 pub const Layer = struct {
@@ -162,8 +180,12 @@ pub const Scene = struct {
     /// `fb.clear(surface)`.
     clear_color: Color,
     layers: std.ArrayList(Layer) = .empty,
+    paints: std.ArrayList(Paint) = .empty,
+    /// What is added next has this one.
+    paint: u32 = 0,
 
     pub fn deinit(self: *Scene) void {
+        self.paints.deinit(self.allocator);
         for (self.layers.items) |*layer| layer.deinit(self.allocator);
         self.layers.deinit(self.allocator);
     }
@@ -176,11 +198,13 @@ pub const Scene = struct {
     fn pushRect(self: *Scene, r: RectPrimitive) !void {
         const layer = try self.lastLayer();
         try layer.rects.append(self.allocator, r);
+        layer.rects.items[layer.rects.items.len - 1].paint = self.paint;
     }
 
     fn pushGlyph(self: *Scene, g: GlyphPrimitive) !void {
         const layer = try self.lastLayer();
         try layer.glyphs.append(self.allocator, g);
+        layer.glyphs.items[layer.glyphs.items.len - 1].paint = self.paint;
     }
 
     /// Total rect/glyph counts across all layers — handy for tests/logging.
@@ -209,6 +233,14 @@ const Mover = struct {
         const dx = @round(pose.x);
         const dy = @round(pose.y);
         return .{ .opacity = pose.opacity, .scale = pose.scale, .x = dx + origin[0] * (1 - pose.scale), .y = dy + origin[1] * (1 - pose.scale), .clip = clip };
+    }
+
+    fn applyTo(m: Mover, p: *Paint) void {
+        const b = p.box;
+        p.box = .{ .x = b.x * m.scale + m.x, .y = b.y * m.scale + m.y, .width = b.width * m.scale, .height = b.height * m.scale };
+        p.corner_radius *= m.scale;
+        p.scale *= m.scale;
+        p.opacity *= m.opacity;
     }
 
     fn apply(m: Mover, item: anytype) void {
@@ -290,6 +322,37 @@ const Builder = struct {
         return .from(self.ctx.resolveColorRef(ref orelse return null, states) orelse return null);
     }
 
+    /// What is drawn next has the element's effect, if that is for this part.
+    /// Returns whether it is.
+    fn paintWith(self: *Builder, node: *const RenderNode, part: @FieldType(types.Effect, "on"), states: []const []const u8) !bool {
+        const effect = node.look.effect orelse return false;
+        const m = self.motion orelse return false;
+        const all = m.effects orelse return false;
+        if (!all.allowed or effect.on != part or !all.map.contains(effect.slot)) return false;
+        var values: [8]f32 = @splat(0);
+        for (values[0..@min(8, effect.values.len)], effect.values[0..@min(8, effect.values.len)]) |*to, v| to.* = if (std.math.isFinite(v)) v else 0;
+        var hover = false;
+        var press = false;
+        for (states) |name| {
+            hover = hover or std.mem.eql(u8, name, "hover");
+            press = press or std.mem.eql(u8, name, "pressed");
+        }
+        const now = if (node.id == 0 or node.id >= animator_mod.UNSTABLE) null else m.animator.now;
+        const h, const p, const changes = try all.progress(node.id, hover, press, now, node.look.transition);
+        if (changes) m.animator.busy = true;
+        try self.scene.paints.append(self.scene.allocator, .{
+            .slot = effect.slot,
+            .box = node.computed_layout.?,
+            .corner_radius = node.look.border_radius orelse 0,
+            .corners = types.Corners.bits(node.look.corners),
+            .values = values,
+            .hover = h,
+            .press = p,
+        });
+        self.scene.paint = @intCast(self.scene.paints.items.len);
+        return true;
+    }
+
     fn build(self: *Builder, node: *RenderNode, clip: ClipRect) Error!void {
         const look = node.look;
         if (look.pose == null and look.transition == null and look.enter == null and look.exit == null) return self.draw(node, clip, null);
@@ -314,6 +377,7 @@ const Builder = struct {
         const layer = try self.scene.lastLayer();
         const r = layer.rects.items.len;
         const g = layer.glyphs.items.len;
+        const paints = self.scene.paints.items.len;
         const outer = .{ self.window, self.inside };
         // It may come into view, or out of it, when it moves.
         self.window = .FULL;
@@ -327,18 +391,23 @@ const Builder = struct {
             picture.glyphs.clearRetainingCapacity();
             try picture.rects.appendSlice(a, layer.rects.items[r..]);
             try picture.glyphs.appendSlice(a, layer.glyphs.items[g..]);
+            picture.paints.clearRetainingCapacity();
+            try picture.paints.appendSlice(a, self.scene.paints.items[paints..]);
+            for (picture.rects.items) |*item| item.paint -|= @intCast(paints);
+            for (picture.glyphs.items) |*item| item.paint -|= @intCast(paints);
             picture.clip = clip;
             picture.origin = origin;
         };
-        move(layer, r, g, .init(pose, origin, clip));
+        self.move(layer, r, g, paints, .init(pose, origin, clip));
     }
 
-    fn move(layer: *Layer, r: usize, g: usize, m: Mover) void {
+    fn move(self: *Builder, layer: *Layer, r: usize, g: usize, paints: usize, m: Mover) void {
         if (m.opacity <= 0 or m.scale <= 0) {
             layer.rects.shrinkRetainingCapacity(r);
             layer.glyphs.shrinkRetainingCapacity(g);
             return;
         }
+        for (self.scene.paints.items[paints..]) |*p| m.applyTo(p);
         for (layer.rects.items[r..]) |*item| m.apply(item);
         for (layer.glyphs.items[g..]) |*item| m.apply(item);
     }
@@ -351,19 +420,26 @@ const Builder = struct {
             try self.scene.layers.append(self.scene.allocator, .{});
             const layer = try self.scene.lastLayer();
             const r = layer.rects.items.len;
+            const paints = self.scene.paints.items.len;
+            try self.scene.paints.appendSlice(self.scene.allocator, it.picture.paints.items);
             for (it.picture.rects.items) |item| {
                 if (item.mask) |m| if (m.key) |key| {
                     if (self.atlas.lookupUvFor(key) == null) continue;
                     _ = self.atlas.shapePieces(key.style);
                 };
-                try layer.rects.append(self.scene.allocator, item);
+                var own = item;
+                if (own.paint != 0) own.paint += @intCast(paints);
+                try layer.rects.append(self.scene.allocator, own);
             }
             for (it.picture.glyphs.items) |glyph| {
                 // Text sizes may have changed since, and with them the atlas.
                 const key = glyph.atlas_key orelse continue;
-                if (self.atlas.lookupUvFor(key) != null) try layer.glyphs.append(self.scene.allocator, glyph);
+                if (self.atlas.lookupUvFor(key) == null) continue;
+                var own = glyph;
+                if (own.paint != 0) own.paint += @intCast(paints);
+                try layer.glyphs.append(self.scene.allocator, own);
             }
-            move(layer, r, 0, .init(it.pose, it.picture.origin, it.picture.clip));
+            self.move(layer, r, 0, paints, .init(it.pose, it.picture.origin, it.picture.clip));
         }
     }
 
@@ -385,10 +461,14 @@ const Builder = struct {
             if (node.look.shadow) |shadow| if (self.ctx.resolveColorRef(shadow.color, states)) |c| {
                 try self.buildShape(s, moved(rect, shadow.x, shadow.y), if (shadow.blur > 0) .{ .glow = shadow.blur } else .fill, Color.from(c), clip);
             };
-            if (if (shown) |now| now.background else self.colorOf(node.look.background, states)) |c| try self.buildShape(s, rect, .fill, c, clip);
+            const painted = try self.paintWith(node, .background, states);
+            defer self.scene.paint = 0;
+            if (if (shown) |now| now.background else self.colorOf(node.look.background, states)) |c| try self.buildShape(s, rect, .fill, c, clip) else if (painted) try self.buildShape(s, rect, .fill, .{ .a = 0 }, clip);
+            self.scene.paint = 0;
             if (node.look.border) |b| {
                 const c = if (shown) |now| now.border orelse Color{ .a = 0 } else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
                 const width = b.along();
+                _ = try self.paintWith(node, .border, states);
                 if (width > 0) try self.buildShape(s, rect, .{ .stroke = width }, c, clip);
             }
         }
@@ -405,7 +485,8 @@ const Builder = struct {
                 .clip = clip,
             });
         };
-        if (shape != null) {} else if (if (shown) |s| s.background else self.colorOf(node.look.background, states)) |bg| try self.scene.pushRect(.{
+        const painted = shape == null and try self.paintWith(node, .background, states);
+        if (shape != null) {} else if ((if (shown) |s| s.background else self.colorOf(node.look.background, states)) orelse if (painted) Color{ .a = 0 } else null) |bg| try self.scene.pushRect(.{
             .x = rect.x,
             .y = rect.y,
             .w = rect.width,
@@ -422,8 +503,11 @@ const Builder = struct {
             .stroke_axis = node.stroke_axis,
             .clip = clip,
         });
+        self.scene.paint = 0;
         if (shape == null) if (node.look.border) |b| {
             const bc = if (shown) |s| s.border orelse Color{ .a = 0 } else self.colorOf(b.color, states) orelse Color.from(paint.FALLBACK_BORDER);
+            _ = try self.paintWith(node, .border, states);
+            defer self.scene.paint = 0;
             if (b.even()) |width| {
                 if (width > 0) try self.pushStrokeRect(rect, width, bc, clip, radius, corners);
             } else for (b.lines(rect.x, rect.y, rect.width, rect.height)) |l| {
@@ -432,7 +516,11 @@ const Builder = struct {
         };
 
         switch (node.node_type) {
-            .text => try self.buildText(node, rect, clip),
+            .text => {
+                _ = try self.paintWith(node, .text, states);
+                defer self.scene.paint = 0;
+                try self.buildText(node, rect, clip);
+            },
             .separator => {
                 const c = self.ctx.resolveToken(.border, &.{}) orelse paint.FALLBACK_BORDER;
                 try self.scene.pushRect(.{
@@ -454,6 +542,8 @@ const Builder = struct {
                         _ = try self.atlas.insertGlyph(key, side, side, try icons.draw(self.ctx.arena, icon, side));
                     }
                     const tint = if (node.look.color) |ref| self.ctx.resolveColorRef(ref, states) else null;
+                    _ = try self.paintWith(node, .text, states);
+                    defer self.scene.paint = 0;
                     try self.scene.pushGlyph(.{
                         .x = rect.x + (rect.width - size) / 2,
                         .y = rect.y + (rect.height - size) / 2,
@@ -542,7 +632,9 @@ const Builder = struct {
 
     /// In tiles, so that a large shape needs coverage only along its edges.
     /// They are kept in the atlas until it is full.
-    fn buildShape(self: *Builder, shape: types.Shape, rect: ComputedLayout, ink: shape_mod.Ink, color: Color, clip: ClipRect) !void {
+    fn buildShape(self: *Builder, shape: types.Shape, rect: ComputedLayout, ink: shape_mod.Ink, plain: Color, clip: ClipRect) !void {
+        // An effect needs no color. The sign of the opacity marks a shape.
+        const color: Color = if (plain.a <= 0 and self.scene.paint != 0) .{ .a = 1e-4 } else plain;
         if (color.a <= 0) return;
         const s = self.scale;
         const fit = shape_mod.Fit.in(shape, rect.width, rect.height).scaled(s);
@@ -865,7 +957,7 @@ pub fn buildLayers(allocator: Allocator, core: *ViewerCore, roots: []const ?*Ren
 
 /// What changes over time, for elements that are in `index`.
 /// `owners` has what each root is declared in, if it is declared in another one.
-pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode, clips: []const ?ComputedLayout = &.{}, pictures: ?*const pictures_mod.Pictures = null };
+pub const Motion = struct { animator: *Animator, index: *const std.AutoHashMap(u32, *RenderNode), owners: []const ?*RenderNode, clips: []const ?ComputedLayout = &.{}, pictures: ?*const pictures_mod.Pictures = null, effects: ?*effects_mod.Effects = null };
 
 fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode, atlas: *Atlas, text_stack: ?*const TextStack, scale: f32, window: ?ComputedLayout, motion: ?Motion, crowded: bool) !Scene {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -900,6 +992,7 @@ fn assemble(allocator: Allocator, core: *ViewerCore, roots: []const ?*RenderNode
     if (motion) |m| {
         m.animator.sweep(m.index);
         try builder.leave();
+        if (m.effects) |all| all.sweep();
     }
     for (scene.layers.items) |*layer| {
         for (layer.rects.items) |*r| if (r.mask) |*m| if (m.key) |key| {

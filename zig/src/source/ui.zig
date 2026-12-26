@@ -640,6 +640,13 @@ pub const Ui = struct {
         ui.host.viewer.pictures.set(slot, width, height, rgba) catch |err| ui.fail(err);
     }
 
+    /// Supply the effect that elements with this slot use, or replace it: a
+    /// function in WGSL. See viewer/gpu/effect_input.wgsl. The same source
+    /// again costs nothing but comparing it.
+    pub fn effect(ui: *Ui, slot: u32, source: []const u8) void {
+        ui.host.viewer.effects.set(slot, source) catch |err| ui.fail(err);
+    }
+
     /// Build again after this many milliseconds, if nothing else happens first.
     pub fn wake(ui: *Ui, after: f64) void {
         const at = (ui.time() orelse return) + @max(0, after);

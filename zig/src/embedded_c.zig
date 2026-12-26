@@ -19,7 +19,7 @@ const SPECIAL: u32 = 0x8000_0000;
 const Presentation = extern struct { scene: vp.embedded.DrawList, state: c.VpBytes, data: c.VpBytes };
 
 comptime {
-    for (.{ .{ Presentation, c.VpFrame }, .{ vp.embedded.DrawList, c.VpDrawList }, .{ vp.pictures.Picture, c.VpPicture }, .{ vp.shared_text.Table, c.VpTextTable }, .{ vp.text_stack.Span, c.VpSpan }, .{ vp.text_stack.WeightRun, c.VpWeightRun } }) |pair| {
+    for (.{ .{ Presentation, c.VpFrame }, .{ vp.embedded.DrawList, c.VpDrawList }, .{ vp.pictures.Picture, c.VpPicture }, .{ vp.effects.Source, c.VpEffectSource }, .{ vp.effects.Paint, c.VpPaint }, .{ vp.shared_text.Table, c.VpTextTable }, .{ vp.text_stack.Span, c.VpSpan }, .{ vp.text_stack.WeightRun, c.VpWeightRun } }) |pair| {
         if (@sizeOf(pair[0]) != @sizeOf(pair[1]) or @alignOf(pair[0]) != @alignOf(pair[1])) @compileError("Viewport C ABI mismatch");
         for (std.meta.fields(pair[0])) |field| {
             if (@offsetOf(pair[0], field.name) != @offsetOf(pair[1], field.name)) @compileError("Viewport C ABI mismatch at " ++ field.name);
@@ -32,14 +32,15 @@ const LOOK_FLAGS: u32 = c.VP_BOLD | c.VP_ITALIC | c.VP_WRAP_ROW;
 /// The fields of a `VpNode` that decide its look.
 const Style = struct {
     from: ?*const Look,
-    bits: [10]u32,
-    /// Those of the motion come last, and may be negative.
-    numbers: [21 + 14]f32,
+    bits: [12]u32,
+    /// Those of the motion and the effect come last, and may be negative.
+    numbers: [21 + 14 + 8]f32,
     colors: [4]?[]const u8,
 
     fn of(n: *const c.VpNode, node_type: ?vp.types.NodeType, from: ?*const Look) Style {
         const simple = node_type != null;
         const m: c.VpMotion = if (n.motion != null) n.motion[0] else std.mem.zeroes(c.VpMotion);
+        const e: c.VpEffect = if (n.effect != null) n.effect[0] else std.mem.zeroes(c.VpEffect);
         return .{
             .from = from,
             .bits = .{
@@ -53,8 +54,10 @@ const Style = struct {
                 m.easing << 1 | @intFromBool(m.glide != 0),
                 n.fit,
                 n.corners,
+                e.id,
+                e.part,
             },
-            .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur } ++ parts(m.pose) ++ parts(m.enter) ++ parts(m.exit) ++ .{ m.duration, m.delay },
+            .numbers = .{ n.width, n.height, n.flex, n.gap, n.padding_x, n.padding_y, n.size, n.radius, n.min_width, n.max_width, n.min_height, n.max_height, n.line_height, n.min_text_size, n.border_width[0], n.border_width[1], n.border_width[2], n.border_width[3], n.shadow_x, n.shadow_y, n.shadow_blur } ++ parts(m.pose) ++ parts(m.enter) ++ parts(m.exit) ++ .{ m.duration, m.delay } ++ e.values,
             .colors = .{ text(n.foreground), text(n.background), text(n.border), text(n.shadow) },
         };
     }
@@ -141,6 +144,7 @@ const App = struct {
         for (refs) |ref| if (ref) |r| if (r.* == .literal) {
             r.literal = try self.keepName(r.literal);
         };
+        if (next.effect) |*e| e.values = try self.names_memory.allocator().dupe(f32, e.values);
         if (!self.style_set) self.look_of = vp.style.standard;
         self.style_set = true;
         self.look_of.look(which).* = next;
@@ -482,6 +486,11 @@ const App = struct {
             p.exit = pose(m.exit);
             p.transition = .{ .duration = if (m.duration > 0) m.duration else 150, .delay = m.delay, .easing = @enumFromInt(m.easing), .glide = m.glide != 0 };
         }
+        if (n.effect != null and n.effect[0].id != 0) {
+            const e = &n.effect[0];
+            if (e.part > c.VP_ON_TEXT) return error.InvalidEffect;
+            p.effect = .{ .slot = e.id, .on = @enumFromInt(e.part), .values = try a.dupe(f32, &e.values) };
+        }
         if (n.flags & c.VP_BOLD != 0) p.weight = .bold;
         if (n.weight != 0) {
             if (n.weight < 100 or n.weight > 900) return error.InvalidWeight;
@@ -639,6 +648,16 @@ export fn vp_picture(app: *App, id: u32, width: u32, height: u32, pixels: [*c]co
     }
     const size = std.math.mul(usize, @as(usize, width) * 4, height) catch return app.fail(error.InvalidSize);
     all.set(id, width, height, pixels[0..size]) catch |err| return app.fail(err);
+    return 0;
+}
+
+export fn vp_effect(app: *App, id: u32, source: [*c]const u8) i32 {
+    const all = &app.host.viewer.effects;
+    if (source == null) {
+        all.remove(id);
+        return 0;
+    }
+    all.set(id, std.mem.span(source)) catch |err| return app.fail(err);
     return 0;
 }
 

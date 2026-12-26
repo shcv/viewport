@@ -750,6 +750,31 @@ static int check_layers(const VpTextTable *table) {
         CHECK(!vp_picture(ui, 5, 40, 80, flat));
     }
     CHECK(!vp_picture(ui, 5, 0, 0, NULL));
+    /* Effects: one gives each half a color, one marks the edge, and one that
+     * is not allowed leaves the plain color. */
+    CHECK(!vp_effect(ui, 1, "fn effect(p: Pixel) -> vec4f { return vec4f(step(p.size.x * 0.5, p.at.x), p.values[7], 0.0, 1.0); }"));
+    CHECK(!vp_effect(ui, 2, "fn effect(p: Pixel) -> vec4f { return select(vec4f(1.0), vec4f(0.0, 0.0, 1.0, 1.0), p.edge < 5.0); }"));
+    CHECK(!vp_effect(ui, 3, "fn effect(p: Pixel) -> vec4f { loop { } return vec4f(1.0); }"));
+    fputs("One effect is refused on purpose:\n", stderr);
+    uint32_t halves = 0, edge = 0, plain = 0;
+    CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 200, 150, 2, 0));
+    while (vp_next(ui) > 0) {
+        vp_open(ui, "column", &(VpNode){.kind = VP_ROW, .background = "#00ff00", .flags = VP_CENTER});
+        halves = vp_add(ui, "halves", &(VpNode){.kind = VP_COLUMN, .width = 40, .height = 40, .effect = &(VpEffect){.id = 1, .values = {[7] = 1}}});
+        edge = vp_add(ui, "edge", &(VpNode){.kind = VP_COLUMN, .width = 40, .height = 40, .background = "#ff0000", .effect = &(VpEffect){.id = 2}});
+        plain = vp_add(ui, "plain", &(VpNode){.kind = VP_COLUMN, .width = 40, .height = 40, .background = "#ff0000", .effect = &(VpEffect){.id = 3}});
+        vp_close(ui);
+    }
+    VpFrame painted;
+    CHECK(!vp_ui_frame(ui, &painted) && painted.scene.paint_count == 3 && painted.scene.effect_count == 3);
+    /* The second time, whatever was not ready is. */
+    for (int i = 0; i < 2; ++i) CHECK(!vp_device_render(device, &painted.scene));
+    CHECK(!vp_device_read(device, pixels, 400 * 300 * 4));
+#define AT2(X, Y) (pixels + 4 * ((size_t)(2 * (box.y + (Y))) * 400 + (size_t)(2 * (box.x + (X)))))
+    CHECK(!vp_ui_bounds(ui, halves, &box) && IS(AT2(10, 20), 0, 255, 0) && IS(AT2(30, 20), 255, 255, 0));
+    CHECK(!vp_ui_bounds(ui, edge, &box) && IS(AT2(4, 20), 0, 0, 255) && IS(AT2(6, 20), 255, 255, 255) && IS(AT2(20, 36), 0, 0, 255));
+    CHECK(!vp_ui_bounds(ui, plain, &box) && IS(AT2(20, 20), 255, 0, 0));
+    for (uint32_t i = 1; i < 4; ++i) CHECK(!vp_effect(ui, i, NULL));
     /* A note in the corner of the window, over a modal box. */
     CHECK(!vp_begin(ui, &(VpEvent){.kind = BYTES("layout")}, 400, 300, 1, 0));
     uint32_t note = 0, box_id = 0;

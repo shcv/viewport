@@ -150,6 +150,7 @@ const look_fields = [_]Entry{
     .{ .id = 36, .prop = "enter" },
     .{ .id = 37, .prop = "exit" },
     .{ .id = 38, .prop = "corners" },
+    .{ .id = 39, .prop = "effect" },
 };
 
 /// Properties of one element, which it does not share.
@@ -203,6 +204,11 @@ fn fieldsOf(comptime T: type) []const Entry {
             .{ .id = 3, .prop = "blur", .req = true },
             .{ .id = 4, .prop = "color", .tag = "literal" },
             .{ .id = 5, .prop = "color", .tag = "slot" },
+        },
+        types.Effect => &[_]Entry{
+            .{ .id = 1, .prop = "slot", .req = true },
+            .{ .id = 2, .prop = "on", .omit = true },
+            .{ .id = 3, .prop = "values", .omit = true },
         },
         types.TextRun => &[_]Entry{
             .{ .id = 1, .prop = "text", .req = true },

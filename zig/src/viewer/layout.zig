@@ -669,7 +669,8 @@ pub const LayoutEngine = struct {
             },
             .scroll, .box => {
                 const ins = insetsOf(node);
-                const inner_w = (ew orelse avail_w) - ins.left - ins.right;
+                // A maximum width can wrap what is inside, and make it higher.
+                const inner_w = self.clamp(ew orelse avail_w, node, .width) - ins.left - ins.right;
                 const inner_h = (eh orelse avail_h) - ins.top - ins.bottom;
                 const gap = node.look.gap orelse 0;
                 const row = isRow(node);
@@ -1306,4 +1307,28 @@ test "justify: center places leftover space symmetrically" {
 
     const rect = result.rects.get(2).?;
     try testing.expectApproxEqAbs(@as(f32, 80), rect.x, 1);
+}
+
+test "a box with a maximum width is as high as what wraps inside it" {
+    const a = testing.allocator;
+    var engine = LayoutEngine.init(a);
+    defer engine.deinit();
+    const make = struct {
+        fn node(id: u32, props: types.NodeProps) !*RenderNode {
+            const n = try a.create(RenderNode);
+            n.* = try RenderNode.init(a, id, .box, props);
+            return n;
+        }
+    }.node;
+    const root = try make(1, .{ .direction = .column });
+    defer {
+        root.deinit();
+        a.destroy(root);
+    }
+    const card = try make(2, .{ .direction = .row, .wrap = true, .max_width = 100 });
+    for (3..6) |id| try card.addChild(try make(@intCast(id), .{ .width = .{ .number = 60 }, .height = .{ .number = 20 } }));
+    try root.addChild(card);
+    var result = try engine.layout(root, 400, 300);
+    defer result.deinit(a);
+    try testing.expectEqual(60, card.computed_layout.?.height);
 }

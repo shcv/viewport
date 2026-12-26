@@ -18,6 +18,7 @@ const instances = @import("gpu/instances.zig");
 const Atlas = @import("gpu/atlas.zig").Atlas;
 const Animator = @import("gpu/animator.zig").Animator;
 const pictures = @import("pictures.zig");
+const effects = @import("effects.zig");
 const Rect = types.ComputedLayout;
 
 /// Counts in a pair of contiguous streams, one entry per paint layer.
@@ -39,6 +40,12 @@ pub const DrawList = extern struct {
     /// Every picture there is, also those that do not show now.
     pictures: [*]const pictures.Picture,
     picture_count: usize,
+    /// Every effect there is.
+    effects: [*]const effects.Source,
+    effect_count: usize,
+    /// Which rects and glyphs have one, for each kind in their order.
+    paints: [*]const effects.Paint,
+    paint_count: usize,
 };
 
 pub const Snapshot = struct {
@@ -75,6 +82,7 @@ pub const Viewer = struct {
     animator: Animator,
     /// What the app supplied for elements to show.
     pictures: pictures.Pictures,
+    effects: effects.Effects,
     colors: Colors = .{},
 
     /// An app's own colors, by day and by night. The others stay as they are,
@@ -94,7 +102,7 @@ pub const Viewer = struct {
         defer scratch.deinit();
         const c = controls.Controls{ .arena = scratch.allocator() };
         for (try c.styles()) |d| if (!try core.handleDefine(d.slot, d.value)) return error.InvalidStyle;
-        return .{ .core = core, .atlas = try Atlas.build(a, 1024), .animator = .{ .allocator = a }, .pictures = .{ .allocator = a } };
+        return .{ .core = core, .atlas = try Atlas.build(a, 1024), .animator = .{ .allocator = a }, .pictures = .{ .allocator = a }, .effects = .{ .allocator = a } };
     }
 
     pub fn setDark(self: *Viewer, dark: bool) !void {
@@ -118,6 +126,7 @@ pub const Viewer = struct {
     }
 
     pub fn deinit(self: *Viewer) void {
+        self.effects.deinit();
         self.pictures.deinit();
         self.animator.deinit();
         self.atlas.deinit();
@@ -314,20 +323,23 @@ pub const Frame = struct {
             const window = if (layer.owner != null and layer.root.flags().window) i else reach.windowOf(i);
             clip.* = if (window) |w| self.layers.items[w].root.computed_layout else null;
         }
-        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index, .owners = owners, .clips = clips, .pictures = &self.viewer.pictures });
+        const result = try scene.buildLayers(a, &self.viewer.core, roots, atlas, self.stack, scale, self.size, .{ .animator = &self.viewer.animator, .index = &self.tree.node_index, .owners = owners, .clips = clips, .pictures = &self.viewer.pictures, .effects = &self.viewer.effects });
         const counts = result.counts();
         const rects = try a.alloc(instances.RectInstance, counts.rects);
         const glyphs = try a.alloc(instances.GlyphInstance, counts.glyphs);
         const layers = try a.alloc(Layer, result.layers.items.len);
         var ri: usize = 0;
         var gi: usize = 0;
+        var marks: std.ArrayList(effects.Paint) = .empty;
         for (result.layers.items, layers) |layer, *entry| {
             for (layer.rects.items) |r| {
                 rects[ri] = instances.rectInstance(r, scale);
+                if (r.paint != 0) try self.mark(&marks, &result, r, ri, scale);
                 ri += 1;
             }
             for (layer.glyphs.items) |g| {
                 glyphs[gi] = instances.glyphInstance(g, scale);
+                if (g.paint != 0) try self.mark(&marks, &result, g, gi, scale);
                 gi += 1;
             }
             entry.* = .{ .rects = @intCast(layer.rects.items.len), .glyphs = @intCast(layer.glyphs.items.len) };
@@ -345,7 +357,48 @@ pub const Frame = struct {
             .atlas_revision = atlas.revision,
             .pictures = self.viewer.pictures.map.values().ptr,
             .picture_count = self.viewer.pictures.map.count(),
+            .effects = self.viewer.effects.map.values().ptr,
+            .effect_count = self.viewer.effects.map.count(),
+            .paints = marks.items.ptr,
+            .paint_count = marks.items.len,
         };
+    }
+
+    /// Note that instance number `at` has an effect, if it can be seen.
+    fn mark(self: *const Frame, marks: *std.ArrayList(effects.Paint), all: *const scene.Scene, item: anytype, at: usize, scale: f32) !void {
+        const w = self.size;
+        const c = item.clip;
+        if (@min(item.x + item.w, c.x1, w.x + w.width) <= @max(item.x, c.x0, w.x) or @min(item.y + item.h, c.y1, w.y + w.height) <= @max(item.y, c.y0, w.y)) return;
+        const v = self.viewer;
+        const p = all.paints.items[item.paint - 1];
+        const animator = &v.animator;
+        // Precise enough for an hour, then it starts again.
+        const seconds: f32 = if (animator.still) 0 else @floatCast(@mod(animator.now orelse 0, 3600_000) / 1000);
+        if (!animator.still and animator.now != null and v.effects.uses(p.slot, "time")) animator.busy = true;
+        const pointer = effects.Effects.pointer(v.core.pointer);
+        const next: effects.Paint = .{
+            .box = instances.scaleBox(p.box.x, p.box.y, p.box.width, p.box.height, scale),
+            .light = .{ pointer[0] * scale, pointer[1] * scale, scale * p.scale, seconds },
+            .state = .{ p.hover, p.press, p.corner_radius * scale, @floatFromInt(p.corners) },
+            .values = p.values,
+            .opacity = .{ p.opacity, 0, 0, 0 },
+            .effect = p.slot,
+            .glyphs = @intFromBool(@TypeOf(item) == scene.GlyphPrimitive),
+            .first = @intCast(at),
+            .count = 1,
+        };
+        // Letters of one text go together.
+        if (marks.items.len > 0) {
+            const last = &marks.items[marks.items.len - 1];
+            var same = next;
+            same.first = last.first;
+            same.count = last.count;
+            if (last.first + last.count == at and std.mem.eql(u8, std.mem.asBytes(last), std.mem.asBytes(&same))) {
+                last.count += 1;
+                return;
+            }
+        }
+        try marks.append(self.arena, next);
     }
 };
 

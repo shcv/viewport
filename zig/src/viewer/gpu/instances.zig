@@ -92,7 +92,7 @@ pub fn glyphInstance(g: scene_mod.GlyphPrimitive, scale: f32) GlyphInstance {
     };
 }
 
-fn scaleBox(x: f32, y: f32, w: f32, h: f32, scale: f32) [4]f32 {
+pub fn scaleBox(x: f32, y: f32, w: f32, h: f32, scale: f32) [4]f32 {
     if (scale == 1) return .{ x, y, w, h };
     const x0 = @round(x * scale);
     const y0 = @round(y * scale);

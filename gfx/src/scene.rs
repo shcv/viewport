@@ -1,6 +1,6 @@
 //! Upload an embedded Viewport frame and keep drawing it while app content
 //! changes independently (e.g. a model orbit or a video).
-use crate::{Frame, Gfx, Glyph, Layer, Rect, Ui};
+use crate::{Frame, Gfx, Glyph, Layer, Rect, Ui, effect::{self, Paint}};
 
 /// Matches Picture in zig/src/viewer/pictures.zig.
 #[repr(C)]
@@ -9,6 +9,15 @@ pub struct Picture {
     pub id: u32,
     pub width: u32,
     pub height: u32,
+    pub revision: u32,
+}
+
+/// Matches Source in zig/src/viewer/effects.zig.
+#[repr(C)]
+pub struct Effect {
+    pub source: *const u8,
+    pub len: usize,
+    pub id: u32,
     pub revision: u32,
 }
 
@@ -27,6 +36,10 @@ pub struct DrawList {
     pub atlas_revision: u32,
     pub pictures: *const Picture,
     pub picture_count: usize,
+    pub effects: *const Effect,
+    pub effect_count: usize,
+    pub paints: *const Paint,
+    pub paint_count: usize,
 }
 
 #[derive(Default)]
@@ -34,6 +47,7 @@ pub struct Scene {
     rects: Vec<Rect>,
     glyphs: Vec<Glyph>,
     layers: Vec<Layer>,
+    paints: Vec<Paint>,
     revision: Option<u32>,
 }
 
@@ -62,6 +76,15 @@ impl Scene {
             copy(&mut self.rects, list.rects, list.rect_count);
             copy(&mut self.glyphs, list.glyphs, list.glyph_count);
             copy(&mut self.layers, list.layers, list.layer_count);
+            copy(&mut self.paints, list.paints, list.paint_count);
+            let effects = if list.effect_count == 0 { &[] } else {
+                std::slice::from_raw_parts(list.effects, list.effect_count)
+            };
+            gfx.set_effects(effects.iter().map(|e| effect::Source {
+                id: e.id,
+                revision: e.revision,
+                text: if e.len == 0 { "" } else { std::str::from_utf8(std::slice::from_raw_parts(e.source, e.len)).unwrap_or("") },
+            }));
             if self.revision != Some(list.atlas_revision) {
                 let len = (list.atlas_width as usize)
                     .checked_mul(list.atlas_height as usize)
@@ -89,6 +112,6 @@ impl Scene {
     }
 
     pub fn draw(&self, gfx: &mut Gfx, app: impl FnOnce(Frame)) -> Result<bool, String> {
-        gfx.draw_layers(Ui { rects: &self.rects, glyphs: &self.glyphs }, &self.layers, app)
+        gfx.draw_layers(Ui { rects: &self.rects, glyphs: &self.glyphs, paints: &self.paints }, &self.layers, app)
     }
 }

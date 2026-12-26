@@ -6,6 +6,7 @@
 
 use bytemuck::{Pod, Zeroable};
 pub use wgpu;
+pub mod effect;
 mod picture;
 mod scene;
 pub use scene::{DrawList, Picture, Scene};
@@ -50,6 +51,9 @@ pub struct Layer {
 pub struct Ui<'a> {
     pub rects: &'a [Rect],
     pub glyphs: &'a [Glyph],
+    /// Which of them have an effect. For each kind in the order of the
+    /// instances, and each within one layer.
+    pub paints: &'a [effect::Paint],
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -231,6 +235,16 @@ impl Gfx {
     /// Free the others.
     pub fn keep_pictures(&mut self, keep: impl Fn(u32) -> bool) { self.ui.pictures.keep(keep); }
 
+    /// Take the effects that the app has. Those that are not allowed leave a
+    /// message in `problems`.
+    pub fn set_effects<'a>(&mut self, all: impl Iterator<Item = effect::Source<'a>> + Clone) { self.ui.effects.update(all); }
+
+    /// What went wrong with effects since the last call.
+    pub fn problems(&mut self) -> Vec<String> { std::mem::take(&mut self.ui.effects.problems) }
+
+    /// An effect is still being made. Draw again soon.
+    pub fn waiting(&self) -> bool { self.ui.waiting }
+
     /// `app` must clear the target. Returns false when the frame was skipped.
     pub fn draw(&mut self, ui: Ui, app: impl FnOnce(Frame)) -> Result<bool, String> {
         let layer = Layer {
@@ -338,6 +352,10 @@ struct UiRenderer {
     atlas_group: Option<wgpu::BindGroup>,
     rect_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
+    effect_layout: wgpu::PipelineLayout,
+    effects: effect::Effects,
+    waiting: bool,
     rects: Stream,
     glyphs: Stream,
     pictures: picture::Pictures,
@@ -390,58 +408,22 @@ impl UiRenderer {
                 },
             ],
         });
-        let pipeline = |label, source: &'static str, layouts: &[Option<&wgpu::BindGroupLayout>]| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: layouts,
-                ..Default::default()
-            });
-            let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: 64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &attributes,
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let layout = |label, layouts: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: layouts,
+            ..Default::default()
+        });
+        let effects = effect::Effects::new(device);
         let pictures = picture::Pictures::new(device, queue, &atlas_layout);
         let rect_pipeline = pipeline(
-            "ui rects",
-            include_str!("../../zig/src/viewer/gpu/rect.wgsl"),
-            &[Some(&uniform_layout), Some(&atlas_layout), Some(&atlas_layout)],
+            device, format, "ui rects", include_str!("../../zig/src/viewer/gpu/rect.wgsl"), "vp_fragment",
+            &layout("ui rects", &[Some(&uniform_layout), Some(&atlas_layout), Some(&atlas_layout)]),
         );
         let glyph_pipeline = pipeline(
-            "ui glyphs",
-            include_str!("../../zig/src/viewer/gpu/glyph.wgsl"),
-            &[Some(&uniform_layout), Some(&atlas_layout)],
+            device, format, "ui glyphs", include_str!("../../zig/src/viewer/gpu/glyph.wgsl"), "vp_fragment",
+            &layout("ui glyphs", &[Some(&uniform_layout), Some(&atlas_layout)]),
         );
+        let effect_layout = layout("effects", &[Some(&uniform_layout), Some(&atlas_layout), Some(&atlas_layout), Some(&effects.layout)]);
         let mut ui = Self {
             uniform,
             uniform_group,
@@ -450,6 +432,10 @@ impl UiRenderer {
             atlas_group: None,
             rect_pipeline,
             glyph_pipeline,
+            format,
+            effect_layout,
+            effects,
+            waiting: false,
             rects: Stream { buffer: None, label: "ui rects" },
             glyphs: Stream { buffer: None, label: "ui glyphs" },
             pictures,
@@ -500,6 +486,8 @@ impl UiRenderer {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&[size.0 as f32, size.1 as f32, 0., 0.]));
         let rects = self.rects.write(device, queue, bytemuck::cast_slice(ui.rects));
         let glyphs = self.glyphs.write(device, queue, bytemuck::cast_slice(ui.glyphs));
+        let (format, layout) = (self.format, &self.effect_layout);
+        self.waiting = self.effects.prepare(device, queue, ui.paints, |source, _| pipeline(device, format, "effect", source, "vp_effect_fragment", layout));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -513,35 +501,103 @@ impl UiRenderer {
         pass.set_bind_group(0, &self.uniform_group, &[]);
         pass.set_bind_group(1, &self.atlas_group, &[]);
         const STRIDE: u64 = size_of::<Rect>() as u64;
+        // The next paint for each kind.
+        let mut paints = [Marks::new(ui.paints, 0), Marks::new(ui.paints, 1)];
         let (mut r, mut g) = (0, 0);
         for layer in layers {
             // Offset the buffer instead of using a nonzero first instance
             // (unavailable on WebGL2).
+            let last = r + layer.rects as usize;
             if let Some(buffer) = rects.filter(|_| layer.rects != 0) {
-                pass.set_pipeline(&self.rect_pipeline);
-                // Each picture needs its own texture, so it splits the run.
-                let first = (r / STRIDE) as usize;
-                let boxes = &ui.rects[first..first + layer.rects as usize];
-                let mut start = 0;
-                while start < boxes.len() {
-                    let picture = boxes[start].picture();
-                    let end = match picture {
-                        Some(_) => start + 1,
-                        None => boxes[start..].iter().position(|b| b.picture().is_some()).map_or(boxes.len(), |n| start + n),
+                while r < last {
+                    // Each picture needs its own texture, so it splits the run.
+                    let picture = ui.rects[r].picture();
+                    let (paint, mut end) = paints[0].at(r, last);
+                    end = match picture {
+                        Some(_) => r + 1,
+                        None => ui.rects[r..end].iter().position(|b| b.picture().is_some()).map_or(end, |n| r + n),
                     };
                     pass.set_bind_group(2, self.pictures.group(picture), &[]);
-                    pass.set_vertex_buffer(0, buffer.slice(r + start as u64 * STRIDE..));
-                    pass.draw(0..6, 0..(end - start) as u32);
-                    start = end;
+                    if !paint.is_some_and(|i| self.effects.bind(&mut pass, i, &ui.paints[i])) { pass.set_pipeline(&self.rect_pipeline); }
+                    pass.set_vertex_buffer(0, buffer.slice(r as u64 * STRIDE..));
+                    pass.draw(0..6, 0..(end - r) as u32);
+                    r = end;
                 }
-                r += u64::from(layer.rects) * STRIDE;
             }
+            r = last;
+            let last = g + layer.glyphs as usize;
             if let Some(buffer) = glyphs.filter(|_| layer.glyphs != 0) {
-                pass.set_pipeline(&self.glyph_pipeline);
-                pass.set_vertex_buffer(0, buffer.slice(g..));
-                pass.draw(0..6, 0..layer.glyphs);
-                g += u64::from(layer.glyphs) * size_of::<Glyph>() as u64;
+                while g < last {
+                    let (paint, end) = paints[1].at(g, last);
+                    if paint.is_some_and(|i| {
+                        // Part of the layout, though glyphs have no picture.
+                        pass.set_bind_group(2, self.pictures.group(None), &[]);
+                        self.effects.bind(&mut pass, i, &ui.paints[i])
+                    }) {} else { pass.set_pipeline(&self.glyph_pipeline); }
+                    pass.set_vertex_buffer(0, buffer.slice(g as u64 * STRIDE..));
+                    pass.draw(0..6, 0..(end - g) as u32);
+                    g = end;
+                }
             }
+            g = last;
         }
     }
+}
+
+const _: () = assert!(size_of::<Rect>() == size_of::<Glyph>());
+
+/// Walks through the paints of one kind, which are in order.
+struct Marks<'a> { all: &'a [effect::Paint], kind: u32, next: usize }
+
+impl<'a> Marks<'a> {
+    fn new(all: &'a [effect::Paint], kind: u32) -> Self { Self { all, kind, next: 0 } }
+
+    /// The paint of an instance, and the end of the run that has the same.
+    fn at(&mut self, instance: usize, last: usize) -> (Option<usize>, usize) {
+        while let Some(p) = self.all.get(self.next) {
+            let (first, end) = (p.first as usize, p.first as usize + p.count as usize);
+            if p.glyphs != self.kind || end <= instance { self.next += 1; continue; }
+            return if first > instance { (None, first.min(last)) } else { (Some(self.next), end.min(last)) };
+        }
+        (None, last)
+    }
+}
+
+fn pipeline(
+    device: &wgpu::Device, format: wgpu::TextureFormat, label: &str, source: &str, fragment: &str, layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vp_vertex"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attributes,
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
