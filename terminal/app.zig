@@ -11,6 +11,8 @@ const shell = @import("shell.zig");
 const draw_mod = @import("draw.zig");
 const Action = actions.Action;
 const Config = config_mod.Config;
+const guests = @import("guests.zig");
+const Guest = guests.Guest;
 const Screen = screens.Screen;
 const Ui = vp.ui.Ui;
 const Node = vp.ui.Node;
@@ -91,6 +93,20 @@ pub const Pane = struct {
     pictures: std.ArrayList(Picture) = .empty,
     /// The next free slot, of all programs.
     slots: *u32,
+    /// Where its programs can connect with an interface of their own. Not every
+    /// system has a place for that.
+    door: ?guests.Door = null,
+    /// Those that did. The last one shows.
+    guests: std.ArrayList(*Guest) = .empty,
+    /// The user wants to see the lines and not the app.
+    lines: bool = false,
+
+    /// What shows in place of the lines.
+    pub fn guest(p: *const Pane) ?*Guest {
+        if (p.lines) return null;
+        const g = p.guests.getLastOrNull() orelse return null;
+        return if (g.ready()) g else null;
+    }
 
     pub const Picture = struct { id: u32, source: [4]u32, slot: u32, generation: ?u64, seen: bool = true };
 
@@ -241,7 +257,10 @@ pub const App = struct {
     tabs: std.ArrayList(Tab) = .empty,
     current: usize = 0,
     next_id: u64 = 1,
-    next_slot: u32 = 1,
+    /// Above those that a proxy gives out.
+    next_slot: u32 = 1 << 20,
+    /// Shows the apps of programs. There once there is one.
+    proxy: ?*vp.proxy.Proxy = null,
     /// Pictures of programs that are gone.
     left: std.ArrayList(u32) = .empty,
     command: []const []const u8,
@@ -283,6 +302,7 @@ pub const App = struct {
 
     pub fn deinit(app: *App) void {
         while (app.panes.items.len > 0) app.close(app.panes.items[0]);
+        if (app.proxy) |p| p.destroy();
         app.panes.deinit(app.gpa);
         app.tabs.deinit(app.gpa);
         app.left.deinit(app.gpa);
@@ -312,11 +332,16 @@ pub const App = struct {
         app.keymap = .{bound.items};
         app.dark = new.is_dark;
         app.text_size = new.font_size;
+        const clock = vp.local_time.choose(new.time_zone, new.twelve_hours);
         for (app.panes.items) |pane| {
             try pane.screen.set(app.options());
             pane.screen.clipboard = std.meta.stringToEnum(@FieldType(Screen, "clipboard"), @tagName(new.clipboard_write)).?;
             pane.theme(app.theme());
         }
+        clock catch {
+            vp.local_time.choose(null, new.twelve_hours) catch {};
+            app.fail("There is no time zone \"{s}\". They look like Europe/Berlin.", .{new.time_zone.?});
+        };
         if (new.problems.items.len > 0) app.fail("{s}", .{try std.mem.join(a, " ", new.problems.items)});
     }
 
@@ -365,10 +390,14 @@ pub const App = struct {
         try app.panes.ensureUnusedCapacity(app.gpa, 1);
         const argv = program orelse app.command;
         const start: shell.Start = if (app.marks) |dir| (if (app.config.shell_integration) try shell.start(a, dir, argv) else .{ .argv = argv }) else .{ .argv = argv };
+        const door: ?guests.Door = guests.Door.open(app.next_id, app.wake) catch null;
+        errdefer if (door) |d| d.close();
+        var env: std.ArrayList([]const u8) = .fromOwnedSlice(try a.dupe([]const u8, start.env));
+        if (door) |d| try env.append(a, try d.address(a));
         const folder = (if (near != null and app.config.inherit_folder) near.?.pty.folder(a) else null) orelse if (near == null) app.config.working_directory else null;
         screen.clipboard = std.meta.stringToEnum(@FieldType(Screen, "clipboard"), @tagName(app.config.clipboard_write)).?;
         // The next layout tells it the real size.
-        pane.* = .{ .id = app.next_id, .gpa = app.gpa, .screen = screen, .slots = &app.next_slot, .size = .{ .cols = 0, .rows = 0 }, .pty = try .start(start.argv, .{ .folder = folder, .env = start.env }, size, app.wake) };
+        pane.* = .{ .id = app.next_id, .gpa = app.gpa, .screen = screen, .slots = &app.next_slot, .door = door, .size = .{ .cols = 0, .rows = 0 }, .pty = try .start(start.argv, .{ .folder = folder, .env = env.items }, size, app.wake) };
         app.panes.appendAssumeCapacity(pane);
         if (split) |s| {
             const tab = &app.tabs.items[app.current];
@@ -404,6 +433,9 @@ pub const App = struct {
             break;
         };
         if (app.dialog == null) app.focus = .pane;
+        while (pane.guests.items.len > 0) app.leave(pane, 0);
+        pane.guests.deinit(app.gpa);
+        if (pane.door) |d| d.close();
         for (pane.pictures.items) |p| app.left.append(app.gpa, p.slot) catch {};
         pane.pictures.deinit(app.gpa);
         pane.unhint();
@@ -413,6 +445,55 @@ pub const App = struct {
         pane.query.deinit(app.gpa);
         pane.covered.deinit(app.gpa);
         app.gpa.destroy(pane);
+    }
+
+    fn leave(app: *App, pane: *Pane, at: usize) void {
+        const g = pane.guests.orderedRemove(at);
+        if (app.proxy) |p| p.forget(&g.source) catch {};
+        g.destroy();
+        if (pane.guests.items.len == 0) pane.lines = false;
+        if (app.dialog == null) app.focus = .pane;
+    }
+
+    /// Apps that came, what they sent, and those that went.
+    fn visits(app: *App, pane: *Pane) !void {
+        const door = pane.door orelse return;
+        var stack: std.heap.StackFallbackAllocator(256) = std.heap.stackFallback(256, app.gpa);
+        const a = stack.get();
+        const came = try door.take(a);
+        defer a.free(came);
+        for (came) |link| {
+            try pane.guests.ensureUnusedCapacity(app.gpa, 1);
+            const g = Guest.create(app.next_id, link) catch |err| {
+                link.close();
+                return err;
+            };
+            app.next_id += 1;
+            pane.guests.appendAssumeCapacity(g);
+            pane.lines = false;
+            if (app.dialog == null) app.focus = .pane;
+        }
+        var i: usize = 0;
+        while (i < pane.guests.items.len) {
+            if (pane.guests.items[i].read()) i += 1 else app.leave(pane, i);
+        }
+    }
+
+    /// Before the host gets an event.
+    pub fn listen(app: *App, host: *vp.ui.Host) !void {
+        if (app.proxy == null) {
+            for (app.panes.items) |p| if (p.guests.items.len > 0) break {
+                app.proxy = try .attach(app.gpa, host);
+            } else {};
+        }
+        if (app.proxy) |p| p.listen();
+    }
+
+    /// After the frame is finished.
+    pub fn settle(app: *App) !void {
+        const p = app.proxy orelse return;
+        try p.settle();
+        for (app.panes.items) |pane| for (pane.guests.items) |g| g.write();
     }
 
     fn closeTab(app: *App, at: usize) void {
@@ -429,6 +510,7 @@ pub const App = struct {
             defer pane.pty.free(data);
             pane.screen.feed(data);
             pane.send();
+            app.visits(pane) catch |err| std.log.warn("an app could not connect: {t}", .{err});
             if (pane.pty.over()) app.close(pane) else i += 1;
         }
         return app.panes.items.len > 0;
@@ -440,6 +522,7 @@ pub const App = struct {
         _ = ui.begin("terminal", .box, .{ .direction = .column, .flex = 1, .background = .token(Token.surface) });
         defer ui.end();
         app.asked = false;
+        if (app.proxy) |p| p.again();
         if (app.tabs.items.len > 0) if (ui.asked()) |name| if (actions.named(name)) |action| {
             ui.input.asked = null;
             ui.refresh();
@@ -686,7 +769,23 @@ pub const App = struct {
         try app.part(ui, tab, s.parts[1], 100 - s.percent);
     }
 
+    /// The app of a program. It gets the keys, except those of the terminal.
+    fn visitor(app: *App, ui: *Ui, tab: *Tab, pane: *Pane, g: *Guest, flex: f32) !void {
+        const p = app.proxy orelse return;
+        const box = p.mount(ui, g.id, &g.source, .{});
+        ui.look(box).flex = flex;
+        box.props.name = if (pane.title()) |v| try ui.arena.dupe(u8, v) else "App";
+        pane.node = box.id;
+        if (app.focus == .pane) {
+            if (pane != tab.active) return;
+            if (!ui.holdsFocus(box)) ui.blur();
+            p.active = &g.source;
+            app.asked = true;
+        } else if (p.active == &g.source) tab.active = pane;
+    }
+
     fn canvas(app: *App, ui: *Ui, tab: *Tab, pane: *Pane, flex: f32) !void {
+        if (pane.guest()) |g| return app.visitor(ui, tab, pane, g, flex);
         const screen = pane.screen;
         const area = ui.begin(pane.id, .canvas, .{ .role = .img, .interactive = .focusable, .flags = .{ .keys = true } });
         ui.look(area).flex = flex;
@@ -699,7 +798,10 @@ pub const App = struct {
                 ui.focus(area);
                 app.asked = true;
             }
-        } else if (ui.focused(area)) tab.active = pane;
+        } else if (ui.focused(area)) {
+            tab.active = pane;
+            if (app.proxy) |p| p.active = null;
+        }
         pane.used = pane == tab.active;
         if (app.config.focus_follows_mouse and !pane.used and app.focus == .none and app.dialog == null and ui.hovered(area) and pane.typing == null) {
             tab.active = pane;
@@ -983,6 +1085,10 @@ pub const App = struct {
             .toggle_theme => {
                 app.dark = !app.dark;
                 for (app.panes.items) |each| each.theme(app.theme());
+            },
+            .toggle_app => {
+                pane.lines = !pane.lines and pane.guests.items.len > 0;
+                app.focus = .pane;
             },
             .rename_tab => {
                 try app.write(&app.text, tab.name orelse "");

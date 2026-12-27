@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the terminal on Linux or macOS. With --release it is optimized, and
-# with --test it is a program that tests it. With --show it is only `vp show`,
+# with --test it is a program that tests it. A word after that picks tests by
+# their names. With --show it is only `vp show`,
 # in one file that also runs on other Linux computers.
 # Needs libghostty-vt: tools/get-terminal-library.sh puts it in target/.
 set -eu
@@ -21,9 +22,15 @@ vt=${GHOSTTY_VT:-target/ghostty-vt}
 kind=debug mode=Debug command=build-exe name=vp
 case "${1:-}" in
     --release) kind=release mode=ReleaseSafe ;;
-    --test) command="test --test-no-exec" name=vp-test ;;
+    --test) command="test --test-no-exec ${2:+--test-filter $2}" name=vp-test ;;
 esac
 cargo rustc --locked -p viewport-runtime --lib --crate-type cdylib $([ $kind = release ] && echo --release)
+cargo build --locked -p viewport-module $([ $kind = release ] && echo --release)
+if [ "$name" = vp-test ]; then
+    # Apps for the tests: a good one, and one that is not.
+    examples/journal/build.sh --plain
+    "${ZIG:-zig}" build-exe -O ReleaseSmall -fstrip -target wasm32-freestanding -fno-entry -rdynamic -femit-bin=target/modules/bad.wasm terminal/bad_module.zig
+fi
 linker=
 # With the target named, it uses the system's loader, as the Rust library does,
 # even if Zig itself came with another one. For the linker see zig/build.zig.

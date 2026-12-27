@@ -833,6 +833,26 @@ and sending piped data through the viewer.
 
 These were open questions that have been resolved through prototyping and discussion.
 
+### Modules ask, and anything that satisfies the interface may answer (owner, 2026-12-27)
+
+**Decision:** an app module asks for files, a camera or the network by a name, in a message to the shell. The user chooses what is behind each
+name: a real thing, a substitute (a color, picture or video for a camera), or nothing. Restrictive choices are filled in, so that
+one press runs an app and gives away nothing. See [modules.md](./modules.md).
+
+**Rejected:** grants as WebAssembly imports or WASI (fixed at the start, more code inside the lock, and a refused app cannot load);
+only allow or deny (people then allow).
+
+### Apps learn the viewer's letter widths (2026-12-27)
+
+**Decision:** a viewer with fonts of its own tells the app the widths of its letters and its line height, as preference 203. This answers
+the open "reverse-direction measurement query" of *Text metrics & shaping* for components that ask for sizes, such as scroll areas.
+
+**Why:** the terminal used the user's fonts and claimed canonical metrics. Apps laid out their page about a sixth too short, and dropped
+presses further down, because something else was there in their own layout.
+
+**Rejected:** asking the viewer for each text (a round trip for each layout); sending the fonts (large, and often not allowed);
+canonical metrics with other fonts (letters overlap).
+
 ### Data: Isoform schemas and records (owner, 2026-12-27)
 
 **Decision:** SCHEMA carries an Isoform schema, and DATA carries records of it. Hints and layouts are metadata of the schema. See

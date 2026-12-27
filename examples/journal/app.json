@@ -1,0 +1,11 @@
+{
+  "name": "Journal",
+  "version": "1.0",
+  "publisher": "The Viewport examples",
+  "about": "Lines for each day, beside a mirror",
+  "wants": [
+    { "name": "journal", "interface": "files", "why": "Keeps your lines in journal.txt" },
+    { "name": "mirror", "interface": "camera", "why": "Shows you while you write", "optional": true },
+    { "name": "web", "interface": "net", "why": "Gets a line of the day from an address that you type", "optional": true }
+  ]
+}

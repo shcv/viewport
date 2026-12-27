@@ -62,6 +62,9 @@ pub const Config = struct {
     inherit_folder: bool = true,
     working_directory: ?[]const u8 = null,
     command: ?[]const u8 = null,
+    /// The name of a time zone. Null is the system's.
+    time_zone: ?[]const u8 = null,
+    twelve_hours: bool = false,
     binds: std.ArrayList(Bind) = .empty,
     problems: std.ArrayList([]const u8) = .empty,
 
@@ -159,7 +162,7 @@ pub const Config = struct {
             _ = try setColor(&c.light, l);
             return;
         }
-        const Name = enum { @"font-family", @"font-family-bold", @"font-size", @"adjust-cell-height", @"window-theme", @"minimum-contrast", @"cursor-style", @"cursor-style-blink", @"scrollback-limit", @"image-storage-limit", @"copy-on-select", @"clipboard-write", @"clipboard-paste-protection", @"middle-click-action", @"confirm-close-surface", @"window-padding-x", @"window-padding-y", @"unfocused-split-opacity", @"focus-follows-mouse", @"mouse-hide-while-typing", @"mouse-scroll-multiplier", scrollbar, @"shell-integration", @"desktop-notifications", @"notify-on-command-finish", @"notify-on-command-finish-after", @"window-inherit-working-directory", @"working-directory", command, keybind };
+        const Name = enum { @"font-family", @"font-family-bold", @"font-size", @"adjust-cell-height", @"window-theme", @"minimum-contrast", @"cursor-style", @"cursor-style-blink", @"scrollback-limit", @"image-storage-limit", @"copy-on-select", @"clipboard-write", @"clipboard-paste-protection", @"middle-click-action", @"confirm-close-surface", @"window-padding-x", @"window-padding-y", @"unfocused-split-opacity", @"focus-follows-mouse", @"mouse-hide-while-typing", @"mouse-scroll-multiplier", scrollbar, @"shell-integration", @"desktop-notifications", @"notify-on-command-finish", @"notify-on-command-finish-after", @"window-inherit-working-directory", @"working-directory", @"time-zone", @"time-format", command, keybind };
         switch (std.meta.stringToEnum(Name, l.name) orelse return error.Unknown) {
             .@"font-family" => c.font_family = try c.arena.dupe(u8, v),
             .@"font-family-bold" => c.font_family_bold = try c.arena.dupe(u8, v),
@@ -192,6 +195,8 @@ pub const Config = struct {
             .@"notify-on-command-finish-after" => c.notify_after = try within(if (std.mem.endsWith(u8, v, "s")) v[0 .. v.len - 1] else v, 0, 1e6),
             .@"window-inherit-working-directory" => c.inherit_folder = try yes(v),
             .@"working-directory" => c.working_directory = try c.arena.dupe(u8, v),
+            .@"time-zone" => c.time_zone = try c.arena.dupe(u8, v),
+            .@"time-format" => c.twelve_hours = if (std.mem.eql(u8, v, "12h")) true else if (std.mem.eql(u8, v, "24h")) false else return error.Invalid,
             .command => c.command = try c.arena.dupe(u8, v),
             .keybind => try c.bind(v),
         }
@@ -307,6 +312,8 @@ pub const TEMPLATE =
     \\# cursor-style = block
     \\# copy-on-select = true
     \\# clipboard-write = ask
+    \\# time-zone = Europe/Berlin
+    \\# time-format = 12h
     \\# keybind = ctrl+shift+t=new_tab
     \\
 ;

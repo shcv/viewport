@@ -30,6 +30,7 @@ Ctrl+Shift+P lists all commands with their keys. These are kitty's keys, or Ghos
 | Ctrl+plus, minus, 0 | text size |
 | Ctrl+Shift+F2, Ctrl+Shift+F5 | edit the settings, read them again |
 | Ctrl+Shift+F11, Ctrl+Shift+Delete | full screen, reset |
+| Ctrl+Shift+B | between an app and the lines behind it |
 
 ## Pointer
 
@@ -54,7 +55,26 @@ keybind = ctrl+shift+w=unbind
 - Themes are files of Ghostty's kind in `~/.config/viewport/themes` or `~/.config/ghostty/themes`, or those that Ghostty
   installed. None come with it.
 - A setting that is not known, or has a wrong value, is named at the top of the window. The others still count.
+- `time-zone = Europe/Berlin` and `time-format = 12h` or `24h` are for times in tables and in apps. Without them they are the
+  system's.
 - All names are in `config.zig`, and all commands for `keybind` in `actions.zig`.
+
+## Apps
+
+`vp run` runs an app that is a WebAssembly module, from a file or an https address. The app can do nothing by itself but show its page. For
+files, a camera or the network it has to ask, and you choose what it gets: the real thing, something else, or nothing.
+
+```bash
+vp info app.wasm                 # what it says about itself, who signed it, and what it wants
+vp run app.wasm                  # asks, with the most careful choices filled in
+vp run --dir ~/notes app.wasm    # it may read this folder; with ~/notes,write also change it
+vp run --camera cat.png --yes app.wasm
+```
+
+- For a camera it can get a color, a picture, a video, a real camera, or what a command writes. It cannot tell which.
+- *Permissions* in the bar above the app changes that at any time.
+- It only runs on Linux so far, and needs `vp-module` beside `vp`, ffmpeg for pictures and cameras, and curl for the network.
+- `examples/journal` is such an app, and `specs/modules.md` says how it all works. `vp pack` and `vp sign` make the file.
 
 ## Tables and trees
 
@@ -90,5 +110,5 @@ A drop-down terminal, see-through or blurred backgrounds, custom shaders, contro
 keys, selecting by words while dragging, ligature settings, and color fonts of the COLR kind. Folders of new tabs, names of
 running programs and the question before closing need Linux or, for the last, macOS.
 
-`vp --picture FILE PROGRAM ...` writes a PNG of the window without opening one. `--action NAME` and `--type TEXT` before the
+`vp --picture FILE PROGRAM ...` writes a PNG of the window without opening one. `--action NAME`, `--key NAME` and `--type TEXT` before the
 program are done first.

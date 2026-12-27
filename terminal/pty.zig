@@ -200,7 +200,7 @@ pub const Pty = struct {
     fn environment(a: std.mem.Allocator, o: Options) ![:null]?[*:0]const u8 {
         var list: std.ArrayList(?[*:0]const u8) = .empty;
         var i: usize = 0;
-        const ours = [_][]const u8{ "TERM=", "COLORTERM=", "TERM_PROGRAM=", "TERM_PROGRAM_VERSION=", "WINDOWID=", "VIEWPORT_TTY=", "LINES=", "COLUMNS=" };
+        const ours = [_][]const u8{ "TERM=", "COLORTERM=", "TERM_PROGRAM=", "TERM_PROGRAM_VERSION=", "WINDOWID=", "VIEWPORT_TTY=", "VIEWPORT=", "LINES=", "COLUMNS=", "TZ=" };
         while (environ[i]) |entry| : (i += 1) {
             const text = std.mem.span(entry);
             if (unsaid) |start_of| if (std.mem.startsWith(u8, text, start_of)) continue;
@@ -212,6 +212,8 @@ pub const Pty = struct {
             if (!replaced) try list.append(a, entry);
         }
         for (o.env) |new| try list.append(a, try a.dupeZ(u8, new));
+        // The one of the settings is for what the terminal shows.
+        if (@import("viewport").local_time.before) |zone| try list.append(a, try std.fmt.allocPrintSentinel(a, "TZ={s}", .{zone}, 0));
         // What most systems have a description of.
         try list.append(a, "TERM=xterm-256color");
         try list.append(a, "COLORTERM=truecolor");

@@ -1,5 +1,5 @@
 [workspace]
-members = ["gfx", "text", "host", "runtime", "examples/painter"]
+members = ["gfx", "text", "host", "runtime", "examples/painter", "module"]
 resolver = "3"
 
 # The desktop runtime favors quick incremental builds. Optimize the
@@ -11,3 +11,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
+
+# Too slow to try apps with otherwise.
+[profile.dev.package.wasmi]
+opt-level = 3
+[profile.dev.package.wasmi_core]
+opt-level = 3
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+[profile.dev.package.wasmparser]
+opt-level = 3

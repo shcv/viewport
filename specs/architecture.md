@@ -266,7 +266,9 @@ viewer→app, so it cannot carry an app advertisement, and there is no handshake
 design-decisions.md → Open Questions → *App-layer proxy surface*). The transport
 layer decides whether to fetch and run an advertised proxy based on its trust model.
 
-### 6.4 Apps, Modules and Grants (2026-12-26, not built)
+### 6.4 Apps, Modules and Grants (2026-12-26)
+
+Built for local files and addresses on 2026-12-27: [modules.md](./modules.md) says how.
 
 **An app has a front, a back, or both** (owner, 2026-12-26).
 
@@ -282,8 +284,9 @@ their app. That is now the default and not the limit.
 others: a program that the user starts over SSH has that connection behind it, and the user named the host. Other cases, such as
 a link, a mirror, or a server that moved, must name their server as clearly. Details are open.
 
-**Capabilities.** A module starts with messages to the viewer and to its server, a coarse clock and timers. Everything else is
-an import that exists only if granted: storage, files, network, GPU, and later others (owner). WebAssembly limits what the code
+**Capabilities.** A module starts with messages to the viewer and to its server, a coarse clock and timers. Everything else it
+asks for by name, and gets if granted: storage, files, camera, network, GPU, and later others (owner). Whatever satisfies the
+interface can be behind the name, such as a picture for a camera. WebAssembly limits what the code
 can reach by itself, and not what the shell can offer it. A GPU interface is one of these, so heavy drawing needs no other kind
 of app. What it gives to the graphics driver has to be checked, as effects are now.
 
@@ -311,7 +314,7 @@ of app. What it gives to the graphics driver has to be checked, as effects are n
 **What it does not solve.** Ordinary programs in a terminal have all of the user's access. An app can draw a false password field,
 so its identity is always shown outside its area. Running strangers' code depends on the sandbox having no holes.
 
-**Open:** recovery and change of signing keys, the package format, how a program offers a module over a terminal connection.
+**Open:** recovery and change of signing keys, how a program offers a module over a terminal connection.
 
 ### 6.5 The Terminal First (owner, 2026-12-26)
 
@@ -347,6 +350,11 @@ The first step is built, in `terminal/`: tabs and splits, each with a program in
 - libghostty-vt needs a newer Zig than we use, so `tools/get-terminal-library.sh` builds a pinned version of it apart.
 
 `terminal/README.md` lists the keys, and what Ghostty and kitty have that this has not.
+
+**Apps in a pane** (2026-12-27). Each pane has a socket, and programs in it find it as `VIEWPORT=unix://…`. An app that connects is
+shown in place of the lines, and Ctrl+Shift+B goes back and forth. The terminal is a shell for it as in [remote.md](./remote.md), so
+the app cannot draw outside the pane, and the terminal's own keys stay the terminal's. The socket is only for this user, which is
+the same trust as the pseudo-terminal beside it. Third step, local modules: [modules.md](./modules.md).
 
 ### 6.6 Results in the Scrollback (owner, 2026-12-27)
 

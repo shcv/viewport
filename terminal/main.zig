@@ -20,6 +20,7 @@ const Window = struct {
     /// The size of the bold font, as part of the other one's.
     bold: f32 = 0,
     fonts: ?*Fonts = null,
+    zone: [128]u8 = undefined,
 
     fn faces(self: *Window, a: std.mem.Allocator) !vp.faces.Table {
         const fonts = self.text.fonts();
@@ -55,7 +56,10 @@ const Window = struct {
         const event = try host.read(.{ .kind = slice(e.kind), .text = slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom, .data = slice(e.data) });
         _ = self.app.read();
         host.keys.layers = &self.app.keymap;
-        try host.begin(.{ .width = view.width, .height = view.height, .stack = &stack, .time = if (e.time > 0) e.time else null, .still = e.less_motion != 0, .main = if (e.command_key != 0) .command else .control }, event);
+        try self.app.listen(host);
+        const clock: vp.ui.Clock = if (self.app.proxy == null) .{} else .{ .zone = vp.local_time.nameOf(&self.zone) orelse "", .offset = vp.local_time.minutesNow(), .twelve = self.app.config.twelve_hours };
+        try host.begin(.{ .width = view.width, .height = view.height, .stack = &stack, .time = if (e.time > 0) e.time else null, .still = e.less_motion != 0, .main = if (e.command_key != 0) .command else .control, .clock = clock }, event);
+        if (self.app.proxy) |p| try p.heard();
         while (try host.next()) |ui| {
             try self.app.build(ui);
             table = try self.faces(a);
@@ -63,6 +67,7 @@ const Window = struct {
         try host.viewer.setDark(self.app.dark);
         if (!host.replayed) try self.app.draw(host, view.scale);
         const frame = try host.finish();
+        try self.app.settle();
         out.same = @intFromBool(host.same);
         if (host.same) return host.handled;
         var shown = frame.*;
@@ -188,13 +193,19 @@ pub fn main(init: std.process.Init) !void {
             picture = iterator.next() orelse return error.MissingFile;
         } else if (args.items.len == 0 and std.mem.eql(u8, arg, "--smoke")) {
             smoke = true;
-        } else if (args.items.len == 0 and (std.mem.eql(u8, arg, "--action") or std.mem.eql(u8, arg, "--type"))) {
-            try script.append(arena.allocator(), .{ if (arg[2] == 'a') "action" else "text", iterator.next() orelse return error.MissingText });
+        } else if (args.items.len == 0 and (std.mem.eql(u8, arg, "--action") or std.mem.eql(u8, arg, "--type") or std.mem.eql(u8, arg, "--key"))) {
+            try script.append(arena.allocator(), .{ if (arg[2] == 'a') "action" else if (arg[2] == 'k') "key" else "text", iterator.next() orelse return error.MissingText });
         } else try args.append(arena.allocator(), arg);
     }
     const a = arena.allocator();
     // A program with this name needs its path.
     if (picture == null and args.items.len > 0 and std.mem.eql(u8, args.items[0], "show")) std.process.exit(try @import("show.zig").run(gpa, init.io, args.items[1..]));
+    const modules = @import("run.zig");
+    if (args.items.len > 0 and modules.takes(args.items[0])) {
+        if (picture == null) if (try modules.main(init.io, args.items)) |code| std.process.exit(code);
+        // Not in a terminal of ours, so it gets one.
+        try args.insert(a, 0, try std.process.executablePathAlloc(init.io, a));
+    }
     const home: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "";
     const folder: []const u8 = if (std.c.getenv("XDG_CONFIG_HOME")) |d| std.mem.span(d) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
     const file = if (std.c.getenv("VP_CONFIG")) |f| std.mem.span(f) else try std.fmt.allocPrint(a, "{s}/viewport/terminal.conf", .{folder});
@@ -216,6 +227,7 @@ pub fn main(init: std.process.Init) !void {
     defer window.app.deinit();
     const app = &window.app;
     app.fonts = .{ .context = &fonts, .need = &Fonts.need };
+    @import("guests.zig").sweep(init.io);
     app.marks = @import("shell.zig").install(a, init.io) catch null;
     if (args.items.len == 0) {
         const shell: []const u8 = if (std.c.getenv("SHELL")) |s| std.mem.span(s) else "/bin/sh";
@@ -356,13 +368,73 @@ const Bench = struct {
 
     /// Whether an element has exactly this text.
     fn shows(b: *Bench, text: []const u8) bool {
-        return within(b.window.host.frame.?.tree.root.?, text);
+        var it = b.window.host.frame.?.tree.node_index.valueIterator();
+        while (it.next()) |n| if (n.*.props.content) |own| if (std.mem.eql(u8, own, text)) return true;
+        return false;
     }
 
-    fn within(node: *const vp.types.RenderNode, text: []const u8) bool {
-        if (node.props.content) |own| if (std.mem.eql(u8, own, text)) return true;
-        for (node.children.items) |child| if (within(child, text)) return true;
-        return false;
+    /// Until an element has this text.
+    fn until(b: *Bench, text: []const u8) !void {
+        for (0..300) |_| {
+            try b.send(.{ .kind = "layout" });
+            if (b.shows(text)) return;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        b.missed(text);
+        return error.NeverShown;
+    }
+
+    fn missed(b: *Bench, text: []const u8) void {
+        std.debug.print("\nno \"{s}\" among:\n", .{text});
+        var it = b.window.host.frame.?.tree.node_index.valueIterator();
+        while (it.next()) |n| if (n.*.props.content) |own| std.debug.print("  {s}\n", .{own});
+    }
+
+    /// Until an element has a text that starts or ends so. The module may be
+    /// slow in a debug build.
+    fn starting(b: *Bench, text: []const u8) !void {
+        return b.part(text, std.mem.startsWith);
+    }
+
+    fn ending(b: *Bench, text: []const u8) !void {
+        return b.part(text, std.mem.endsWith);
+    }
+
+    fn part(b: *Bench, text: []const u8, comptime fits: fn (type, []const u8, []const u8) bool) !void {
+        for (0..2500) |_| {
+            try b.send(.{ .kind = "layout" });
+            var it = b.window.host.frame.?.tree.node_index.valueIterator();
+            while (it.next()) |n| if (n.*.props.content) |own| if (fits(u8, own, text)) return;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        b.missed(text);
+        return error.NeverShown;
+    }
+
+    /// The control with this name.
+    fn click(b: *Bench, name: []const u8) !void {
+        // Where it stays: an app may still be on its way to that.
+        var at: vp.types.ComputedLayout = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+        var same: u32 = 0;
+        for (0..300) |_| {
+            try b.send(.{ .kind = "layout" });
+            const all = try b.window.host.frame.?.snapshot();
+            const now = for (all.nodes) |n| {
+                if (std.mem.eql(u8, n.name, name)) break n.bounds;
+            } else null;
+            same = if (now != null and std.meta.eql(now.?, at)) same + 1 else 0;
+            if (same == 4) break;
+            if (now) |new| at = new;
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        } else {
+            b.missed(name);
+            return error.NotFound;
+        }
+        const x = at.x + at.width / 2;
+        const y = at.y + at.height / 2;
+        try b.send(.{ .kind = "move", .x = x, .y = y });
+        try b.send(.{ .kind = "down", .x = x, .y = y, .a = 1 });
+        try b.send(.{ .kind = "up", .x = x, .y = y });
     }
 
     fn copied(b: *Bench) []const u8 {
@@ -755,6 +827,9 @@ test "an idle terminal rests" {
 
 test {
     _ = @import("diff.zig");
+    _ = @import("package.zig");
+    _ = @import("grants.zig");
+    _ = @import("broker.zig");
     _ = @import("show.zig");
 }
 
@@ -940,4 +1015,243 @@ test "filtering a result, while the shell goes on" {
     try t.expectEqualStrings("", seen.result.view.query.items);
     try b.say("echo go$((1+1))on\n");
     try b.wait("go2on");
+}
+
+/// An app for the tests, in a process of its own.
+const Visitor = struct {
+    count: u32 = 0,
+    name: []const u8 = "",
+    done: bool = false,
+
+    fn build(ctx: *anyopaque, ui: *vp.ui.Ui) void {
+        const self: *Visitor = @ptrCast(@alignCast(ctx));
+        const w = vp.widgets;
+        if (w.button(ui, "add", .{ .label = "Add" })) self.count += 1;
+        if (ui.shortcut("Mod+K")) self.count += 100;
+        if (w.field(ui, "name", .{ .name = "Name", .value = self.name })) |v| self.name = gpa.dupe(u8, v) catch "";
+        if (w.button(ui, "leave", .{ .label = "Leave" })) self.done = true;
+        _ = w.text(ui, std.fmt.allocPrint(ui.arena, "{d}:{s}", .{ self.count, self.name }) catch "");
+    }
+
+    /// As a program in the terminal of `b` would.
+    fn start(b: *Bench) !std.Thread {
+        const path = b.window.app.active().door.?.shared.path;
+        return .spawn(.{}, live, .{try vp.transport.Conn.connect(path)});
+    }
+
+    fn live(from: vp.transport.Conn) void {
+        var conn = from;
+        defer conn.close();
+        var self: Visitor = .{};
+        vp.connected.run(gpa, &conn, &self.done, &self, build) catch |err| std.debug.print("visitor: {t}\n", .{err});
+    }
+};
+
+test "an app in place of the lines" {
+    const M = vp.types.Modifiers;
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "echo $VIEWPORT; PS1='> ' exec sh -i" });
+    defer b.deinit();
+    try b.wait("unix://");
+    try b.wait(">");
+    const app = &b.window.app;
+    const thread = try Visitor.start(&b);
+    try b.until("0:");
+    try b.click("Add");
+    try b.until("1:");
+    // Keys are the app's, but not those of the terminal.
+    try b.key("k", "", M.control);
+    try b.until("101:");
+    try b.click("Name");
+    try b.send(.{ .kind = "text", .text = "Ada" });
+    try b.until("101:Ada");
+    try b.key("O", "", M.control | M.shift);
+    try t.expectEqual(2, app.panes.items.len);
+    try b.send(.{ .kind = "layout" });
+    try b.wait(">");
+    try b.say("echo one$((1+1))\n");
+    try b.wait("one2");
+    try b.until("101:Ada");
+    // Back to it, by the pointer and by keys.
+    try b.click("Add");
+    try b.until("102:Ada");
+    try t.expect(app.active().guest() != null);
+    try b.key("ArrowRight", "", M.control | M.alt);
+    try t.expect(app.active().guest() == null);
+    try b.key("ArrowLeft", "", M.control | M.alt);
+    try b.key("k", "", M.control);
+    try b.until("202:Ada");
+    // The lines are still there.
+    try b.key("B", "", M.control | M.shift);
+    try b.wait("unix://");
+    try b.say("echo two$((1+1))\n");
+    try b.wait("two2");
+    try b.key("B", "", M.control | M.shift);
+    try b.until("202:Ada");
+    try b.click("Leave");
+    thread.join();
+    for (0..300) |_| {
+        try b.send(.{ .kind = "layout" });
+        if (app.active().guests.items.len == 0) break;
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.NeverLeft;
+    try b.say("echo three$((1+1))\n");
+    try b.wait("three2");
+}
+
+/// `vp run` in the terminal of a bench, as the user would start it.
+const Running = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator),
+    thread: std.Thread = undefined,
+    code: ?u8 = null,
+
+    fn start(r: *Running, b: *Bench, args: []const []const u8) !void {
+        const path = b.window.app.active().door.?.shared.path;
+        r.thread = try .spawn(.{}, run, .{ r, args, try vp.transport.Conn.connect(path) });
+    }
+
+    fn run(r: *Running, args: []const []const u8, conn: vp.transport.Conn) void {
+        r.code = @import("run.zig").runOn(r.arena.allocator(), t.io, args, conn) catch |err| failed: {
+            std.debug.print("vp run: {t}\n", .{err});
+            break :failed null;
+        };
+    }
+
+    fn end(r: *Running, b: *Bench, code: u8) !void {
+        r.thread.join();
+        defer r.arena.deinit();
+        try t.expectEqual(code, r.code);
+        for (0..300) |_| {
+            try b.send(.{ .kind = "layout" });
+            if (b.window.app.active().guests.items.len == 0) return;
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.NeverLeft;
+    }
+};
+
+test "an app that is loaded, asked about, used, and changed" {
+    const package = @import("package.zig");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const base = try a.dupeZ(u8, buffer[0..try tmp.dir.realPath(t.io, &buffer)]);
+    _ = setenv("XDG_DATA_HOME", base, 1);
+    try tmp.dir.createDirPath(t.io, "mine");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "mine/journal.txt", .data = "a line of mine\n" });
+    const plain = try cwd.readFileAlloc(t.io, "target/modules/journal.plain.wasm", a, .unlimited);
+    const about = try cwd.readFileAlloc(t.io, "examples/journal/app.json", a, .unlimited);
+    const packed_one = try package.pack(a, plain, about);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "journal.wasm", .data = packed_one });
+    const file = try std.fmt.allocPrint(a, "{s}/journal.wasm", .{base});
+
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    b.view.width = 1000;
+    b.view.height = 900;
+    try b.wait(">");
+    var r: Running = .{};
+    try r.start(&b, &.{file});
+    try b.until("Run Journal?");
+    try t.expect(b.shows("Nobody signed it"));
+    // A press that was on its way when the question came up does not count.
+    try b.click("Run");
+    try b.send(.{ .kind = "layout" });
+    try t.expect(b.shows("Run Journal?"));
+    try t.io.sleep(.fromMilliseconds(600), .awake);
+    try b.click("Run");
+    try b.until("Get a line");
+    // The usual: a folder of its own, and no camera.
+    try b.click("A line for today");
+    try b.send(.{ .kind = "text", .text = "first" });
+    try b.key("Enter", "", 0);
+    try b.ending(" first");
+    try b.click("Mirror");
+    try b.until("It has no camera.");
+    try b.until("Permissions: it wants more");
+    const id = std.fmt.bytesToHex(package.identity(&try package.read(a, packed_one, ""), try std.fmt.allocPrint(a, "file:{s}", .{file}))[0..16].*, .lower);
+    const kept = try std.fmt.allocPrint(a, "viewport/apps/{s}/data/journal/journal.txt", .{id});
+    try t.expect(std.mem.endsWith(u8, try tmp.dir.readFileAlloc(t.io, kept, a, .unlimited), " first\n"));
+
+    // Give it a color for the camera while it runs.
+    try b.click("Permissions: it wants more");
+    try b.until("What it may have");
+    try b.click("What mirror gets");
+    try b.until("A color");
+    try b.click("A color");
+    try b.click("Apply");
+    try b.until("Permissions");
+    try b.click("Mirror");
+    for (0..300) |_| {
+        try b.send(.{ .kind = "layout" });
+        const all = try b.window.host.frame.?.snapshot();
+        const found = for (all.nodes) |n| {
+            if (std.mem.eql(u8, n.name, "Mirror") and n.bounds.width == 260) break true;
+        } else false;
+        if (found) break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.NoPicture;
+    try b.click("Close");
+    try r.end(&b, 0);
+
+    // It is remembered, so there is no question. A flag counts for this time.
+    const mine = try std.fmt.allocPrint(a, "{s}/mine", .{base});
+    r = .{};
+    try r.start(&b, &.{ "--dir", mine, file });
+    try b.until("a line of mine");
+    try b.click("A line for today");
+    try b.send(.{ .kind = "text", .text = "second" });
+    try b.key("Enter", "", 0);
+    try b.until("This line is not kept: the folder is only to read, or there is none.");
+    try t.expectEqualStrings("a line of mine\n", try tmp.dir.readFileAlloc(t.io, "mine/journal.txt", a, .unlimited));
+    try b.click("Close");
+    try r.end(&b, 0);
+
+    // The file is another one now, and nobody signed either. So it asks.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "journal.wasm", .data = try package.pack(a, plain, try std.mem.replaceOwned(u8, a, about, "1.0", "1.1")) });
+    r = .{};
+    try r.start(&b, &.{file});
+    try b.until("Run Journal?");
+    try b.click("Cancel");
+    try r.end(&b, 1);
+}
+
+test "an app that does what it should not" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const base = try a.dupeZ(u8, buffer[0..try tmp.dir.realPath(t.io, &buffer)]);
+    _ = setenv("XDG_DATA_HOME", base, 1);
+    const module = try std.Io.Dir.cwd().readFileAlloc(t.io, "target/modules/bad.wasm", a, .unlimited);
+    const at = std.mem.indexOf(u8, module, "do: ?").? + 4;
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    try b.wait(">");
+    for ([_][2][]const u8{
+        .{ "l", "Because it worked for too long without a pause." },
+        .{ "o", "Because it failed: sent what it does not have." },
+        .{ "a", "Because it asked for something in a way that cannot be read." },
+        .{ "v", "Because it sent a page that cannot be shown (BadFrame)." },
+        .{ "m", "Because it failed: " },
+        .{ "e", "Because it failed: sent something unknown." },
+    }) |case| {
+        module[at] = case[0][0];
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.wasm", .data = module });
+        var r: Running = .{};
+        // It wants nothing, so it runs at once.
+        try r.start(&b, &.{try std.fmt.allocPrint(a, "{s}/bad.wasm", .{base})});
+        try b.starting(case[1]);
+        // The terminal and the bar work as before.
+        try b.click("Close");
+        try r.end(&b, 1);
+    }
 }

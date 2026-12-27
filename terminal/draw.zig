@@ -22,6 +22,10 @@ const INK: screens.Color = .{ 20, 20, 20 };
 pub fn pane(app: *App, host: *vp.ui.Host, p: *Pane, scale: f32) !void {
     const screen = p.screen;
     const frame = &host.frame.?;
+    if (p.guest() != null) {
+        p.bounds = frame.bounds(p.node) orelse return;
+        return;
+    }
     const area = vp.Surface.get(&frame.tree, p.node) orelse return;
     p.bounds = area.bounds;
     const stack = host.view.stack.?;
