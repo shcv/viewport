@@ -358,6 +358,7 @@ pub const Screen = struct {
                 .text => unreachable,
                 .ask => try p.s.out.appendSlice(p.s.gpa, marks.START ++ "1" ++ marks.STOP),
                 .show => |show| return p.s.results.add(p.s, show, p.s.line),
+                .add, .set => |show| return p.s.results.change(show, m == .add),
             }
             return true;
         }

@@ -95,6 +95,12 @@ pub const Options = struct {
     /// What can be done with the selected rows, for the right button and the
     /// menu key. A row that is not selected becomes so first.
     menu: []const widgets.Item = &.{},
+    /// Rows are added at the end. Someone who looks at the last ones sees the
+    /// new ones, and someone who scrolled away stays there.
+    follow: bool = false,
+    /// Where the app keeps how far it is scrolled, if that should last longer
+    /// than the table is on the page. Null at first.
+    place: ?*?f64 = null,
     /// A text field that finds rows. Up, Down, Page Up, Page Down and Enter in
     /// it are for the table. Build it before the table.
     search: ?*Node = null,
@@ -461,6 +467,9 @@ pub const Table = struct {
             s.x = std.math.clamp(s.x, @min(from, @max(0, to - t.view[0])), from);
             s.show = false;
         }
+        if (t.o.place) |p| if (before[0] != w.offset) {
+            p.* = if (t.o.follow and w.offset >= w.limit() - 1) null else w.offset;
+        };
         if (before[0] != w.offset or before[1] != s.x) ui.refresh();
         if (t.active) |a| if (t.view[1] > 0) {
             ui.extra(t.node).collection.?.active = a.id;
@@ -899,8 +908,14 @@ fn build(t: *Table) !void {
     s.body = body.id;
     ui.extra(t.clip).scroll_left_with = body.id;
     t.foot = if (t.view[0] > 0 and t.total > t.view[0]) BAR else 0;
+    const kept = if (o.place) |p| p.* else null;
+    if (s.window.height == 0) if (kept) |at| {
+        s.window.offset = at;
+    };
+    const last = o.follow and (if (s.window.height == 0) kept == null else s.window.offset >= s.window.limit() - 1);
     s.window.configure(std.math.lossyCast(u32, o.count), o.row_height, @max(0, t.view[1] - t.foot));
     if (s.show and !s.head) s.window.reveal(std.math.lossyCast(u32, s.row));
+    if (last) s.window.scroll(s.window.limit());
     const part = s.window.visible(1, ui.ahead(body.id, .down));
     t.first = part.first;
     t.end = part.end;

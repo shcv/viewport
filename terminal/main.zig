@@ -35,6 +35,8 @@ const Window = struct {
             if (width[1] > 0) self.bold = width[0] / width[1];
         }
         return .build(a, &.{
+            // Layouts of programs name this one.
+            .{ .name = "mono", .families = &.{if (self.fonts) |f| f.names[0] else FACE}, .size = 13 },
             .{ .name = FACE, .families = &.{if (self.fonts) |f| f.names[0] else FACE}, .size = size },
             .{ .name = BOLD, .families = &.{if (self.fonts) |f| f.names[1] else BOLD}, .size = size * self.bold },
         }, .{}, fonts);
@@ -350,6 +352,17 @@ const Bench = struct {
         }
         std.debug.print("\n\"{s}\" is not in:\n{s}\n", .{ wanted, shown });
         return error.NeverShown;
+    }
+
+    /// Whether an element has exactly this text.
+    fn shows(b: *Bench, text: []const u8) bool {
+        return within(b.window.host.frame.?.tree.root.?, text);
+    }
+
+    fn within(node: *const vp.types.RenderNode, text: []const u8) bool {
+        if (node.props.content) |own| if (std.mem.eql(u8, own, text)) return true;
+        for (node.children.items) |child| if (within(child, text)) return true;
+        return false;
     }
 
     fn copied(b: *Bench) []const u8 {
@@ -740,6 +753,11 @@ test "an idle terminal rests" {
     try t.expect(frames > 10 and b.time > 10_000);
 }
 
+test {
+    _ = @import("diff.zig");
+    _ = @import("show.zig");
+}
+
 test "data that programs show" {
     var b: Bench = undefined;
     try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
@@ -770,7 +788,7 @@ test "data that programs show" {
     const result = seen[0].result;
     try t.expectEqual(result.widths.len, seen[0].end - seen[0].first);
     try t.expectEqualStrings("towns", result.name);
-    try t.expectEqual(3, result.data.rows.len);
+    try t.expectEqual(3, result.data.all.rows.len);
 
     // A click on a title sorts, and what is typed after it is for the shell.
     const at = b.cell(8, @as(f32, @floatFromInt(seen[0].first)));
@@ -811,6 +829,78 @@ test "data that programs show" {
     try t.expect(std.mem.indexOf(u8, try screen.words(a), "damaged") != null);
     screen.feed("\x1b_vp;ask\x1b\\");
     try t.expectEqualStrings("\x1b_vp;1\x1b\\", screen.out.items);
+}
+
+test "a result that grows, and one that is replaced" {
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    b.view.height = 500;
+    const screen = b.window.app.active().screen;
+    try b.wait(">");
+    try b.send(.{ .kind = "layout" });
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    const marks = vp.marks;
+    try w.writeAll("\r\n");
+    try marks.write(w, .{ .format = .csv, .live = "a1", .lines = 10, .bytes = "n,at\n1,x\n" }, "");
+    screen.feed(out.written());
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "layout" });
+    const a = b.window.arena.allocator();
+    const result = (try screen.results.seen(screen, a))[0].result;
+    // There is room for what is to come.
+    try t.expectEqual(10, result.widths.len);
+
+    // More than has room, so the last are the ones on screen.
+    out.clearRetainingCapacity();
+    for (2..41) |n| {
+        var line: [32]u8 = undefined;
+        try marks.change(w, .add, .{ .format = .csv, .live = "a1", .bytes = try std.fmt.bufPrint(&line, "n,at\n{d},x\n", .{n}) });
+    }
+    // Another one that nobody has.
+    try marks.change(w, .add, .{ .format = .csv, .live = "a2", .bytes = "n,at\n99,x\n" });
+    screen.feed(out.written());
+    for (0..3) |_| try b.send(.{ .kind = "layout" });
+    try t.expectEqual(40, result.data.all.rows.len);
+    try t.expect(b.shows("40") and !b.shows("2"));
+    // Someone who scrolled away stays there.
+    const at = b.cell(6, @as(f32, @floatFromInt((try screen.results.seen(screen, a))[0].first)) + 6);
+    try b.send(.{ .kind = "move", .x = at[0], .y = at[1] });
+    try b.send(.{ .kind = "scroll", .y = -5000 });
+    for (0..30) |_| try b.send(.{ .kind = "layout" });
+    out.clearRetainingCapacity();
+    try marks.change(w, .add, .{ .format = .csv, .live = "a1", .bytes = "n,at\n41,x\n" });
+    screen.feed(out.written());
+    for (0..3) |_| try b.send(.{ .kind = "layout" });
+    try t.expect(b.shows("2") and !b.shows("41"));
+
+    // At its end the wheel is for the terminal, which then keeps it.
+    screen.feed("\r\n" ** 40);
+    b.time += 1000;
+    for (0..3) |_| try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "scroll", .y = -10000 });
+    try b.send(.{ .kind = "layout" });
+    const back = try screen.results.seen(screen, a);
+    try t.expectEqual(1, back.len);
+    const there = b.cell(6, @as(f32, @floatFromInt(back[0].first)) + 6);
+    try b.send(.{ .kind = "move", .x = there[0], .y = there[1] });
+    b.time += 100;
+    try b.send(.{ .kind = "scroll", .y = 5000 });
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(0, (try screen.results.seen(screen, a)).len);
+    b.time += 1000;
+    try b.send(.{ .kind = "scroll", .y = -10000 });
+    try b.send(.{ .kind = "layout" });
+    try t.expect(b.shows("2"));
+
+    out.clearRetainingCapacity();
+    try marks.change(w, .set, .{ .format = .json, .live = "a1", .bytes = "[{\"other\":7}]" });
+    screen.feed(out.written());
+    for (0..3) |_| try b.send(.{ .kind = "layout" });
+    try t.expect(b.shows("other") and b.shows("7") and !b.shows("2"));
+    try t.expectEqual(1, screen.results.all.items.len);
 }
 
 test "filtering a result, while the shell goes on" {

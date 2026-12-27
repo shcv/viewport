@@ -198,7 +198,7 @@ fn fromJson(d: *Data, a: Allocator, text: []const u8) !void {
         if (all.items.len < 2) return whole;
         break :v Value{ .list = all.items };
     };
-    try arrange(d, a, v);
+    try arrange(d, v);
 }
 
 fn parseJson(a: Allocator, text: []const u8) !Value {
@@ -227,8 +227,32 @@ fn convert(a: Allocator, v: std.json.Value, depth: u32) !Value {
     };
 }
 
-/// Rows if it is a list of records, and a tree otherwise.
-fn arrange(d: *Data, a: Allocator, v: Value) !void {
+/// All rows as one value.
+pub fn together(d: *Data) !Value {
+    if (d.tree) |v| return v;
+    const a = d.arena.allocator();
+    const all = try a.alloc(Value, d.rows.len);
+    for (all, d.rows) |*to, row| {
+        const pairs = try a.alloc(Value.Pair, row.len);
+        for (pairs, d.fields, row) |*p, f, v| p.* = .{ .name = f.name, .value = v };
+        to.* = .{ .record = pairs };
+    }
+    return .{ .list = all };
+}
+
+/// Show only this, which is a part of it: rows if it is a list of records,
+/// and a tree otherwise.
+pub fn arrange(d: *Data, v: Value) !void {
+    const a = d.arena.allocator();
+    d.tree = null;
+    d.fields = &.{};
+    d.rows = &.{};
+    d.sort = null;
+    d.view = null;
+    defer {
+        findTimes(d);
+        d.measure();
+    }
     const all = if (v == .list and v.list.len > 0) v.list else {
         d.tree = v;
         return;
@@ -1029,6 +1053,287 @@ fn writeTree(a: Allocator, w: *std.Io.Writer, v: Value, name: []const u8, level:
     }
 }
 
+// ── Rows that come later ──────────────────────────────────────────────
+
+/// Data to which rows are added. When there are too many, the first ones go.
+pub const Live = struct {
+    gpa: Allocator,
+    /// What to show. Its rows are in `rows`.
+    all: Data,
+    rows: std.ArrayList([]const Value) = .empty,
+    /// How many of the rows are in the memory of `all`.
+    first: usize,
+    later: std.ArrayList(Part) = .empty,
+
+    const Part = struct { data: Data, many: usize };
+
+    /// Takes over `d`, unless it fails.
+    pub fn init(gpa: Allocator, d: Data) !Live {
+        var l: Live = .{ .gpa = gpa, .all = d, .first = d.rows.len };
+        errdefer l.rows.deinit(gpa);
+        try l.rows.appendSlice(gpa, d.rows);
+        l.all.rows = l.rows.items;
+        return l;
+    }
+
+    pub fn deinit(l: *Live) void {
+        for (l.later.items) |*p| p.data.deinit();
+        l.later.deinit(l.gpa);
+        l.rows.deinit(l.gpa);
+        l.all.deinit();
+    }
+
+    /// Takes over `from`, also if it fails. Fields are the same if their names
+    /// are, and new ones are added. Returns how many of the first rows are gone.
+    pub fn add(l: *Live, from: Data, most: usize) !usize {
+        var more = from;
+        errdefer more.deinit();
+        if (l.all.tree != null or more.tree != null) return error.NoRows;
+        const a = more.arena.allocator();
+        const own = l.all.arena.allocator();
+        const places = try a.alloc(usize, more.fields.len);
+        var fields: std.ArrayList(Field) = .empty;
+        try fields.appendSlice(a, l.all.fields);
+        for (places, more.fields) |*to, f| {
+            to.* = for (fields.items, 0..) |known, i| {
+                if (std.mem.eql(u8, known.name, f.name)) break i;
+            } else fields.items.len;
+            if (to.* < fields.items.len) {
+                const into = &fields.items[to.*];
+                if (into.kind != f.kind) into.kind = switch (into.kind) {
+                    .whole, .number => if (f.kind == .whole or f.kind == .number) .number else .mixed,
+                    else => .mixed,
+                };
+                into.most = @max(into.most, f.most);
+            } else {
+                if (fields.items.len == MOST_FIELDS) return error.TooManyFields;
+                var new = f;
+                new.id = @intCast(fields.items.len + 1);
+                new.name = try own.dupe(u8, f.name);
+                if (f.title) |title| new.title = try own.dupe(u8, title);
+                try fields.append(a, new);
+            }
+        }
+        const rows = try a.alloc([]const Value, more.rows.len);
+        for (rows, more.rows) |*to, row| {
+            const out = try a.alloc(Value, fields.items.len);
+            @memset(out, .none);
+            for (places, row) |i, v| out[i] = v;
+            to.* = out;
+        }
+        const old = l.rows.items.len;
+        if (fields.items.len > l.all.fields.len) {
+            // This is rare, so what it leaves behind does not matter.
+            const wider = try own.alloc([]const Value, old);
+            for (wider, l.rows.items) |*to, row| {
+                const out = try own.alloc(Value, fields.items.len);
+                @memset(out, .none);
+                @memcpy(out[0..row.len], row);
+                to.* = out;
+            }
+            const kept = try own.dupe(Field, fields.items);
+            try l.rows.ensureUnusedCapacity(l.gpa, rows.len);
+            try l.later.ensureUnusedCapacity(l.gpa, 1);
+            @memcpy(l.rows.items, wider);
+            l.all.fields = kept;
+        } else {
+            try l.rows.ensureUnusedCapacity(l.gpa, rows.len);
+            try l.later.ensureUnusedCapacity(l.gpa, 1);
+            @memcpy(l.all.fields, fields.items);
+        }
+        l.rows.appendSliceAssumeCapacity(rows);
+        l.later.appendAssumeCapacity(.{ .data = more, .many = rows.len });
+
+        // Whole parts go, so that their memory does.
+        var gone: usize = 0;
+        while (l.rows.items.len - gone > most) {
+            const many = if (l.first > 0) l.first else if (l.later.items.len > 1) l.later.items[0].many else break;
+            if (l.first > 0) l.first = 0 else {
+                var part = l.later.orderedRemove(0);
+                part.data.deinit();
+            }
+            gone += many;
+        }
+        l.rows.replaceRangeAssumeCapacity(0, gone, &.{});
+        l.all.rows = l.rows.items;
+        return gone;
+    }
+};
+
+// ── In few words ──────────────────────────────────────────────────────
+
+pub const Brief = struct {
+    /// The first row to write, and how many.
+    from: usize = 0,
+    rows: usize = 20,
+    /// The most bytes of a value.
+    cell: usize = 200,
+    /// The most bytes of a tree.
+    tree: usize = 4000,
+};
+
+/// For someone who pays for every word, such as an agent: some rows as CSV,
+/// with a summary of the rest, or a tree as JSON without its deeper parts. It
+/// says what is missing.
+pub fn brief(gpa: Allocator, w: *std.Io.Writer, d: *const Data, which: []const u32, o: Brief) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (d.tree) |v| {
+        // As deep as there is room for.
+        var depth: usize = DEEPEST + 1;
+        while (true) {
+            var out: std.Io.Writer.Allocating = .init(a);
+            var cut = false;
+            try briefValue(&out.writer, v, depth, o.cell, &cut);
+            if (out.written().len > o.tree and depth > 1) {
+                depth = if (depth > 8) 8 else depth - 1;
+                continue;
+            }
+            try w.writeAll(out.written());
+            try w.writeByte('\n');
+            if (cut) try w.writeAll("# Parts with \"…\" are left out.\n");
+            return;
+        }
+    }
+    const first = @min(o.from, which.len);
+    const end = @min(which.len, first +| o.rows);
+    var shown: usize = 0;
+    for (d.fields) |f| shown += @intFromBool(!f.hidden);
+    if (end - first < which.len) try w.print("# {d} rows, {d} columns. Rows {d} to {d}:\n", .{ which.len, shown, @min(first + 1, end), end });
+    var comma = false;
+    for (d.fields) |f| if (!f.hidden) {
+        if (comma) try w.writeByte(',');
+        comma = true;
+        try briefCell(w, try clean(a, f.name), o.cell);
+    };
+    try w.writeByte('\n');
+    for (which[first..end]) |i| {
+        comma = false;
+        for (d.fields, d.rows[i]) |f, v| if (!f.hidden) {
+            if (comma) try w.writeByte(',');
+            comma = true;
+            try briefCell(w, try words(a, v, if (f.show == .time) .time else .plain, d.zone), o.cell);
+        };
+        try w.writeByte('\n');
+    }
+    if (end - first == which.len) return;
+    try w.writeAll("# In all rows:\n");
+    for (d.fields, 0..) |f, c| if (!f.hidden) {
+        var empty: usize = 0;
+        var low: ?Value = null;
+        var high: ?Value = null;
+        var kinds: std.StringArrayHashMapUnmanaged(usize) = .empty;
+        const counted = !f.end() and f.kind != .time and f.show != .time;
+        for (which) |i| {
+            const v = d.rows[i][c];
+            if (v == .none) {
+                empty += 1;
+                continue;
+            }
+            if (counted) {
+                const entry = try kinds.getOrPutValue(a, if (v == .text) v.text else try words(a, v, .plain, null), 0);
+                entry.value_ptr.* += 1;
+            } else {
+                if (low == null or before(v, low.?) == .lt) low = v;
+                if (high == null or before(v, high.?) == .gt) high = v;
+            }
+        }
+        try w.print("# {s}: ", .{try clean(a, f.name)});
+        if (counted) {
+            const total = which.len - empty;
+            if (kinds.count() == total and total > 0) try w.writeAll("all different") else {
+                try w.print("{d} different", .{kinds.count()});
+                // The most common, if that says something.
+                const by = struct {
+                    n: []const usize,
+                    pub fn lessThan(x: @This(), p: usize, q: usize) bool {
+                        return x.n[p] > x.n[q];
+                    }
+                }{ .n = kinds.values() };
+                kinds.sort(by);
+                for (kinds.keys()[0..@min(5, kinds.count())], 0..) |k, n| {
+                    try w.writeAll(if (n == 0) ": " else ", ");
+                    try briefCell(w, try clean(a, k), 40);
+                    try w.print(" ({d})", .{kinds.values()[n]});
+                }
+                if (kinds.count() > 5) try w.writeAll(", …");
+            }
+        } else if (low) |v| {
+            const show: Show = if (f.show == .time) .time else .plain;
+            try w.print("{s} to {s}", .{ try words(a, v, show, d.zone), try words(a, high.?, show, d.zone) });
+        }
+        if (empty > 0) try w.print("{s}{d} empty", .{ if (low != null or kinds.count() > 0) ", " else "", empty });
+        try w.writeByte('\n');
+    };
+}
+
+/// The most bytes that end with a whole character.
+fn fitting(s: []const u8, most: usize) usize {
+    if (s.len <= most) return s.len;
+    var n = most;
+    while (n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
+    return n;
+}
+
+fn briefCell(w: *std.Io.Writer, s: []const u8, most: usize) !void {
+    const n = fitting(s, most);
+    const quote = std.mem.indexOfAny(u8, s[0..n], ",\"#") != null;
+    if (quote) try w.writeByte('"');
+    for (s[0..n]) |b| {
+        if (b == '"') try w.writeByte('"');
+        try w.writeByte(b);
+    }
+    if (n < s.len) try w.writeAll("…");
+    if (quote) try w.writeByte('"');
+}
+
+fn briefValue(w: *std.Io.Writer, v: Value, depth: usize, cell: usize, cut: *bool) !void {
+    const some = 5;
+    switch (v) {
+        .text => |s| {
+            const n = fitting(s, cell);
+            try std.json.Stringify.encodeJsonString(s[0..n], .{}, w);
+            if (n < s.len) {
+                try w.writeAll("…");
+                cut.* = true;
+            }
+        },
+        .list => |all| {
+            if (depth == 0 and all.len > 0) {
+                cut.* = true;
+                return w.print("[… {d} items]", .{all.len});
+            }
+            try w.writeByte('[');
+            const n = if (all.len > some + 1) some else all.len;
+            for (all[0..n], 0..) |each, i| {
+                if (i > 0) try w.writeByte(',');
+                try briefValue(w, each, depth - 1, cell, cut);
+            }
+            if (n < all.len) {
+                try w.print(",… {d} more", .{all.len - n});
+                cut.* = true;
+            }
+            try w.writeByte(']');
+        },
+        .record => |all| {
+            if (depth == 0 and all.len > 0) {
+                cut.* = true;
+                return w.print("{{… {d} fields}}", .{all.len});
+            }
+            try w.writeByte('{');
+            for (all, 0..) |pair, i| {
+                if (i > 0) try w.writeByte(',');
+                try std.json.Stringify.encodeJsonString(pair.name, .{}, w);
+                try w.writeByte(':');
+                try briefValue(w, pair.value, depth - 1, cell, cut);
+            }
+            try w.writeByte('}');
+        },
+        else => try writeJson(w, v),
+    }
+}
+
 // ── Sorting and finding ───────────────────────────────────────────────
 
 /// Numbers by size, then text, with what is empty last. Numbers inside text
@@ -1277,4 +1582,49 @@ test "a schema and records on their own" {
     try t.expectError(error.WrongRow, s.record(a, &.{ .{ .whole = 1 }, .none, .none, .none }));
     try t.expectError(error.WrongRow, s.record(a, &.{.none}));
     for (0..bytes.len) |i| try t.expect(if (s.row(a, bytes[0..i])) |_| true else |_| true);
+}
+
+test "rows that come later" {
+    var l: Live = try .init(t.allocator, try read(t.allocator, .json, "[{\"a\":1},{\"a\":2}]"));
+    defer l.deinit();
+    try t.expectEqual(0, try l.add(try read(t.allocator, .json, "[{\"b\":\"x\",\"a\":3.5}]"), 4));
+    try t.expectEqual(2, l.all.fields.len);
+    try t.expectEqual(Kind.number, l.all.fields[0].kind);
+    try t.expectEqual(3.5, l.all.fields[0].most);
+    try expectText(&l.all, .{}, "  a  b\n  1  \n  2  \n3.5  x\n");
+    // The first two go together.
+    try t.expectEqual(2, try l.add(try read(t.allocator, .json, "[{\"a\":4},{\"a\":5}]"), 4));
+    try t.expectEqual(1, try l.add(try read(t.allocator, .json, "[{\"a\":\"six\"}]"), 3));
+    try expectText(&l.all, .{}, "a    b\n4    \n5    \nsix  \n");
+    try t.expectError(error.NoRows, l.add(try read(t.allocator, .json, "{\"a\":4}"), 3));
+    try t.expectEqual(3, l.all.rows.len);
+}
+
+fn expectBrief(d: *const Data, o: Brief, wanted: []const u8) !void {
+    const which = try order(t.allocator, d, d.sort, "");
+    defer t.allocator.free(which);
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try brief(t.allocator, &out.writer, d, which, o);
+    try t.expectEqualStrings(wanted, out.written());
+}
+
+test "in few words" {
+    var d = try read(t.allocator, .csv, "id,state,note\n1,up,\"a, \"\"b\"\"\"\n2,down,\n3,up,日本語\n4,up,\n");
+    defer d.deinit();
+    try expectBrief(&d, .{}, "id,state,note\n1,up,\"a, \"\"b\"\"\"\n2,down,\n3,up,日本語\n4,up,\n");
+    try expectBrief(&d, .{ .from = 2, .rows = 1, .cell = 4 },
+        \\# 4 rows, 3 columns. Rows 3 to 3:
+        \\id,stat…,note
+        \\3,up,日…
+        \\# In all rows:
+        \\# id: 1 to 4
+        \\# state: 2 different: up (3), down (1)
+        \\# note: all different, 2 empty
+        \\
+    );
+    var tree = try read(t.allocator, .json, "{\"a\":[1,2,3,4,5,6,7],\"b\":{\"c\":{\"d\":\"long long long\"}}}");
+    defer tree.deinit();
+    try expectBrief(&tree, .{ .tree = 60, .cell = 6 }, "{\"a\":[1,2,3,4,5,… 2 more],\"b\":{\"c\":{\"d\":\"long l\"…}}}\n# Parts with \"…\" are left out.\n");
+    try expectBrief(&tree, .{ .tree = 30 }, "{\"a\":[… 7 items],\"b\":{… 1 fields}}\n# Parts with \"…\" are left out.\n");
 }

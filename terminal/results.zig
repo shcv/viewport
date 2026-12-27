@@ -17,25 +17,31 @@ const MOST = 64 << 20;
 const MANY = 200;
 /// The most lines one takes.
 const TALLEST = 18;
+/// The most rows of one that grows, and the most that was sent for them.
+const LONGEST = 50_000;
+const LARGEST = 16 << 20;
 
 pub const Result = struct {
     id: u32,
     name: []const u8,
     more: u64,
-    data: data.Data,
+    /// What its program calls it to change it.
+    live: []const u8,
+    data: data.Live,
     view: present.State,
     /// Of each line, in cells.
     widths: []u16,
     size: usize,
 
     pub fn options(r: *const Result, line: f32) present.Options {
-        return .{ .name = r.name, .missing = r.more, .row_height = @round(line * 1.4), .height = line * @as(f32, @floatFromInt(r.widths.len)) - 4 };
+        return .{ .name = r.name, .missing = r.more, .row_height = @round(line * 1.4), .height = line * @as(f32, @floatFromInt(r.widths.len)) - 4, .follow = r.live.len > 0 };
     }
 
     fn free(r: *Result, gpa: Allocator) void {
         r.view.deinit();
         r.data.deinit();
         gpa.free(r.name);
+        gpa.free(r.live);
         gpa.free(r.widths);
         gpa.destroy(r);
     }
@@ -67,25 +73,32 @@ pub const Results = struct {
         if (s.alone() or s.cols < 20) return false;
         const gpa = r.gpa;
         var d = data.read(gpa, show.format, show.bytes) catch |err| return if (err == error.OutOfMemory) err else false;
-        errdefer d.deinit();
+        d.zone = vp.local_time.zone;
         if (d.tree) |v| if (!v.branch()) {
             // A single value is best as text.
             d.deinit();
             return false;
         };
+        var live = data.Live.init(gpa, d) catch |err| {
+            d.deinit();
+            return err;
+        };
+        errdefer live.deinit();
         var view: present.State = .init(gpa);
         errdefer view.deinit();
-        const wanted = present.height(&d, &view, .{ .row_height = @round(line * 1.4), .height = 10_000, .missing = show.more });
+        const wanted = present.height(&live.all, &view, .{ .row_height = @round(line * 1.4), .height = 10_000, .missing = show.more });
         const most = std.math.clamp(@as(usize, s.rowCount()) -| 3, 4, TALLEST);
-        const lines: usize = @intFromFloat(std.math.clamp(@ceil((wanted + 4) / line), 2, @as(f32, @floatFromInt(most))));
+        const lines: usize = @intFromFloat(std.math.clamp(@max(@ceil((wanted + 4) / line), @as(f32, @floatFromInt(show.lines))), 2, @as(f32, @floatFromInt(most))));
 
         var text: std.Io.Writer.Allocating = .init(gpa);
         defer text.deinit();
-        try data.write(gpa, &text.writer, &d, .{ .width = s.cols - 1, .lines = lines });
+        try data.write(gpa, &text.writer, &live.all, .{ .width = s.cols - 1, .lines = lines });
         const widths = try gpa.alloc(u16, lines);
         errdefer gpa.free(widths);
-        const name = try gpa.dupe(u8, if (show.name.len > 0) show.name else "Result");
+        const name = try gpa.dupe(u8, show.name);
         errdefer gpa.free(name);
+        const called = try gpa.dupe(u8, show.live);
+        errdefer gpa.free(called);
         const own = try gpa.create(Result);
         errdefer gpa.destroy(own);
         try r.all.ensureUnusedCapacity(gpa, 1);
@@ -108,15 +121,54 @@ pub const Results = struct {
         }
         s.write(out.written());
 
-        own.* = .{ .id = id, .name = name, .more = show.more, .data = d, .view = view, .widths = widths, .size = show.bytes.len };
+        own.* = .{ .id = id, .name = name, .more = show.more, .live = called, .data = live, .view = view, .widths = widths, .size = show.bytes.len };
         r.all.appendAssumeCapacity(own);
+        r.trim();
+        return true;
+    }
+
+    fn trim(r: *Results) void {
         var total: usize = 0;
         for (r.all.items) |each| total += each.size;
         while (r.all.items.len > 1 and (total > MOST or r.all.items.len > MANY)) {
             const old = r.all.orderedRemove(0);
             total -= old.size;
-            old.free(gpa);
+            old.free(r.gpa);
         }
+    }
+
+    /// More rows for one that is here, or all of it again.
+    pub fn change(r: *Results, show: marks.Show, add_: bool) !bool {
+        if (show.live.len == 0) return false;
+        const own = for (r.all.items) |each| {
+            if (std.mem.eql(u8, each.live, show.live)) break each;
+        } else return false;
+        const gpa = r.gpa;
+        var d = data.read(gpa, show.format, show.bytes) catch |err| return if (err == error.OutOfMemory) err else false;
+        d.zone = vp.local_time.zone;
+        if (add_) {
+            // Fewer if each of them is large.
+            const each = (own.size + show.bytes.len) / (own.data.all.rows.len + d.rows.len + 1) + 1;
+            const gone = own.data.add(d, @min(LONGEST, LARGEST / each)) catch |err| return if (err == error.OutOfMemory) err else false;
+            own.view.moved(gone);
+            own.size = each * own.data.all.rows.len;
+        } else {
+            var live = data.Live.init(gpa, d) catch |err| {
+                d.deinit();
+                return err;
+            };
+            errdefer live.deinit();
+            try own.view.replaced(&own.data.all, &live.all);
+            std.mem.swap(data.Live, &own.data, &live);
+            live.deinit();
+            own.size = show.bytes.len;
+            own.more = show.more;
+            if (gpa.dupe(u8, show.name)) |name| {
+                gpa.free(own.name);
+                own.name = name;
+            } else |_| {}
+        }
+        r.trim();
         return true;
     }
 

@@ -57,6 +57,7 @@ pub const data = @import("core/data.zig");
 pub const present = @import("source/present.zig");
 pub const design = @import("source/design.zig");
 pub const marks = @import("source/marks.zig");
+pub const local_time = @import("source/local_time.zig");
 /// An app and its viewer in two processes (specs/remote.md).
 pub const remote = @import("source/remote.zig");
 pub const remote_viewer = @import("viewer/remote.zig");

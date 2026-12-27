@@ -6,8 +6,15 @@
 //!     ESC _ vp;end ESC \
 //!     ESC _ vp;ask ESC \                          answered with ESC _ vp;1 ESC \
 //!
+//! Data can change after they were shown. `show` then has `live=ID`, with an ID
+//! that nobody else has, and two marks without other text go on with it:
+//!
+//!     ESC _ vp;add;live=ID;type=...;BASE64 ESC \     more rows below
+//!     ESC _ vp;set;live=ID;type=...;BASE64 ESC \     all of it is new
+//!
 //! The keys are `type` (json, csv, tsv or isoform), `name`, and `more`, how
-//! many rows there are that were not sent. A terminal skips keys that it does
+//! many rows there are that were not sent, and `lines`, for how many to leave
+//! room if there may be more later. A terminal skips keys that it does
 //! not know.
 //!
 //! A program sends them only to a terminal that takes them. That is so if
@@ -31,9 +38,11 @@ pub const Mark = union(enum) {
     text: []const u8,
     ask,
     show: Show,
+    add: Show,
+    set: Show,
 };
 
-pub const Show = struct { format: data.Format, name: []const u8 = "", more: u64 = 0, bytes: []const u8 };
+pub const Show = struct { format: data.Format, name: []const u8 = "", more: u64 = 0, live: []const u8 = "", lines: u16 = 0, bytes: []const u8 };
 
 /// Finds marks in what a program prints. `to` has two functions: `print` for
 /// the text, and `mark`, which says whether it could do something with it.
@@ -140,8 +149,9 @@ pub const Finder = struct {
             f.spare = null;
             return;
         }
+        const what = body[0 .. std.mem.indexOfScalar(u8, body, ';') orelse body.len];
         // One that did not end.
-        try f.bring(to);
+        if (!std.mem.eql(u8, what, "add") and !std.mem.eql(u8, what, "set")) try f.bring(to);
         if (std.mem.eql(u8, body, "ask")) {
             _ = try to.mark(.ask);
             return;
@@ -149,12 +159,14 @@ pub const Finder = struct {
         const last = std.mem.lastIndexOfScalar(u8, body, ';') orelse return;
         var show: Show = .{ .format = .json, .bytes = "" };
         var parts = std.mem.splitScalar(u8, body[0..last], ';');
-        if (!std.mem.eql(u8, parts.first(), "show")) return;
+        const kind = std.meta.stringToEnum(enum { show, add, set }, parts.first()) orelse return;
         while (parts.next()) |part| {
             const cut = std.mem.indexOfScalar(u8, part, '=') orelse continue;
             const v = part[cut + 1 ..];
             if (std.mem.eql(u8, part[0..cut], "type")) show.format = std.meta.stringToEnum(data.Format, v) orelse return;
             if (std.mem.eql(u8, part[0..cut], "name")) show.name = v;
+            if (std.mem.eql(u8, part[0..cut], "live") and v.len <= 32) show.live = v;
+            if (std.mem.eql(u8, part[0..cut], "lines")) show.lines = std.fmt.parseInt(u16, v, 10) catch 0;
             if (std.mem.eql(u8, part[0..cut], "more")) show.more = std.fmt.parseInt(u32, v, 10) catch 0;
         }
         const decoder = std.base64.standard.Decoder;
@@ -163,14 +175,32 @@ pub const Finder = struct {
         defer f.gpa.free(bytes);
         decoder.decode(bytes, text) catch return;
         show.bytes = bytes;
-        if (try to.mark(.{ .show = show })) f.spare = .empty;
+        switch (kind) {
+            .show => if (try to.mark(.{ .show = show })) {
+                f.spare = .empty;
+            },
+            .add => _ = try to.mark(.{ .add = show }),
+            .set => _ = try to.mark(.{ .set = show }),
+        }
     }
 };
 
 /// Print a mark that shows this, and the text for when that fails.
 pub fn write(w: *std.Io.Writer, s: Show, spare: []const u8) !void {
-    try w.writeAll(START ++ "show;type=");
-    try w.writeAll(@tagName(s.format));
+    try mark(w, "show", s);
+    try w.writeAll(spare);
+    try w.writeAll(START ++ "end" ++ STOP);
+}
+
+/// Change what was shown with the same `live`.
+pub fn change(w: *std.Io.Writer, how: enum { add, set }, s: Show) !void {
+    try mark(w, @tagName(how), s);
+}
+
+fn mark(w: *std.Io.Writer, what: []const u8, s: Show) !void {
+    try w.print(START ++ "{s};type={t}", .{ what, s.format });
+    if (s.live.len > 0) try w.print(";live={s}", .{s.live});
+    if (s.lines > 0) try w.print(";lines={d}", .{s.lines});
     if (s.name.len > 0) {
         try w.writeAll(";name=");
         for (s.name) |b| try w.writeByte(if (b < 0x20 or b >= 0x7f or b == ';') '_' else b);
@@ -179,8 +209,6 @@ pub fn write(w: *std.Io.Writer, s: Show, spare: []const u8) !void {
     try w.writeByte(';');
     try std.base64.standard.Encoder.encodeWriter(w, s.bytes);
     try w.writeAll(STOP);
-    try w.writeAll(spare);
-    try w.writeAll(START ++ "end" ++ STOP);
 }
 
 // ── The program's side ────────────────────────────────────────────────
@@ -249,6 +277,7 @@ const Log = struct {
     pub fn mark(l: *Log, m: Mark) !bool {
         switch (m) {
             .show => |s| try l.out.print(t.allocator, "<{t} {s} {d} {s}>", .{ s.format, s.name, s.more, s.bytes }),
+            .add, .set => |s| try l.out.print(t.allocator, "<{t} {s} {s}>", .{ m, s.live, s.bytes }),
             else => try l.out.print(t.allocator, "<{t}>", .{m}),
         }
         return l.yes;
@@ -277,6 +306,15 @@ test "marks among other output" {
     try w.writeAll("after\x1b\x1b_vp;ask\x1b\\!");
     try expectFound(out.written(), true, "a\x1b[31mb\x1b_Gx\x1b\\<csv a__b.csv 3 x,y\n1,2>after\x1b<ask>!");
     try expectFound(out.written(), false, "a\x1b[31mb\x1b_Gx\x1b\\<csv a__b.csv 3 x,y\n1,2>a tableafter\x1b<ask>!");
+}
+
+test "marks that change what was shown" {
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try change(&out.writer, .add, .{ .format = .json, .live = "a1", .bytes = "[1]" });
+    try out.writer.writeAll("text");
+    try change(&out.writer, .set, .{ .format = .json, .live = "a1", .bytes = "[2]" });
+    try expectFound(out.written(), true, "<add a1 [1]>text<set a1 [2]>");
 }
 
 test "marks that are damaged or do not end" {

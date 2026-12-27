@@ -55,6 +55,8 @@ pub const Pane = struct {
     /// A paste of several lines, which waits for the user.
     paste: ?[]const u8 = null,
     held: bool = false,
+    /// When the wheel last turned here, and not in something above the lines.
+    turned: ?f64 = null,
     /// Where the pointer was last, in cells.
     at: ?[2]u16 = null,
     node: u32 = 0,
@@ -110,6 +112,11 @@ pub const Pane = struct {
     }
 
     /// The program is in the middle of changing the screen.
+    /// The wheel is still turning.
+    fn turning(p: *const Pane, ui: *const Ui) bool {
+        return if (ui.time()) |now| if (p.turned) |at| now - at < 300 else false else false;
+    }
+
     pub fn waits(p: *const Pane, most: f64) bool {
         const since = p.screen.holding orelse return false;
         return screens.clock() - since < most;
@@ -722,10 +729,27 @@ pub const App = struct {
         pane.covered.clearRetainingCapacity();
         // While searching they are text, to show what was found.
         if (screen.results.all.items.len > 0 and pane.query.items.len == 0) try app.results(ui, pane, area);
+        try app.wheel(ui, pane, area);
         ui.end();
         try app.scrollBar(ui, pane, area);
         if (pane.searching) try app.search(ui, pane, area);
         pane.send();
+    }
+
+    fn wheel(app: *App, ui: *Ui, pane: *Pane, area: *const Node) !void {
+        const by = ui.wheel(area) orelse return;
+        pane.unhint();
+        if (ui.host.viewer.core.modifiers & Mod.control != 0) {
+            app.text_size = std.math.clamp(app.text_size - std.math.sign(by[1]), 5, 100);
+            return;
+        }
+        pane.turned = ui.time();
+        const box = if (ui.host.frame) |*f| f.bounds(area.id) orelse return else return;
+        const at = ui.host.pointer;
+        try pane.screen.wheel(by[1] / WHEEL_ROW * app.config.scroll_speed, .{
+            @max(0, (at[0] - box.x - app.config.padding[0]) * app.scale),
+            @max(0, (at[1] - box.y - app.config.padding[1]) * app.scale),
+        });
     }
 
     /// The data that programs showed, over the lines that belong to them.
@@ -748,12 +772,12 @@ pub const App = struct {
             ui.look(frame).height = .{ .number = rows * line };
             frame.props.scroll_top = @as(f32, @floatFromInt(@as(i32, s.first) - s.top)) * line;
             ui.extra(frame).extent = .{ .width = 1, .height = 1 };
-            frame.props.name = s.result.name;
+            frame.props.name = if (s.result.name.len > 0) s.result.name else "Result";
             const inside = ui.begin("inside", .box, .{ .direction = .column, .padding = .{ .sides = .{ 2, 0, 2, 0 } } });
             ui.look(inside).height = .{ .number = @as(f32, @floatFromInt(s.rows)) * line };
             ui.look(inside).width = .{ .number = width };
             ui.look(inside).background = ui.look(area).background;
-            vp.present.show(ui, "view", &s.result.data, &s.result.view, s.result.options(line));
+            vp.present.show(ui, "view", &s.result.data.all, &s.result.view, s.result.options(line));
             ui.end();
             ui.end();
             if (!ui.holdsFocus(frame)) continue;
@@ -1222,12 +1246,9 @@ pub const App = struct {
         const pixels = [2]f32{ @max(0, (pointer[0] - app.config.padding[0]) * app.scale), @max(0, (pointer[1] - app.config.padding[1]) * app.scale) };
         const at = app.cellAt(pane, pointer);
         const held = ui.host.viewer.core.modifiers;
-        if (ui.wheel(area)) |by| {
-            pane.unhint();
-            if (held & Mod.control != 0) {
-                app.text_size = std.math.clamp(app.text_size - std.math.sign(by[1]), 5, 100);
-            } else try screen.wheel(by[1] / WHEEL_ROW * app.config.scroll_speed, pixels);
-        }
+        // Whoever scrolls through the lines does not stop at a table that comes
+        // under the pointer. Otherwise it is for the table, if there is one.
+        if (held & Mod.control != 0 or pane.turning(ui)) try app.wheel(ui, pane, area);
         // Shift leaves the pointer to the user, as in other terminals.
         const theirs = screen.watched() and held & Mod.shift == 0;
         const C = screens.c;

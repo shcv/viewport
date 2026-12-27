@@ -63,10 +63,18 @@ keybind = ctrl+shift+w=unbind
 ```bash
 docker ps --format json | vp show
 vp show disks.csv --size used --bar percent --sort -used
+git diff | vp show
+tail -f log.jsonl | vp show --live
+vp show --every 2 docker ps --format json
 ```
 
 - In another terminal, in tmux and into a file or pipe it writes plain text in columns, so it can stay in scripts.
 - The right button copies a row, as text or JSON, or all rows. Escape goes back to the shell, and so does typing.
+- To see all diffs of git this way: `git config --global pager.diff 'vp show'`, and `pager.show` too. In other terminals they
+  stay plain text, all at once.
+- `--live` shows rows as they come, and `--every` runs a command again and again. End both with Ctrl+C. What they showed stays.
+- `--brief` is for agents and others who pay for every word: 20 rows and a summary.
+- Times are in your time zone. In files and pipes they are in UTC.
 - Over SSH it needs `vp-show` on the other computer, one file without dependencies: `terminal/build.sh --show`.
 - At most 4 MB are sent. Of more, the first rows are shown, after sorting, and it says how many there are.
 - Other programs can do the same. `specs/architecture.md` §6.6 has the format, and `examples/report` its own layout.

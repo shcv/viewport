@@ -375,8 +375,8 @@ ESC _ vp;end ESC \
 ```
 
 `type` is json, csv, tsv or isoform. `more` is how many rows were not sent. So a shell script can do it too. Everything stays
-in order and works over SSH. *Rejected:* a socket beside the terminal, which SSH does not carry and which has no place among the lines (it
-may come for live results), and guessing from the text of known commands.
+in order and works over SSH. *Rejected:* a socket beside the terminal, which SSH does not carry and which has no place among the lines,
+and guessing from the text of known commands.
 
 **When a program may send it.** Like the check for a pipe: only if standard output is a terminal that says so.
 
@@ -402,8 +402,37 @@ the program clears or overwrites stops being part of a result, and a program can
 - Limits: 24 MB for a mark, 64 MB for all results of a screen. The oldest lose their data and stay as text.
 - Full-screen programs cannot show results. They get the text for when it fails.
 
-Not done: diffs, results that change while a command runs, a compact form for agents, times in the local time zone (they are in
-UTC).
+**Results that change** (2026-12-27). `show` can have `live=ID`, with a random ID, and `lines=N` for how much room to
+leave. Then these go on with it, also after other output:
+
+```
+ESC _ vp;add;live=ID;type=json;BASE64 ESC \     more rows
+ESC _ vp;set;live=ID;type=json;BASE64 ESC \     all of it is new
+```
+
+- Added fields are matched by name, and new ones become columns. A table keeps about 50,000 rows or 16 MB, and the first ones go.
+- Someone who looks at the end sees new rows arrive. Someone who scrolled away, or sorted, stays there.
+- It does not say whether the command still runs. A program that is killed cannot tell, so it would be wrong when it matters.
+- *Rejected:* printing the table again and again, which fills the scrollback and loses what the user sorted.
+
+**A diff is data with a layout**: rows of file, old line, new line, change and text (`terminal/diff.zig`). The terminal knows
+nothing about diffs, so any program could have done this. Outside this terminal `vp show` passes a diff on unchanged, so that it can be a
+pager for git.
+
+**Times** are shown in the zone of whoever looks, also for a program on another computer. Text in a terminal is in the
+local zone, and text for a file or another program in UTC, with a Z.
+
+**For agents** `vp show --brief` prints some rows as CSV and a summary of each column, or the upper parts of a tree, and says what is
+missing. Options choose more of it (`--rows`, `--columns`, `--filter`, `--at`).
+
+- It cannot be automatic from a variable that says "an agent runs this" (`AI_AGENT` and others). An agent's output is an ordinary
+  file or pipe, just like that of `vp show data.csv > saved.csv`, and every program inside inherits the variable. Shortening would silently
+  lose data in files.
+- So `VIEWPORT_BRIEF=DEVICE:INODE` names the one output that it is for, as `VIEWPORT_TTY` names the terminal. An agent's harness
+  can set it for each command: `VIEWPORT_BRIEF=$(stat -Lc %d:%i /proc/$$/fd/1)`.
+
+Not done: changed words in a line of a diff and closing its files, comparing two tables by their keys, a harness that sets
+`VIEWPORT_BRIEF`.
 
 ---
 

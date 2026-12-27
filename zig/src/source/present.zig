@@ -29,6 +29,8 @@ pub const State = struct {
     order: ?[]u32 = null,
     sort: ?data.Sort = null,
     query: std.ArrayList(u8) = .empty,
+    /// How far the table is scrolled.
+    place: ?f64 = null,
     chosen: ?u32 = null,
     /// How high its own layout is for a row, if it brought one that works.
     own: ?f32 = null,
@@ -51,6 +53,25 @@ pub const State = struct {
         s.open.deinit(s.gpa);
     }
 
+    /// Rows were added at the end, and so many at the start are gone.
+    pub fn moved(s: *State, gone: usize) void {
+        if (s.chosen) |at| s.chosen = if (at >= gone) at - @as(u32, @intCast(gone)) else null;
+        s.reorder();
+    }
+
+    /// It is all new. What the user did stays where it still means something.
+    pub fn replaced(s: *State, old: *const data.Data, new: *const data.Data) !void {
+        // The same row is the one that begins with the same value.
+        if (s.chosen) |at| s.chosen = if (at >= old.rows.len or old.tree != null) null else for (new.rows, 0..) |row, i| {
+            if (row.len > 0 and data.before(row[0], old.rows[at][0]) == .eq) break @as(u32, @intCast(i));
+        } else null;
+        if (s.sort) |by| s.sort = if (new.field(old.fields[by.field].name)) |i| .{ .field = i, .down = by.down } else null;
+        s.reorder();
+        s.own = null;
+        try s.layout(new);
+        if (new.tree) |v| try s.unfold(v) else s.lines.clearRetainingCapacity();
+    }
+
     fn reorder(s: *State) void {
         if (s.order) |o| s.gpa.free(o);
         s.order = null;
@@ -60,13 +81,7 @@ pub const State = struct {
         if (s.begun) return;
         s.begun = true;
         s.sort = d.sort;
-        if (d.view) |v| if (d.tree == null) {
-            var arena: std.heap.ArenaAllocator = .init(s.gpa);
-            defer arena.deinit();
-            if (design.decode(arena.allocator(), v)) |own| {
-                s.own = own.height;
-            } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        };
+        try s.layout(d);
         if (d.tree) |v| {
             // Level by level, so that one long part does not hide the others.
             try s.unfold(v);
@@ -81,6 +96,16 @@ pub const State = struct {
                 try s.unfold(v);
             }
         }
+    }
+
+    fn layout(s: *State, d: *const data.Data) !void {
+        if (d.view) |v| if (d.tree == null) {
+            var arena: std.heap.ArenaAllocator = .init(s.gpa);
+            defer arena.deinit();
+            if (design.decode(arena.allocator(), v)) |own| {
+                s.own = own.height;
+            } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        };
     }
 
     /// Make the lines of a tree again.
@@ -128,6 +153,8 @@ pub const Options = struct {
     row_height: f32 = 26,
     /// Rows that there are, but not here.
     missing: u64 = 0,
+    /// Rows are added at the end.
+    follow: bool = false,
 };
 
 /// How high it would like to be.
@@ -168,6 +195,9 @@ fn build(ui: *Ui, key: anytype, d: *const data.Data, s: *State, o: Options) !voi
         ui.look(text).min_height = 26;
         ui.look(text).padding = .{ .axis = .{ 2, 8 } };
         field = text;
+        // The count is beside it.
+        ui.look(row).padding = .{ .sides = .{ 0, 190, 0, 8 } };
+        if (o.name.len > 0) ui.add("name", .text, .{ .flex = 1, .color = .token(Token.text_secondary), .text_overflow = .ellipsis }).props.content = o.name;
         const typed: ?[]const u8 = if (ui.edited(text)) |now| now else if (s.query.items.len > 0 and ui.pressed(text, "Escape")) "" else null;
         if (typed) |now| {
             const own = try a.dupe(u8, now);
@@ -199,6 +229,8 @@ fn build(ui: *Ui, key: anytype, d: *const data.Data, s: *State, o: Options) !voi
         .empty = if (d.rows.len == 0) "No rows" else "No row has this",
         .menu = if (s.own != null) &MENU else MENU[0..3],
         .search = field,
+        .follow = o.follow and s.sort == null,
+        .place = &s.place,
     });
     for (t.first..t.end) |i| {
         const row = d.rows[order[i]];

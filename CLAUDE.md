@@ -39,6 +39,7 @@ src/                              TypeScript implementation
 │   ├── types.ts                  All protocol types (VNode, RenderTree, PatchOp, etc.)
 │   ├── wire.ts                   Frame header encode/decode
 │   ├── tree.ts                   Render tree operations
+│   ├── data.ts                   Rows as records of an Isoform schema
 │   ├── text-projection.ts        Text projection engine
 │   ├── slots.ts                  Slot-space layout + standard token/state/cell registries
 │   ├── color.ts                  OKLCH color math, gamut mapping, contrast (swappable algorithm)
