@@ -10,6 +10,9 @@ extern "c" fn close_range(first: c_uint, last: c_uint, flags: c_int) c_int;
 extern "c" fn ioctl(fd: c.fd_t, request: c_ulong, ...) c_int;
 extern "c" var environ: [*:null]?[*:0]u8;
 
+/// The start of a variable that is only for this program.
+pub var unsaid: ?[]const u8 = null;
+
 /// More output than this waits in the program.
 const MOST = 1 << 20;
 
@@ -192,6 +195,7 @@ pub const Pty = struct {
         const ours = [_][]const u8{ "TERM=", "COLORTERM=", "TERM_PROGRAM=", "TERM_PROGRAM_VERSION=", "WINDOWID=", "LINES=", "COLUMNS=" };
         while (environ[i]) |entry| : (i += 1) {
             const text = std.mem.span(entry);
+            if (unsaid) |start_of| if (std.mem.startsWith(u8, text, start_of)) continue;
             const replaced = for (ours) |start_of| {
                 if (std.mem.startsWith(u8, text, start_of)) break true;
             } else for (o.env) |new| {

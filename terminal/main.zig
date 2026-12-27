@@ -167,7 +167,12 @@ fn wake() callconv(.c) void {
 
 fn quiet() callconv(.c) void {}
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
+
 pub fn main(init: std.process.Init) !void {
+    // Mesa's drivers print a warning about themselves at each start.
+    const warning = "MESA_VK_IGNORE_CONFORMANCE_WARNING";
+    if (std.c.getenv(warning) == null and setenv(warning, "true", 0) == 0) @import("pty.zig").unsaid = warning ++ "=";
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var args: std.ArrayList([]const u8) = .empty;
@@ -677,8 +682,6 @@ test "tabs are named and moved, and commands are found by typing" {
     try b.send(.{ .kind = "layout" });
     try t.expectEqual(b.view.width, app.active().bounds.width);
 }
-
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
 
 test "shells tell where commands begin" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
