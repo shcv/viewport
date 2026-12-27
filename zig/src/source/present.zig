@@ -6,7 +6,7 @@
 const std = @import("std");
 const types = @import("../core/types.zig");
 const slots = @import("../core/slots.zig");
-const data = @import("data.zig");
+const data = @import("../core/data.zig");
 const design = @import("design.zig");
 const table = @import("table.zig");
 const widgets = @import("widgets.zig");
@@ -205,7 +205,7 @@ fn build(ui: *Ui, key: anytype, d: *const data.Data, s: *State, o: Options) !voi
         _ = t.row(@as(u64, order[i]) + 1, i, s.chosen == order[i]);
         for (t.shown) |c| {
             const f = &d.fields[c];
-            const text = try data.words(a, row[c], f.show);
+            const text = try data.words(a, row[c], f.show, d.zone);
             if (f.show == .bar and f.most > 0 and (row[c] == .whole or row[c] == .number)) {
                 const cell = t.cell(c);
                 defer t.endCell();
@@ -277,7 +277,7 @@ fn line(a: Allocator, w: *std.Io.Writer, d: *const data.Data, row: []const data.
     for (row, d.fields) |v, f| if (!f.hidden) {
         if (!first) try w.writeByte('\t');
         first = false;
-        try w.writeAll(try data.words(a, v, f.show));
+        try w.writeAll(try data.words(a, v, f.show, d.zone));
     };
 }
 
@@ -314,7 +314,7 @@ fn tree(ui: *Ui, d: *const data.Data, s: *State, o: Options) !void {
         for (t.shown) |c| t.text(c, if (c == 0) switch (l.name) {
             .text => |n| try data.clean(a, n),
             .index => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-        } else if (l.value.branch()) try std.fmt.allocPrint(a, "{d} {s}", .{ count(l.value), if (l.value == .list) "items" else "fields" }) else try data.words(a, l.value, .auto));
+        } else if (l.value.branch()) try std.fmt.allocPrint(a, "{d} {s}", .{ count(l.value), if (l.value == .list) "items" else "fields" }) else try data.words(a, l.value, .auto, d.zone));
         t.endRow();
     }
     const did = t.done();
@@ -322,7 +322,7 @@ fn tree(ui: *Ui, d: *const data.Data, s: *State, o: Options) !void {
     if (did.command) |i| if (s.chosen) |at| if (at < lines.len) {
         var out: std.Io.Writer.Allocating = .init(a);
         const v = lines[at].value;
-        if (i == 0 and !v.branch()) try out.writer.writeAll(try data.words(a, v, .auto)) else try data.writeJson(&out.writer, v);
+        if (i == 0 and !v.branch()) try out.writer.writeAll(try data.words(a, v, .auto, d.zone)) else try data.writeJson(&out.writer, v);
         ui.copy(out.written());
     };
     if (did.branch) |b| {

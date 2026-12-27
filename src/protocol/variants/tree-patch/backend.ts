@@ -83,10 +83,7 @@ export class TreePatchBackend implements ProtocolBackend {
         };
 
       case MT.DATA:
-        return {
-          ...(msg.schema !== undefined ? { schema: msg.schema } : {}),
-          row: msg.row,
-        };
+        return { schema: msg.schema, records: msg.records };
 
       case MT.INPUT:
         return { event: msg.event };
@@ -95,7 +92,7 @@ export class TreePatchBackend implements ProtocolBackend {
         return { env: msg.env };
 
       case MT.SCHEMA:
-        return { slot: msg.slot, columns: msg.columns };
+        return { slot: msg.slot, schema: msg.schema };
 
       case MT.ERROR:
         return {
@@ -129,8 +126,8 @@ export class TreePatchBackend implements ProtocolBackend {
     if ('root' in payload) return this.decodeByType(MT.TREE, payload);
     if ('ops' in payload) return this.decodeByType(MT.PATCH, payload);
     if ('slot' in payload && 'value' in payload) return this.decodeByType(MT.DEFINE, payload);
-    if ('slot' in payload && 'columns' in payload) return this.decodeByType(MT.SCHEMA, payload);
-    if ('row' in payload) return this.decodeByType(MT.DATA, payload);
+    if ('slot' in payload && 'schema' in payload) return this.decodeByType(MT.SCHEMA, payload);
+    if ('records' in payload) return this.decodeByType(MT.DATA, payload);
     if ('event' in payload) return this.decodeByType(MT.INPUT, payload);
     if ('env' in payload) return this.decodeByType(MT.ENV, payload);
     if ('subscriptions' in payload) return this.decodeByType(MT.SUBSCRIBE, payload);
@@ -178,8 +175,8 @@ export class TreePatchBackend implements ProtocolBackend {
       case MT.DATA:
         return {
           type: MT.DATA,
-          ...(payload.schema !== undefined ? { schema: payload.schema as number } : {}),
-          row: payload.row as unknown[],
+          schema: payload.schema as number,
+          records: payload.records as Uint8Array[],
         };
 
       case MT.INPUT:
@@ -198,7 +195,7 @@ export class TreePatchBackend implements ProtocolBackend {
         return {
           type: MT.SCHEMA,
           slot: payload.slot as number,
-          columns: payload.columns as any[],
+          schema: payload.schema as Uint8Array,
         };
 
       case MT.ERROR:

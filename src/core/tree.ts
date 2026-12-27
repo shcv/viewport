@@ -5,7 +5,8 @@
  * They are shared across viewer implementations.
  */
 
-import type { RenderTree, RenderNode, VNode, PatchOp, NodeProps } from './types.js';
+import type { DataMessage, RenderTree, RenderNode, SchemaMessage, VNode, PatchOp, NodeProps } from './types.js';
+import { decodeRow, readSchema } from './data.js';
 import { textOf } from './text-runs.js';
 
 /** Create an empty render tree. */
@@ -227,24 +228,25 @@ export function findById(root: RenderNode | null, id: number): RenderNode | null
   return results[0] ?? null;
 }
 
-/**
- * Convert a data row (array or dict) to a positional array.
- * Dict records are unpacked using schema column names.
- * Returns the array, or null if the row can't be converted.
- */
-export function toRowArray(
-  row: unknown[] | Record<string, unknown>,
-  schemaSlot: number,
-  tree: RenderTree,
-): unknown[] | null {
-  if (Array.isArray(row)) {
-    return row;
-  }
-  // Dict record — convert to positional array using schema
-  const schema = tree.schemas.get(schemaSlot);
-  if (!schema) {
-    // No schema, store dict values in insertion order
-    return Object.values(row);
-  }
-  return schema.map((col) => row[col.name]);
+/** A new schema starts without rows. Returns whether it was newer than what is here. */
+export function applySchema(tree: RenderTree, msg: SchemaMessage, version: bigint): boolean {
+  const prev = tree.schemaVersions.get(msg.slot);
+  if (prev !== undefined && version > 0n && prev > version) return false;
+  tree.schemas.set(msg.slot, readSchema(msg.schema));
+  tree.dataRows.set(msg.slot, []);
+  tree.schemaVersions.set(msg.slot, version);
+  return true;
+}
+
+/** Adds all of the rows, or none. Returns how many. */
+export function applyData(tree: RenderTree, msg: DataMessage, version: bigint): number {
+  const prev = tree.dataVersions.get(msg.schema);
+  if (prev !== undefined && version > 0n && prev > version) return 0;
+  const schema = tree.schemas.get(msg.schema);
+  if (!schema) throw new Error(`no schema in slot ${msg.schema}`);
+  const rows = msg.records.map((r) => decodeRow(schema, r));
+  const all = tree.dataRows.get(msg.schema)!;
+  for (const row of rows) all.push(row);
+  tree.dataVersions.set(msg.schema, version);
+  return rows.length;
 }

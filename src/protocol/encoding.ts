@@ -414,7 +414,7 @@ class Messages {
         },
       };
     }
-    const one = element.type === 'message' ? this.message(element.message) : SCALARS[f.bind_type!];
+    const one = element.type === 'message' ? this.message(element.message) : SCALARS[f.bind_type ?? 0];
     const packed = f.element_packing === 'varint';
     if (!packed && element.size_prefix !== 1) throw new Error(`${f.name}: sizes must be varints or one byte`);
     return {
@@ -673,10 +673,7 @@ function toContent(m: ProtocolMessage): Bag {
       return cell ? { slot: m.slot, cell: value } : { slot: m.slot, other: m.value };
     }
     case MessageType.DATA:
-      if (Array.isArray(m.row)) return { schema: m.schema, row: some(m.row) };
-      return { schema: m.schema, row: some(Object.values(m.row)), names: some(Object.keys(m.row)) };
-    case MessageType.SCHEMA:
-      return { slot: m.slot, columns: some(m.columns) };
+      return { schema: m.schema, records: some(m.records) };
     case MessageType.ENV:
       return { ...m.env };
     case MessageType.UPDATE:
@@ -704,15 +701,8 @@ function fromContent(type: MessageType, c: Bag): ProtocolMessage {
       if (typeof (value as SlotValue | null)?.kind !== 'string') throw new Error('a slot needs a kind of value');
       return { type, slot: c.slot as number, value: value as SlotValue };
     }
-    case MessageType.DATA: {
-      const values = (c.row as unknown[] | undefined) ?? [];
-      const names = c.names as string[] | undefined;
-      if (names && names.length !== values.length) throw new Error('names and values of different lengths');
-      const row = names ? Object.fromEntries(names.map((n, i) => [n, values[i]])) : values;
-      return { type, ...(c.schema === undefined ? {} : { schema: c.schema as number }), row };
-    }
-    case MessageType.SCHEMA:
-      return { type, columns: [], ...c } as unknown as ProtocolMessage;
+    case MessageType.DATA:
+      return { type, records: [], ...c } as unknown as ProtocolMessage;
     case MessageType.ENV:
       return { type, env: c } as unknown as ProtocolMessage;
     case MessageType.UPDATE:

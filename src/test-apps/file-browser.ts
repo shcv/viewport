@@ -6,7 +6,8 @@
  */
 
 import { defineApp, box, text, scroll, column, row, clickable, cellInput } from '../app-sdk/index.js';
-import type { AppConnection, SchemaColumn } from '../core/types.js';
+import type { AppConnection } from '../core/types.js';
+import { dataSchema } from '../core/data.js';
 
 const ID = {
   ROOT: 1,
@@ -63,14 +64,11 @@ export const fileBrowserApp = defineApp({
     let sortAsc = true;
     let files = [...SAMPLE_FILES];
 
-    const columns: SchemaColumn[] = [
-      { id: 0, name: 'name', type: 'string' },
-      { id: 1, name: 'size', type: 'uint64', unit: 'bytes', format: 'human_bytes' },
-      { id: 2, name: 'modified', type: 'timestamp', format: 'relative_time' },
-    ];
-
-    // Define the schema
-    conn.defineSchema(SCHEMA_SLOT, columns);
+    const schema = dataSchema([
+      { name: 'name', type: 'string' },
+      { name: 'size', type: 'int', show: 'size' },
+      { name: 'modified', type: 'time' },
+    ]);
 
     function sortFiles() {
       files.sort((a, b) => {
@@ -172,9 +170,10 @@ export const fileBrowserApp = defineApp({
         ])
       );
 
-      // Also emit structured data records
+      // The same rows as data. The schema again takes the old ones away.
+      conn.defineSchema(SCHEMA_SLOT, schema);
       for (const file of files) {
-        conn.emitData(SCHEMA_SLOT, [file.name, file.size, file.modified]);
+        conn.emitData(SCHEMA_SLOT, [file.name, file.size, file.modified * 1000]);
       }
     }
 

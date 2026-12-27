@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { TaggedWriter } from '../../src/vendor/isoform/tagged.js';
 import { SCHEMA } from '../../src/protocol/schema.js';
 import { createCanonicalBackend } from '../../src/protocol/encoding.js';
+import { dataSchema, encodeRow } from '../../src/core/data.js';
 import { MessageType } from '../../src/core/types.js';
 import type { ProtocolMessage, VNode } from '../../src/core/types.js';
 
@@ -24,6 +25,10 @@ interface PayloadVector {
 
 function loadVectors(): PayloadVector[] {
   const raw = JSON.parse(readFileSync(join(GOLDEN_DIR, 'payloads.json'), 'utf8'));
+  for (const { message: m } of raw.vectors) {
+    if (m.type === MessageType.SCHEMA) m.schema = fromHex(m.schema);
+    if (m.type === MessageType.DATA) m.records = m.records.map(fromHex);
+  }
   return raw.vectors as PayloadVector[];
 }
 
@@ -120,24 +125,11 @@ describe('every kind of message, there and back', () => {
     });
   });
 
-  it('DATA — dict row with nested value', () => {
-    roundTrip({
-      type: MessageType.DATA,
-      schema: 5,
-      row: { a: 1, b: { c: 2 } },
-    });
-  });
-
-  it('DATA — positional row', () => {
-    roundTrip({ type: MessageType.DATA, row: [1, 2, 3] });
-  });
-
-  it('SCHEMA — columns round trip', () => {
-    roundTrip({
-      type: MessageType.SCHEMA,
-      slot: 20,
-      columns: [{ id: 0, name: 'x', type: 'string' }],
-    });
+  it('SCHEMA and DATA', () => {
+    const rows = dataSchema([{ name: 'x', type: 'string' }]);
+    roundTrip({ type: MessageType.SCHEMA, slot: 20, schema: rows.artifact });
+    roundTrip({ type: MessageType.DATA, schema: 20, records: [encodeRow(rows, ['a']), encodeRow(rows, [null])] });
+    roundTrip({ type: MessageType.DATA, schema: 20, records: [] });
   });
 
   it('ENV — every field populated', () => {
@@ -271,21 +263,15 @@ describe('every kind of message, there and back', () => {
     roundTrip({ type: MessageType.DEFINE, slot: 5, value: { kind: 'color', value: '#fff' } as any });
   });
 
-  it('data of any shape, with keys in their order', () => {
-    const row = [2n ** 63n, 2n ** 64n - 1n, -(2n ** 63n), 2 ** 53, 0.1, NaN, Infinity, new Uint8Array([1, 2]), [[], {}], { z: 1, a: [null, { b: true }] }];
-    roundTrip({ type: MessageType.DATA, row });
-    const back = decode(encode({ type: MessageType.DATA, row: [{ z: 1, a: 2, m: 3 }] }), MessageType.DATA) as { row: unknown[] };
-    expect(Object.keys(back.row[0] as object)).toEqual(['z', 'a', 'm']);
-    expect(() => encode({ type: MessageType.DATA, row: [2n ** 64n] })).toThrow();
+  it('values of any shape, with keys in their order', () => {
+    const define = (value: unknown): ProtocolMessage => ({ type: MessageType.DEFINE, slot: 5, value: { kind: 'list', value } });
+    roundTrip(define([2n ** 63n, 2n ** 64n - 1n, -(2n ** 63n), 2 ** 53, 0.1, NaN, Infinity, new Uint8Array([1, 2]), [[], {}], { z: 1, a: [null, { b: true }] }]));
+    const back = decode(encode(define({ z: 1, a: 2, m: 3 })), MessageType.DEFINE) as { value: { value: object } };
+    expect(Object.keys(back.value.value)).toEqual(['z', 'a', 'm']);
+    expect(() => encode(define(2n ** 64n))).toThrow();
     const nested = (n: number): unknown => (n ? [nested(n - 1)] : 1);
-    roundTrip({ type: MessageType.DATA, row: [nested(60)] });
-    expect(() => encode({ type: MessageType.DATA, row: [nested(70)] })).toThrow('too deep');
-  });
-
-  it('refuses a required value that it does not know', () => {
-    const column = new TaggedWriter().fixed(1, new Uint8Array(4)).blob(2, 0, Uint8Array.of(120)).fixed(3, Uint8Array.of(99)).finish();
-    const schema = new TaggedWriter().fixed(1, Uint8Array.of(5, 0, 0, 0)).beginList(2, 0, { kind: 'varint', maxWidth: 4 }).itemBlob(column).endList().finish();
-    expect(() => decode(schema, MessageType.SCHEMA)).toThrow('not known here');
+    roundTrip(define(nested(60)));
+    expect(() => encode(define(nested(70)))).toThrow('too deep');
   });
 
   it('after an update that it cannot read, waits for a tree', () => {
@@ -310,8 +296,8 @@ describe('every kind of message, there and back', () => {
 
   it('refuses a whole number written as a fraction', () => {
     const three = new TaggedWriter().fixed(4, new Uint8Array(new Float64Array([3]).buffer)).finish();
-    const row = new TaggedWriter().beginList(2, 0, { kind: 'varint', maxWidth: 4 }).itemBlob(three).endList().finish();
-    expect(() => decode(row, MessageType.DATA)).toThrow('integer');
+    const define = new TaggedWriter().fixed(1, new Uint8Array(4)).blob(2, 0, three).finish();
+    expect(() => decode(define, MessageType.DEFINE)).toThrow('integer');
   });
 
   it('properties without a field are dropped on encode', () => {

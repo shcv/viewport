@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const data = @import("data.zig");
 const expr_mod = @import("expr.zig");
 
 // ── Wire format constants ──────────────────────────────────────────
@@ -891,8 +892,7 @@ pub const RenderNode = struct {
 pub const RenderTree = struct {
     root: ?*RenderNode,
     slots: std.AutoHashMap(u32, SlotValue),
-    schemas: std.AutoHashMap(u32, SchemaColumns),
-    data_rows: std.AutoHashMap(u32, DataRowList),
+    tables: std.AutoHashMap(u32, *Table),
     node_index: std.AutoHashMap(u32, *RenderNode),
     allocator: Allocator,
 
@@ -900,8 +900,7 @@ pub const RenderTree = struct {
         return .{
             .root = null,
             .slots = std.AutoHashMap(u32, SlotValue).init(allocator),
-            .schemas = std.AutoHashMap(u32, SchemaColumns).init(allocator),
-            .data_rows = std.AutoHashMap(u32, DataRowList).init(allocator),
+            .tables = std.AutoHashMap(u32, *Table).init(allocator),
             .node_index = std.AutoHashMap(u32, *RenderNode).init(allocator),
             .allocator = allocator,
         };
@@ -914,69 +913,47 @@ pub const RenderTree = struct {
         }
         self.slots.deinit();
 
-        // Free schema column slices
-        var schema_iter = self.schemas.valueIterator();
-        while (schema_iter.next()) |cols| {
-            self.allocator.free(cols.*);
-        }
-        self.schemas.deinit();
-
-        // Free data row lists
-        var data_iter = self.data_rows.valueIterator();
-        while (data_iter.next()) |rows| {
-            rows.deinit(self.allocator);
-        }
-        self.data_rows.deinit();
+        var tables = self.tables.valueIterator();
+        while (tables.next()) |table| table.*.free(self.allocator);
+        self.tables.deinit();
 
         self.node_index.deinit();
     }
-};
 
-// ── Schema ─────────────────────────────────────────────────────────
+    /// A new schema starts without rows. If it cannot be read, nothing changes.
+    pub fn applySchema(self: *RenderTree, m: SchemaMessage) !void {
+        const table = try self.allocator.create(Table);
+        errdefer self.allocator.destroy(table);
+        table.* = .{ .arena = .init(self.allocator), .schema = undefined };
+        errdefer table.arena.deinit();
+        table.schema = try .open(table.arena.allocator(), m.schema);
+        if (try self.tables.fetchPut(m.slot, table)) |old| old.value.free(self.allocator);
+    }
 
-pub const ColumnType = enum {
-    string,
-    uint64,
-    int64,
-    float64,
-    bool,
-    timestamp,
-
-    pub fn toString(self: ColumnType) []const u8 {
-        return switch (self) {
-            .string => "string",
-            .uint64 => "uint64",
-            .int64 => "int64",
-            .float64 => "float64",
-            .bool => "bool",
-            .timestamp => "timestamp",
-        };
+    /// Adds all of the rows, or none. Returns how many.
+    pub fn applyData(self: *RenderTree, m: DataMessage) !u32 {
+        const table = self.tables.get(m.schema) orelse return error.NoSchema;
+        const a = table.arena.allocator();
+        const before = table.rows.items.len;
+        errdefer table.rows.shrinkRetainingCapacity(before);
+        for (m.records) |record| try table.rows.append(a, try table.schema.row(a, record));
+        return @intCast(m.records.len);
     }
 };
 
-pub const SchemaColumn = struct {
-    id: u32,
-    name: []const u8,
-    col_type: ColumnType,
-    unit: ?[]const u8 = null,
-    format: ?[]const u8 = null,
+// ── Data ───────────────────────────────────────────────────────────
+
+/// The rows of a SCHEMA slot.
+pub const Table = struct {
+    arena: std.heap.ArenaAllocator,
+    schema: data.Schema,
+    rows: std.ArrayList([]const data.Value) = .empty,
+
+    fn free(table: *Table, gpa: Allocator) void {
+        table.arena.deinit();
+        gpa.destroy(table);
+    }
 };
-
-pub const SchemaColumns = []SchemaColumn;
-
-// ── Data value: dynamically typed cell value ───────────────────────
-
-pub const DataValue = union(enum) {
-    string: []const u8,
-    int: i64,
-    uint: u64,
-    float: f64,
-    boolean: bool,
-    null_val: void,
-};
-
-pub const DataRow = []DataValue;
-pub const DataRowList = std.ArrayList(DataRow);
 
 // ── Slot values ────────────────────────────────────────────────────
 
@@ -986,7 +963,6 @@ pub const SlotKind = enum {
     keybind,
     transition,
     text_size,
-    schema,
     row_template,
     other,
     cell,
@@ -1007,7 +983,6 @@ pub const SlotValue = union(enum) {
     keybind: KeybindSlot,
     transition: TransitionSlot,
     text_size: TextSizeSlot,
-    schema: SchemaSlotValue,
     row_template: RowTemplateSlot,
     other: OtherSlot,
     cell: expr_mod.CellValue,
@@ -1021,7 +996,7 @@ pub const SlotValue = union(enum) {
     pub fn deinit(self: *const SlotValue, allocator: Allocator) void {
         switch (self.*) {
             .cell => |*c| c.deinit(allocator),
-            .style, .color, .keybind, .transition, .text_size, .schema, .row_template, .other => {},
+            .style, .color, .keybind, .transition, .text_size, .row_template, .other => {},
         }
     }
 
@@ -1060,10 +1035,6 @@ pub const TransitionSlot = struct {
 pub const TextSizeSlot = struct {
     role: []const u8,
     value: f32,
-};
-
-pub const SchemaSlotValue = struct {
-    columns: []SchemaColumn,
 };
 
 pub const RowTemplateSlot = struct {
@@ -1365,17 +1336,10 @@ pub const PatchMessage = struct {
 };
 
 pub const DataMessage = struct {
-    schema_ref: ?u32 = null,
-    row: DataRow,
-    /// Present only for a *dict-shaped* DATA row (../../../src/core/types.ts's
-    /// `DataMessage.row: unknown[] | Record<string, unknown>`) — field names
-    /// for each entry in `row`, positionally paired (`row_keys[i]` names
-    /// `row[i]`). `DataRow` itself (`[]DataValue`) has no way to carry field
-    /// names, and is shared with `RenderTree.data_rows` elsewhere in this
-    /// codebase, so this additive side-array is the field-name carrier
-    /// rather than widening `DataRow`'s element type. Null means a plain
-    /// positional row (the common case — see specs/protocol.md §5).
-    row_keys: ?[]const []const u8 = null,
+    /// The slot of its SCHEMA.
+    schema: u32,
+    /// Each in Isoform's tagged form, as that schema says.
+    records: []const []const u8,
 };
 
 pub const InputMessage = struct {
@@ -1388,7 +1352,8 @@ pub const EnvMessage = struct {
 
 pub const SchemaMessage = struct {
     slot: u32,
-    columns: []SchemaColumn,
+    /// An Isoform schema, as `core/data.zig` makes and reads it.
+    schema: []const u8,
 };
 
 // ── Viewer metrics ─────────────────────────────────────────────────

@@ -15,8 +15,8 @@ import type {
   VNode,
   PatchOp,
   SlotValue,
-  SchemaColumn,
 } from '../core/types.js';
+import type { DataField, DataSchema, Row } from '../core/data.js';
 import { resetIdCounter } from './components.js';
 
 /** Define a Viewport test application. */
@@ -81,12 +81,12 @@ export class RecordingConnection implements AppConnection {
     this.messages.push({ kind: 'define', slot, value });
   }
 
-  defineSchema(slot: number, columns: SchemaColumn[]): void {
-    this.messages.push({ kind: 'schema', slot, columns });
+  defineSchema(slot: number, schema: DataSchema | readonly DataField[]): void {
+    this.messages.push({ kind: 'schema', slot, schema });
   }
 
-  emitData(schemaSlot: number, row: unknown[] | Record<string, unknown>): void {
-    this.messages.push({ kind: 'data', schemaSlot, row });
+  emitData(slot: number, row: Row | Uint8Array): void {
+    this.messages.push({ kind: 'data', slot, row });
   }
 
   onResize(handler: (width: number, height: number) => void): void {
@@ -124,5 +124,5 @@ export type RecordedMessage =
   | { kind: 'tree'; root: VNode }
   | { kind: 'patch'; ops: PatchOp[] }
   | { kind: 'define'; slot: number; value: SlotValue }
-  | { kind: 'schema'; slot: number; columns: SchemaColumn[] }
-  | { kind: 'data'; schemaSlot: number; row: unknown[] | Record<string, unknown> };
+  | { kind: 'schema'; slot: number; schema: DataSchema | readonly DataField[] }
+  | { kind: 'data'; slot: number; row: Row | Uint8Array };

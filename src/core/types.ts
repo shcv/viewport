@@ -449,11 +449,6 @@ export interface TextSizeSlot {
   value: number;
 }
 
-export interface SchemaSlot {
-  kind: 'schema';
-  columns: SchemaColumn[];
-}
-
 /**
  * A cell slot: holds a CellValue — literal, expression (active slot), or
  * compound state-keyed value. This is the slot kind behind theming tokens,
@@ -470,19 +465,8 @@ export type SlotValue =
   | KeybindSlot
   | TransitionSlot
   | TextSizeSlot
-  | SchemaSlot
   | CellSlot
   | { kind: string; [key: string]: unknown };
-
-// ── Schema ─────────────────────────────────────────────────────────
-
-export interface SchemaColumn {
-  id: number;
-  name: string;
-  type: 'string' | 'uint64' | 'int64' | 'float64' | 'bool' | 'timestamp';
-  unit?: string;
-  format?: string; // display format hint (e.g. 'human_bytes', 'relative_time')
-}
 
 // ── Protocol messages ──────────────────────────────────────────────
 
@@ -517,8 +501,10 @@ export interface PatchMessage {
 
 export interface DataMessage {
   type: MessageType.DATA;
-  schema?: number; // slot ref
-  row: unknown[] | Record<string, unknown>;
+  /** The slot of its SCHEMA. */
+  schema: number;
+  /** Rows, each a record of that schema. See `core/data.ts`. */
+  records: Uint8Array[];
 }
 
 /**
@@ -606,7 +592,8 @@ export interface EnvMessage {
 export interface SchemaMessage {
   type: MessageType.SCHEMA;
   slot: number;
-  columns: SchemaColumn[];
+  /** An Isoform schema. See `core/data.ts`. */
+  schema: Uint8Array;
 }
 
 // ── ERROR / UPDATE / SUBSCRIBE (handshake completion + event model) ─
@@ -729,7 +716,7 @@ export interface ComputedLayout {
 export interface RenderTree {
   root: RenderNode | null;
   slots: Map<number, SlotValue>;
-  schemas: Map<number, SchemaColumn[]>;
+  schemas: Map<number, DataSchema>;
   dataRows: Map<number, unknown[][]>; // schema slot -> rows
   nodeIndex: Map<number, RenderNode>;
   /** Per-slot version tracking (seq of last update). */
@@ -822,6 +809,7 @@ export interface ViewerMetrics {
 
 // ── Output mode (how the app is rendering) ────────────────────────
 
+import type { DataField, DataSchema, Row } from './data.js';
 import type { OutputMode } from './transport.js';
 export type { OutputMode } from './transport.js';
 
@@ -837,11 +825,14 @@ export interface AppConnection {
   /** Define a slot in the definition table. */
   defineSlot(slot: number, value: SlotValue): void;
 
-  /** Define a schema for structured data. */
-  defineSchema(slot: number, columns: SchemaColumn[]): void;
+  /**
+   * Say what the rows of a slot are like. The slot starts again without rows,
+   * so this is also how to replace them all.
+   */
+  defineSchema(slot: number, schema: DataSchema | readonly DataField[]): void;
 
-  /** Emit a data record (positional array or dict). */
-  emitData(schemaSlot: number, row: unknown[] | Record<string, unknown>): void;
+  /** Add a row: its values in order or by name, or a record that is encoded already. */
+  emitData(slot: number, row: Row | Uint8Array): void;
 
   /** Register resize handler. */
   onResize(handler: (width: number, height: number) => void): void;

@@ -53,8 +53,6 @@ const ProtocolMessage = types.ProtocolMessage;
 const MessageType = types.MessageType;
 const RenderTarget = types.RenderTarget;
 const ScreenshotResult = types.ScreenshotResult;
-const SchemaColumn = types.SchemaColumn;
-const DataRow = types.DataRow;
 
 // ── Internal metrics ───────────────────────────────────────────────
 
@@ -306,25 +304,15 @@ pub const Viewer = struct {
         self.metrics.messages_processed += 1;
     }
 
-    /// Define a schema for structured data.
-    pub fn defineSchema(self: *Viewer, slot: u32, columns: []const SchemaColumn) !void {
-        const owned = try self.allocator.dupe(SchemaColumn, columns);
-        // Free old if replacing
-        if (self.tree.schemas.get(slot)) |old| {
-            self.allocator.free(old);
-        }
-        try self.tree.schemas.put(slot, owned);
+    /// Define what the rows of a slot are like, with an Isoform schema.
+    pub fn defineSchema(self: *Viewer, slot: u32, schema: []const u8) !void {
+        try self.tree.applySchema(.{ .slot = slot, .schema = schema });
         self.metrics.messages_processed += 1;
     }
 
-    /// Emit a data record.
-    pub fn emitData(self: *Viewer, schema_slot: u32, row: DataRow) !void {
-        const result = try self.tree.data_rows.getOrPut(schema_slot);
-        if (!result.found_existing) {
-            result.value_ptr.* = .empty;
-        }
-        try result.value_ptr.append(self.allocator, row);
-        self.metrics.data_row_count += 1;
+    /// Add rows, each a record of that schema.
+    pub fn emitData(self: *Viewer, schema: u32, records: []const []const u8) !void {
+        self.metrics.data_row_count += try self.tree.applyData(.{ .schema = schema, .records = records });
         self.metrics.messages_processed += 1;
     }
 
@@ -469,22 +457,8 @@ pub const Viewer = struct {
                 self.metrics.tree_node_count = tree_mod.countNodes(self.tree.root);
                 self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
             },
-            .schema => |m| {
-                const owned = try self.allocator.dupe(SchemaColumn, m.columns);
-                if (self.tree.schemas.get(m.slot)) |old| {
-                    self.allocator.free(old);
-                }
-                try self.tree.schemas.put(m.slot, owned);
-            },
-            .data => |m| {
-                const schema_slot = m.schema_ref orelse 0;
-                const result = try self.tree.data_rows.getOrPut(schema_slot);
-                if (!result.found_existing) {
-                    result.value_ptr.* = .empty;
-                }
-                try result.value_ptr.append(self.allocator, m.row);
-                self.metrics.data_row_count += 1;
-            },
+            .schema => |m| try self.tree.applySchema(m),
+            .data => |m| self.metrics.data_row_count += try self.tree.applyData(m),
             .input_msg => |m| {
                 _ = try self.dispatch(.{ .input = m.event }, 0);
             },

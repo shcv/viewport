@@ -1,6 +1,7 @@
 /**
  * Payloads of the wire format: `message` is a ProtocolMessage as JSON, and
- * `payload` the exact bytes it must give on a new connection, in hex. The Zig
+ * `payload` the exact bytes it must give on a new connection, in hex, as are
+ * the bytes in a message. The Zig
  * implementation is tested against the same file.
  *
  * Regenerate with `npx tsx tests/golden/generate-payloads.ts`. The bytes may
@@ -11,6 +12,7 @@ import { writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCanonicalBackend } from '../../src/protocol/encoding.js';
+import { dataSchema, encodeRow } from '../../src/core/data.js';
 import { MessageType } from '../../src/core/types.js';
 import type { ProtocolMessage } from '../../src/core/types.js';
 
@@ -19,6 +21,17 @@ const OUT_DIR = dirname(fileURLToPath(import.meta.url));
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
+
+const ROWS = dataSchema(
+  [
+    { name: 'id', type: 'int' },
+    { name: 'sha', type: 'string', title: 'Commit' },
+    { name: 'at', type: 'time' },
+    { name: 'ok', type: 'bool', hidden: true },
+    { name: 'more', type: 'json' },
+  ],
+  { field: 'at', down: true },
+);
 
 interface PayloadVector {
   name: string;
@@ -202,20 +215,13 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
     },
   },
 
-  // ── DATA: positional row + dict row ────────────────────────────────
+  // ── DATA: two records of the schema below ────────────────────────────────
   {
-    name: 'data-positional-row',
+    name: 'data-records',
     message: {
       type: MessageType.DATA,
       schema: 20,
-      row: [1, 'abc123', 1720310400, true],
-    },
-  },
-  {
-    name: 'data-dict-row',
-    message: {
-      type: MessageType.DATA,
-      row: { id: 7, name: 'origin/main', ahead: 3, behind: 0 },
+      records: [encodeRow(ROWS, [1, 'abc123', 1720310400000, true, null]), encodeRow(ROWS, { id: -(2 ** 40), more: { a: [1, null] } })],
     },
   },
 
@@ -315,8 +321,8 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
     message: { type: MessageType.DEFINE, slot: 12, value: { kind: 'cell', value: { states: { selected: 1, hover: -2, default: 0.5 } } } },
   },
   {
-    name: 'data-kinds-of-value',
-    message: { type: MessageType.DATA, schema: 20, row: [null, false, 0, -1, 63, 64, 9007199254740991, -9007199254740991, 1.5, 1e300, '', '日本'] },
+    name: 'define-kinds-of-value',
+    message: { type: MessageType.DEFINE, slot: 20, value: { kind: 'cell', value: ['list', false, 0, -1, 63, 64, 9007199254740991, -9007199254740991, 1.5, 1e300, '', '日本'] } },
   },
 
   // ── Runs, explicit round-trip ────────────────────────────
@@ -350,16 +356,8 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
 
   // ── SCHEMA ────────────────────────────────────────────────────────
   {
-    name: 'schema-columns',
-    message: {
-      type: MessageType.SCHEMA,
-      slot: 20,
-      columns: [
-        { id: 0, name: 'id', type: 'uint64' },
-        { id: 1, name: 'sha', type: 'string' },
-        { id: 2, name: 'timestamp', type: 'timestamp', unit: 's', format: 'relative_time' },
-      ],
-    },
+    name: 'schema-rows',
+    message: { type: MessageType.SCHEMA, slot: 20, schema: ROWS.artifact },
   },
 ];
 
@@ -379,7 +377,7 @@ writeFileSync(
         'Made by generate-payloads.ts. Never edit this file by hand.',
       vectors,
     },
-    null,
+    (_, v) => (v instanceof Uint8Array ? toHex(v) : v),
     2,
   ) + '\n',
 );

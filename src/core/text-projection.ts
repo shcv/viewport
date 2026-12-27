@@ -6,7 +6,8 @@
  * matching the rules from viewport-design.md §4.7.
  */
 
-import type { RenderNode, RenderTree, SchemaColumn } from './types.js';
+import type { RenderNode, RenderTree } from './types.js';
+import { words, type DataSchema } from './data.js';
 import { textOf, shownValue } from './text-runs.js';
 
 export interface TextProjectionOptions {
@@ -101,56 +102,13 @@ export function projectNode(
 }
 
 /** Project data rows as a TSV-like table. */
-function projectDataRows(rows: unknown[][], schema: SchemaColumn[]): string {
+function projectDataRows(rows: unknown[][], schema: DataSchema): string {
   if (rows.length === 0) return '';
-
-  const lines: string[] = [];
-
-  // Header
-  lines.push(schema.map((col) => col.name).join('\t'));
-
-  // Rows
-  for (const row of rows) {
-    const cells = schema.map((col, i) => formatValue(row[i], col));
-    lines.push(cells.join('\t'));
-  }
-
-  return lines.join('\n');
-}
-
-/** Format a data value for text projection. */
-function formatValue(value: unknown, column: SchemaColumn): string {
-  if (value === null || value === undefined) return '';
-
-  if (column.format === 'human_bytes') {
-    return humanBytes(Number(value));
-  }
-
-  if (column.format === 'relative_time') {
-    return relativeTime(Number(value));
-  }
-
-  return String(value);
-}
-
-function humanBytes(bytes: number): string {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let i = 0;
-  let b = bytes;
-  while (b >= 1024 && i < units.length - 1) {
-    b /= 1024;
-    i++;
-  }
-  return `${b.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-}
-
-function relativeTime(timestamp: number): string {
-  const now = Date.now() / 1000;
-  const diff = now - timestamp;
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
+  const shown = schema.fields.map((f, i) => [f, i] as const).filter(([f]) => !f.hidden);
+  return [
+    shown.map(([f]) => f.title ?? f.name).join('\t'),
+    ...rows.map((row) => shown.map(([f, i]) => words(row[i], f)).join('\t')),
+  ].join('\n');
 }
 
 /**

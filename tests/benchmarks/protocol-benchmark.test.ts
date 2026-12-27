@@ -10,6 +10,9 @@ import { createTreePatchBackend } from '../../src/protocol/variants/tree-patch/i
 import { createSlotGraphBackend } from '../../src/protocol/variants/slot-graph/index.js';
 import { createOpcodeBackend } from '../../src/protocol/variants/opcodes/index.js';
 import { MessageType, type ProtocolMessage, type ProtocolBackend, type VNode } from '../../src/core/types.js';
+import { dataSchema, encodeRow } from '../../src/core/data.js';
+
+const FILES = dataSchema([{ name: 'name', type: 'string' }, { name: 'size', type: 'int' }, { name: 'modified', type: 'time' }]);
 
 /** Build a tree of N nodes (balanced binary tree). */
 function buildTree(nodeCount: number): VNode {
@@ -178,7 +181,7 @@ describe('Protocol benchmarks', () => {
           const msg: ProtocolMessage = {
             type: MessageType.DATA,
             schema: 100,
-            row: [`file_${i}.txt`, 1024 * (i + 1), Date.now() / 1000 - i * 3600],
+            records: [encodeRow(FILES, [`file_${i}.txt`, 1024 * (i + 1), Date.now() - i * 3600_000])],
           };
           const encoded = backend.encode(msg);
           totalBytes += encoded.length;
@@ -221,7 +224,7 @@ describe('Protocol benchmarks', () => {
         },
         {
           name: 'DATA record',
-          msg: { type: MessageType.DATA, schema: 100, row: ['server.log', 48231, 1738764180] },
+          msg: { type: MessageType.DATA, schema: 100, records: [encodeRow(FILES, ['server.log', 48231, 1738764180000])] },
         },
       ];
 

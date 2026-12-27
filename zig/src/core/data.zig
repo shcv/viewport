@@ -75,6 +75,9 @@ pub const Show = enum(u8) {
     percent,
     /// With a bar beside it, as long as it is of the largest.
     bar,
+    /// Text such as "2026-12-27T01:31:05Z", or a number of seconds or finer
+    /// units since 1970, that is a time.
+    time,
     _,
 };
 
@@ -103,6 +106,10 @@ pub const Field = struct {
     }
 };
 
+/// How many seconds a place is ahead of UTC at a time in seconds since 1970.
+/// Without it, times are in UTC and say so with a Z.
+pub const Zone = ?*const fn (at: i64) i32;
+
 pub const Sort = struct { field: usize, down: bool = false };
 
 pub const Data = struct {
@@ -114,6 +121,8 @@ pub const Data = struct {
     sort: ?Sort = null,
     /// How it wants to look, if it says so.
     view: ?[]const u8 = null,
+    /// Where the reader is.
+    zone: Zone = null,
 
     pub fn deinit(d: *Data) void {
         d.arena.deinit();
@@ -168,6 +177,7 @@ pub fn read(gpa: Allocator, format: Format, bytes: []const u8) !Data {
             .tsv => try fromLines(&d, a, own, '\t'),
             .isoform => unreachable,
         }
+        findTimes(&d);
     }
     d.measure();
     return d;
@@ -356,41 +366,143 @@ fn typed(kind: Kind, text: []const u8) ?Value {
 
 const budgets: isoform.Budgets = .{ .max_message_size = 64 << 20, .max_depth = DEEPEST };
 
+/// What rows are like: an Isoform schema, with hints and a view if it has them.
+pub const Schema = struct {
+    /// As it is sent.
+    artifact: []const u8,
+    fields: []Field,
+    sort: ?Sort = null,
+    view: ?[]const u8 = null,
+    own: *const isoform.schema.Schema,
+    layouts: *const isoform.positioned.LayoutSet,
+    codes: []const []const u16,
+
+    /// Everything in it is in `a`, which has to be an arena.
+    pub fn open(a: Allocator, artifact: []const u8) !Schema {
+        const own = try a.create(isoform.schema.Schema);
+        own.* = try .decode(a, try a.dupe(u8, artifact), .{});
+        const layouts = try a.create(isoform.positioned.LayoutSet);
+        layouts.* = try .compile(a, own);
+        return of(a, own, layouts);
+    }
+
+    fn of(a: Allocator, own: *const isoform.schema.Schema, layouts: *const isoform.positioned.LayoutSet) !Schema {
+        const top = own.messages[0];
+        if (top.fields.len == 0 or top.fields.len > MOST_FIELDS) return error.TooManyFields;
+        const codes = try bindTypes(a, own);
+        const fields = try a.alloc(Field, top.fields.len);
+        for (fields, top.fields, codes[0]) |*f, from, code| f.* = .{ .name = from.name, .id = from.id, .kind = switch (from.kind) {
+            .repetition => .nested,
+            .blob => if (from.message != null) .nested else switch (code) {
+                12, 128 => .text,
+                JSON => .nested,
+                else => .bytes,
+            },
+            .fixed => switch (code) {
+                1 => .truth,
+                10, 11 => .number,
+                129, 130 => .time,
+                131 => .lasting,
+                else => .whole,
+            },
+        } };
+        var s: Schema = .{ .artifact = own.artifact, .fields = fields, .own = own, .layouts = layouts, .codes = codes };
+        for (own.metadata) |m| {
+            if (std.mem.eql(u8, m.key, VIEW)) s.view = m.value;
+            // Without them it still shows.
+            if (std.mem.eql(u8, m.key, HINTS)) readHints(&s, a, m.value) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        }
+        return s;
+    }
+
+    /// The values of a record, which may come from anywhere.
+    pub fn row(s: *const Schema, a: Allocator, bytes: []const u8) ![]const Value {
+        const placed = try s.layouts.toPositioned(a, 0, bytes, budgets);
+        return s.values(a, try s.layouts.verify(0, placed, budgets));
+    }
+
+    fn values(s: *const Schema, a: Allocator, view: isoform.positioned.View) ![]const Value {
+        const out = try a.alloc(Value, s.fields.len);
+        for (out, 0..) |*v, i| v.* = try fieldValue(a, view, i, s.codes);
+        return out;
+    }
+
+    /// The record for these values, one for each field. Fields with a message
+    /// or a list of their own are not for this: make such a record yourself.
+    pub fn record(s: *const Schema, a: Allocator, from: []const Value) ![]u8 {
+        if (from.len != s.fields.len) return error.WrongRow;
+        var w: isoform.Writer = .init(a);
+        errdefer w.deinit();
+        for (from, s.own.messages[0].fields, s.codes[0]) |v, f, code| {
+            if (v == .none) {
+                if (!f.optional) return error.WrongRow;
+                continue;
+            }
+            switch (f.kind) {
+                .repetition => return error.WrongRow,
+                .blob => {
+                    if (f.message != null) return error.WrongRow;
+                    if (code == JSON) {
+                        var out: std.Io.Writer.Allocating = .init(a);
+                        defer out.deinit();
+                        try writeJson(&out.writer, v);
+                        try w.fieldBlob(f.id, f.hint, out.written());
+                    } else try w.fieldBlob(f.id, f.hint, switch (v) {
+                        .text => |x| if (code == 128) return error.WrongRow else x,
+                        .bytes => |x| if (code == 0) x else return error.WrongRow,
+                        else => return error.WrongRow,
+                    });
+                },
+                .fixed => {
+                    const raw = try fixedBits(v, f.width, code);
+                    try w.fieldFixed(f.id, number(u64, raw)[0..f.width]);
+                },
+            }
+        }
+        return w.finish();
+    }
+};
+
+fn fixedBits(v: Value, width: u8, code: u16) !u64 {
+    switch (code) {
+        1 => return if (v == .truth) @intFromBool(v.truth) else error.WrongRow,
+        10, 11 => {
+            const n = switch (v) {
+                .whole => |n| @as(f64, @floatFromInt(n)),
+                .number => |n| n,
+                else => return error.WrongRow,
+            };
+            return if (width == 4) @as(u32, @bitCast(@as(f32, @floatCast(n)))) else if (width == 8) @bitCast(n) else error.WrongRow;
+        },
+        else => {},
+    }
+    const n: i64 = switch (v) {
+        .whole => |n| n,
+        .time => |n| if (code == 129) n else if (code == 130) std.math.mul(i64, n, std.time.ns_per_ms) catch return error.WrongRow else return error.WrongRow,
+        .lasting => |n| if (code == 131) n else return error.WrongRow,
+        else => return error.WrongRow,
+    };
+    // Whether it fits.
+    const bits = @as(u7, @intCast(width)) * 8;
+    const signed = code >= 6 and code <= 9 or code >= 129;
+    if (!signed and n < 0) return error.WrongRow;
+    if (bits < 64) {
+        const limit = @as(i64, 1) << @intCast(if (signed) bits - 1 else bits);
+        if (n >= limit or n < -limit) return error.WrongRow;
+    }
+    return @bitCast(n);
+}
+
 fn fromSnapshot(d: *Data, a: Allocator, bytes: []const u8) !void {
     // Everything in it is checked before any of it is used.
-    const s = try isoform.Snapshot.open(a, try a.dupe(u8, bytes), FORMAT, budgets);
-    const top = s.schema.messages[0];
-    if (top.fields.len == 0 or top.fields.len > MOST_FIELDS) return error.TooManyFields;
-    const codes = try bindTypes(a, s.schema);
-    d.fields = try a.alloc(Field, top.fields.len);
-    for (d.fields, top.fields, codes[0]) |*f, from, code| f.* = .{ .name = from.name, .id = from.id, .kind = switch (from.kind) {
-        .repetition => .nested,
-        .blob => if (from.message != null) .nested else switch (code) {
-            12 => .text,
-            JSON => .nested,
-            128 => .text,
-            else => .bytes,
-        },
-        .fixed => switch (code) {
-            1 => .truth,
-            10, 11 => .number,
-            129, 130 => .time,
-            131 => .lasting,
-            else => .whole,
-        },
-    } };
-    const rows = try a.alloc([]const Value, s.records.len);
-    for (rows, s.records) |*to, view| {
-        const row = try a.alloc(Value, top.fields.len);
-        for (row, 0..) |*v, i| v.* = try fieldValue(a, view, i, codes);
-        to.* = row;
-    }
+    const all = try isoform.Snapshot.open(a, try a.dupe(u8, bytes), FORMAT, budgets);
+    const s = try Schema.of(a, all.schema, all.layouts);
+    const rows = try a.alloc([]const Value, all.records.len);
+    for (rows, all.records) |*to, view| to.* = try s.values(a, view);
+    d.fields = s.fields;
     d.rows = rows;
-    for (s.schema.metadata) |m| {
-        if (std.mem.eql(u8, m.key, VIEW)) d.view = m.value;
-        // Without them it still shows.
-        if (std.mem.eql(u8, m.key, HINTS)) readHints(d, a, m.value) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-    }
+    d.sort = s.sort;
+    d.view = s.view;
 }
 
 /// Isoform's own reader checks these but does not keep them.
@@ -478,7 +590,7 @@ fn fixedValue(bytes: []const u8, code: u16) Value {
 
 /// Each names a field by its number: 1 `field`, 2 `show`, 3 `title`, 4 `hidden`.
 /// They are in a list, field 1. Field 2 is what to sort by, and 3 whether down.
-fn readHints(d: *Data, a: Allocator, bytes: []const u8) !void {
+fn readHints(d: *Schema, a: Allocator, bytes: []const u8) !void {
     var top = try isoform.Reader.init(bytes, .{});
     while (try top.next()) |part| switch (part.id) {
         1 => {
@@ -523,10 +635,19 @@ pub fn snapshot(gpa: Allocator, d: *const Data) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    const schema = try Schema.open(a, try describe(a, d.fields, d.sort, d.view));
+    const records = try a.alloc([]const u8, d.rows.len);
+    for (records, d.rows) |*to, row| to.* = try schema.record(a, row);
+    return isoform.encode(gpa, FORMAT, schema.own, records, budgets);
+}
 
+/// An Isoform schema for rows with these fields, numbered from one. `a` has to
+/// be an arena.
+pub fn describe(a: Allocator, all: []const Field, sort: ?Sort, view: ?[]const u8) ![]u8 {
+    if (all.len == 0 or all.len > MOST_FIELDS) return error.TooManyFields;
     var fields: std.ArrayList(u8) = .empty;
     var hints: std.ArrayList(u8) = .empty;
-    for (d.fields, 1..) |f, id| {
+    for (all, 1..) |f, id| {
         const width: u8, const code: u16 = switch (f.kind) {
             .truth => .{ 1, 1 },
             .whole => .{ 8, 9 },
@@ -562,48 +683,23 @@ pub fn snapshot(gpa: Allocator, d: *const Data) ![]u8 {
     try element(a, &messages, try message.finish());
 
     var metadata: std.ArrayList(u8) = .empty;
-    if (hints.items.len > 0 or d.sort != null) {
+    if (hints.items.len > 0 or sort != null) {
         var h: isoform.Writer = .init(a);
         if (hints.items.len > 0) try h.fieldBlob(1, .varint, hints.items);
-        if (d.sort) |s| {
+        if (sort) |s| {
             try h.fieldFixed(2, &number(u32, @intCast(s.field + 1)));
             if (s.down) try h.fieldFixed(3, &.{1});
         }
         try note(a, &metadata, HINTS, try h.finish());
     }
-    if (d.view) |v| try note(a, &metadata, VIEW, v);
+    if (view) |v| try note(a, &metadata, VIEW, v);
 
     var artifact: isoform.Writer = .init(a);
     try artifact.fieldFixed(1, &number(u16, 1));
     try artifact.fieldFixed(2, &number(u16, 0));
     try artifact.fieldBlob(3, .varint, messages.items);
     if (metadata.items.len > 0) try artifact.fieldBlob(4, .varint, metadata.items);
-    const schema = try isoform.schema.Schema.decode(a, try artifact.finish(), .{});
-
-    const records = try a.alloc([]const u8, d.rows.len);
-    for (records, d.rows) |*to, row| {
-        var w: isoform.Writer = .init(a);
-        for (row, d.fields, 1..) |v, f, id| {
-            const n: u32 = @intCast(id);
-            if (v == .none) continue;
-            switch (f.kind) {
-                .truth => try w.fieldFixed(n, &.{@intFromBool(v.truth)}),
-                .whole => try w.fieldFixed(n, &number(i64, v.whole)),
-                .time => try w.fieldFixed(n, &number(i64, v.time)),
-                .lasting => try w.fieldFixed(n, &number(i64, v.lasting)),
-                .number => try w.fieldFixed(n, &number(u64, @bitCast(v.numeric().?))),
-                .text => try w.fieldBlob(n, .varint, v.text),
-                .bytes => try w.fieldBlob(n, .varint, v.bytes),
-                .nested, .mixed => {
-                    var out: std.Io.Writer.Allocating = .init(a);
-                    try writeJson(&out.writer, v);
-                    try w.fieldBlob(n, .varint, out.written());
-                },
-            }
-        }
-        to.* = try w.finish();
-    }
-    return isoform.encode(gpa, FORMAT, &schema, records, budgets);
+    return artifact.finish();
 }
 
 fn number(comptime T: type, v: T) [@sizeOf(T)]u8 {
@@ -628,13 +724,14 @@ fn note(a: Allocator, to: *std.ArrayList(u8), key: []const u8, value: []const u8
 // ── As text ───────────────────────────────────────────────────────────
 
 /// A value as people read it, on one line and without control characters.
-pub fn words(a: Allocator, v: Value, show: Show) Allocator.Error![]const u8 {
+pub fn words(a: Allocator, v: Value, show: Show, zone: Zone) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
-    writeWords(&out.writer, v, show) catch return error.OutOfMemory;
+    writeWords(&out.writer, v, show, zone) catch return error.OutOfMemory;
     return clean(a, out.written());
 }
 
-fn writeWords(w: *std.Io.Writer, v: Value, show: Show) std.Io.Writer.Error!void {
+fn writeWords(w: *std.Io.Writer, v: Value, show: Show, zone: Zone) std.Io.Writer.Error!void {
+    if (instant(v, show)) |ms| return writeTime(w, ms, zone);
     if (v.numeric()) |n| if (v == .whole or v == .number) switch (show) {
         .size => return writeSize(w, n),
         .percent => return w.print("{d:.1} %", .{n}),
@@ -647,16 +744,7 @@ fn writeWords(w: *std.Io.Writer, v: Value, show: Show) std.Io.Writer.Error!void 
         .number => |n| if (@abs(n) >= 1e15 or (n != 0 and @abs(n) < 1e-4)) try w.print("{e}", .{n}) else if (show == .bar) try w.print("{d:.1}", .{n}) else try w.print("{d}", .{n}),
         .text => |s| try w.writeAll(s),
         .bytes => |b| try w.print("{d} bytes", .{b.len}),
-        .time => |ms| {
-            const seconds = std.math.cast(u64, @divFloor(ms, 1000)) orelse return w.print("{d} ms", .{ms});
-            // The year 9999 is late enough.
-            if (seconds > 253_402_300_799) return w.print("{d} ms", .{ms});
-            const at: std.time.epoch.EpochSeconds = .{ .secs = seconds };
-            const year = at.getEpochDay().calculateYearDay();
-            const month = year.calculateMonthDay();
-            const day = at.getDaySeconds();
-            try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}Z", .{ year.year, month.month.numeric(), month.day_index + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute() });
-        },
+        .time => unreachable,
         .lasting => |ns| {
             const n = @abs(ns);
             if (ns < 0) try w.writeByte('-');
@@ -665,6 +753,99 @@ fn writeWords(w: *std.Io.Writer, v: Value, show: Show) std.Io.Writer.Error!void 
         },
         .list, .record => try writeJson(w, v),
     }
+}
+
+fn writeTime(w: *std.Io.Writer, ms: i64, zone: Zone) !void {
+    const utc = @divFloor(ms, 1000);
+    const there = utc + if (zone) |f| f(utc) else 0;
+    // Before 1970 and after 9999 it is only a number.
+    if (there < 0 or there > 253_402_300_799) return w.print("{d} ms", .{ms});
+    const at: std.time.epoch.EpochSeconds = .{ .secs = @intCast(there) };
+    const year = at.getEpochDay().calculateYearDay();
+    const month = year.calculateMonthDay();
+    const day = at.getDaySeconds();
+    try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}{s}", .{ year.year, month.month.numeric(), month.day_index + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(), if (zone == null) "Z" else "" });
+}
+
+/// In milliseconds since 1970, if it is a time.
+pub fn instant(v: Value, show: Show) ?i64 {
+    if (v == .time) return v.time;
+    if (show != .time) return null;
+    return switch (v) {
+        // Seconds, or a thousand, a million or a billion times finer.
+        .whole => |n| if (@abs(n) < 100_000_000_000) n * 1000 else if (@abs(n) < 100_000_000_000_000) n else if (@abs(n) < 100_000_000_000_000_000) @divFloor(n, 1000) else @divFloor(n, 1000_000),
+        .number => |n| if (@abs(n) < 1e11) @intFromFloat(n * 1000) else null,
+        .text => |s| parseTime(s),
+        else => null,
+    };
+}
+
+/// "2026-12-27T01:31:05.123Z", or with "+01:00" or " +0100 CET". Without a zone
+/// it could be any time, so it is none.
+fn parseTime(s: []const u8) ?i64 {
+    if (s.len < 17 or s.len > 48) return null;
+    const part = struct {
+        fn part(text: []const u8, from: usize, n: usize, low: i64, high: i64) ?i64 {
+            if (from + n > text.len) return null;
+            var out: i64 = 0;
+            for (text[from..][0..n]) |b| out = if (std.ascii.isDigit(b)) out * 10 + b - '0' else return null;
+            return if (out >= low and out <= high) out else null;
+        }
+    }.part;
+    const year = part(s, 0, 4, 0, 9999) orelse return null;
+    const month = part(s, 5, 2, 1, 12) orelse return null;
+    const day = part(s, 8, 2, 1, 31) orelse return null;
+    const hour = part(s, 11, 2, 0, 23) orelse return null;
+    const minute = part(s, 14, 2, 0, 59) orelse return null;
+    if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':') return null;
+    var i: usize = 16;
+    var second: i64 = 0;
+    var ms: i64 = 0;
+    if (s[i] == ':') {
+        second = part(s, i + 1, 2, 0, 60) orelse return null;
+        i += 3;
+        if (i < s.len and s[i] == '.') {
+            i += 1;
+            var scale: i64 = 100;
+            while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+                ms += (s[i] - '0') * scale;
+                scale = @divFloor(scale, 10);
+            }
+        }
+    }
+    if (i < s.len and s[i] == ' ') i += 1;
+    if (i >= s.len) return null;
+    var ahead: i64 = 0;
+    if (s[i] == 'Z') i += 1 else if (s[i] == '+' or s[i] == '-') {
+        const h = part(s, i + 1, 2, 0, 23) orelse return null;
+        const colon: usize = @intFromBool(i + 3 < s.len and s[i + 3] == ':');
+        const m = part(s, i + 3 + colon, 2, 0, 59) orelse return null;
+        ahead = (h * 60 + m) * 60 * @as(i64, if (s[i] == '-') -1 else 1);
+        i += 5 + colon;
+    } else return null;
+    // Go adds the name of the zone.
+    for (s[i..]) |b| if (b != ' ' and !std.ascii.isUpper(b)) return null;
+    // Days since 1970, with years that begin in March.
+    const y = year - @intFromBool(month <= 2);
+    const era = @divFloor(y, 400);
+    const of_era = y - era * 400;
+    const of_year = @divFloor(153 * (month + @as(i64, if (month > 2) -3 else 9)) + 2, 5) + day - 1;
+    const days = era * 146097 + of_era * 365 + @divFloor(of_era, 4) - @divFloor(of_era, 100) + of_year - 719468;
+    return (((days * 24 + hour) * 60 + minute) * 60 + second - ahead) * 1000 + ms;
+}
+
+/// Text that is a time in every row is shown as one.
+fn findTimes(d: *Data) void {
+    for (d.fields, 0..) |*f, i| if (f.kind == .text) {
+        var any = false;
+        for (d.rows) |row| {
+            if (row[i] != .text) continue;
+            if (parseTime(row[i].text) == null) break;
+            any = true;
+        } else if (any) {
+            f.show = .time;
+        }
+    };
 }
 
 fn writeSize(w: *std.Io.Writer, bytes: f64) !void {
@@ -778,7 +959,7 @@ pub fn write(gpa: Allocator, w: *std.Io.Writer, d: *const Data, limits: Limits) 
     const a = arena.allocator();
     if (d.tree) |v| {
         var left = limits.lines;
-        try writeTree(a, w, v, "", 0, limits.width, &left);
+        try writeTree(a, w, v, "", 0, limits.width, &left, d.zone);
         return;
     }
     const rows = d.rows[0..@min(d.rows.len, limits.lines -| 1)];
@@ -791,7 +972,7 @@ pub fn write(gpa: Allocator, w: *std.Io.Writer, d: *const Data, limits: Limits) 
         text[i] = try clean(a, f.heading());
         width.* = cells(text[i]);
         for (rows, 1..) |row, y| {
-            const s = try words(a, row[c], f.show);
+            const s = try words(a, row[c], f.show, d.zone);
             text[y * shown.items.len + i] = s;
             width.* = @max(width.*, cells(s));
         }
@@ -823,12 +1004,12 @@ pub fn write(gpa: Allocator, w: *std.Io.Writer, d: *const Data, limits: Limits) 
     }
 }
 
-fn writeTree(a: Allocator, w: *std.Io.Writer, v: Value, name: []const u8, level: usize, width: usize, left: *usize) !void {
+fn writeTree(a: Allocator, w: *std.Io.Writer, v: Value, name: []const u8, level: usize, width: usize, left: *usize, zone: Zone) !void {
     const inside = level + @intFromBool(name.len > 0);
     if (name.len > 0 or !v.branch()) {
         if (left.* == 0) return;
         left.* -= 1;
-        const line = try std.fmt.allocPrint(a, "{s}{s}", .{ if (name.len > 0) try std.fmt.allocPrint(a, "{s}: ", .{try clean(a, name)}) else "", if (v.branch()) "" else try words(a, v, .auto) });
+        const line = try std.fmt.allocPrint(a, "{s}{s}", .{ if (name.len > 0) try std.fmt.allocPrint(a, "{s}: ", .{try clean(a, name)}) else "", if (v.branch()) "" else try words(a, v, .auto, zone) });
         try w.splatByteAll(' ', @min(level * 2, width / 2));
         const free = width - @min(level * 2, width / 2);
         try pad(w, std.mem.trimEnd(u8, line, " "), @min(free, cells(line)), false, true);
@@ -838,11 +1019,11 @@ fn writeTree(a: Allocator, w: *std.Io.Writer, v: Value, name: []const u8, level:
     switch (v) {
         .record => |all| for (all) |pair| {
             if (left.* == 0) return;
-            try writeTree(a, w, pair.value, if (pair.name.len > 0) pair.name else "\"\"", inside, width, left);
+            try writeTree(a, w, pair.value, if (pair.name.len > 0) pair.name else "\"\"", inside, width, left, zone);
         },
         .list => |all| for (all, 0..) |each, i| {
             if (left.* == 0) return;
-            try writeTree(a, w, each, try std.fmt.allocPrint(a, "{d}", .{i}), inside, width, left);
+            try writeTree(a, w, each, try std.fmt.allocPrint(a, "{d}", .{i}), inside, width, left, zone);
         },
         else => unreachable,
     }
@@ -911,7 +1092,7 @@ pub fn order(gpa: Allocator, d: *const Data, sort: ?Sort, query: []const u8) ![]
         while (parts.next()) |part| {
             for (row, d.fields) |v, f| {
                 if (f.hidden) continue;
-                const s = if (v == .text) v.text else try words(arena.allocator(), v, f.show);
+                const s = if (v == .text and f.show != .time) v.text else try words(arena.allocator(), v, f.show, d.zone);
                 if (std.ascii.indexOfIgnoreCase(s, part) != null) break;
             } else break;
         } else try out.append(gpa, @intCast(i));
@@ -922,6 +1103,10 @@ pub fn order(gpa: Allocator, d: *const Data, sort: ?Sort, query: []const u8) ![]
             const q = by[0].rows[y][by[1].field];
             // What is empty stays last in both directions.
             if (p == .none or q == .none) return p != .none and q == .none;
+            const how = by[0].fields[by[1].field].show;
+            if (how == .time) if (instant(p, how)) |m| if (instant(q, how)) |n| {
+                if (m != n) return (m < n) != by[1].down;
+            };
             return before(p, q) == if (by[1].down) std.math.Order.gt else .lt;
         }
     }.less);
@@ -1043,10 +1228,53 @@ test "times, spans and sizes" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try t.expectEqualStrings("2026-12-27 00:31:05Z", try words(a, .{ .time = 1798331465000 }, .auto));
-    try t.expectEqualStrings("2 min 5 s", try words(a, .{ .lasting = 125 * std.time.ns_per_s }, .auto));
-    try t.expectEqualStrings("1.5 s", try words(a, .{ .lasting = 1500 * std.time.ns_per_ms }, .auto));
-    try t.expectEqualStrings("999 B", try words(a, .{ .whole = 999 }, .size));
-    try t.expectEqualStrings("1.0 MB", try words(a, .{ .whole = 999_999 }, .size));
-    try t.expectEqualStrings("12.3 %", try words(a, .{ .number = 12.34 }, .percent));
+    try t.expectEqualStrings("2026-12-27 00:31:05Z", try words(a, .{ .time = 1798331465000 }, .auto, null));
+    try t.expectEqualStrings("2 min 5 s", try words(a, .{ .lasting = 125 * std.time.ns_per_s }, .auto, null));
+    try t.expectEqualStrings("1.5 s", try words(a, .{ .lasting = 1500 * std.time.ns_per_ms }, .auto, null));
+    try t.expectEqualStrings("999 B", try words(a, .{ .whole = 999 }, .size, null));
+    try t.expectEqualStrings("1.0 MB", try words(a, .{ .whole = 999_999 }, .size, null));
+    try t.expectEqualStrings("12.3 %", try words(a, .{ .number = 12.34 }, .percent, null));
+}
+
+test "times in the zone of the reader" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const at = 1798331465000;
+    for ([_][]const u8{ "2026-12-27T00:31:05Z", "2026-12-27T01:31:05+01:00", "2026-12-26 19:31:05 -0500 EST", "2026-12-27T00:31:05.000000001Z" }) |s| try t.expectEqual(at, parseTime(s).?);
+    try t.expectEqual(951782400123, parseTime("2000-02-29T00:00:00.123Z").?);
+    for ([_][]const u8{ "2026-12-27T00:31:05", "2026-12-27", "2026-13-27T00:31:05Z", "2026-12-27T00:31:05Zz", "2026-12-27T00:31:05+1", "0800-555-0199 and so" }) |s| try t.expectEqual(null, parseTime(s));
+    const zone = struct {
+        fn zone(_: i64) i32 {
+            return 3600;
+        }
+    }.zone;
+    for ([_]Value{ .{ .whole = at / 1000 }, .{ .whole = at }, .{ .whole = at * 1000 }, .{ .whole = at * 1000_000 }, .{ .number = at / 1000 }, .{ .text = "2026-12-27T00:31:05Z" } }) |v| try t.expectEqualStrings("2026-12-27 01:31:05", try words(a, v, .time, zone));
+
+    // Found, sorted as times, and copied as they were.
+    var d = try read(t.allocator, .json, "[{\"at\":\"2026-12-27T01:00:00+01:00\"},{\"at\":\"2026-12-27T00:30:00Z\"},{}]");
+    defer d.deinit();
+    try t.expectEqual(Show.time, d.fields[0].show);
+    const sorted = try order(t.allocator, &d, .{ .field = 0, .down = true }, "");
+    defer t.allocator.free(sorted);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 2 }, sorted);
+    try expectText(&d, .{}, "at\n2026-12-27 00:00:00Z\n2026-12-27 00:30:00Z\n\n");
+    try t.expectEqualStrings("2026-12-27T00:30:00Z", d.rows[1][0].text);
+}
+
+test "a schema and records on their own" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try Schema.open(a, try describe(a, &.{ .{ .name = "file" }, .{ .name = "bytes", .kind = .whole, .show = .size }, .{ .name = "at", .kind = .time }, .{ .name = "more", .kind = .nested } }, .{ .field = 1, .down = true }, null));
+    try t.expectEqual(Show.size, s.fields[1].show);
+    try t.expectEqual(Sort{ .field = 1, .down = true }, s.sort.?);
+    const bytes = try s.record(a, &.{ .{ .text = "a" }, .{ .whole = -5 }, .none, .{ .list = &.{ .{ .whole = 1 }, .none } } });
+    const row = try s.row(a, bytes);
+    try t.expectEqualStrings("a", row[0].text);
+    try t.expectEqual(-5, row[1].whole);
+    try t.expect(row[2] == .none and row[3].list.len == 2);
+    try t.expectError(error.WrongRow, s.record(a, &.{ .{ .whole = 1 }, .none, .none, .none }));
+    try t.expectError(error.WrongRow, s.record(a, &.{.none}));
+    for (0..bytes.len) |i| try t.expect(if (s.row(a, bytes[0..i])) |_| true else |_| true);
 }

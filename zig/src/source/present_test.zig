@@ -1,7 +1,7 @@
 //! Data that arrives unknown, shown and used through a `Host`.
 const std = @import("std");
 const types = @import("../core/types.zig");
-const data = @import("data.zig");
+const data = @import("../core/data.zig");
 const design = @import("design.zig");
 const present = @import("present.zig");
 const ui_mod = @import("ui.zig");

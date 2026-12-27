@@ -664,61 +664,48 @@ it, so states and transitions work as for a box. It serves icons, charts, sample
 
 ## 5. Structured Data
 
-### 5.1 Schema Definition
+### 5.1 Schemas (owner, 2026-12-27)
 
-The protocol supports streaming structured data records for pipeline interoperability.
-Schemas are defined as slot values:
-
-```
-SCHEMA slot=100 {columns: [
-  {id: 0, name: "filename", type: "string"},
-  {id: 1, name: "size",     type: "uint64",    unit: "bytes",  format: "human_bytes"},
-  {id: 2, name: "modified", type: "timestamp",  format: "relative_time"}
-]}
-```
-
-Schema columns carry **display hints** directly:
-
-| Column field | Purpose                                              |
-|-------------|------------------------------------------------------|
-| `id`        | Column index                                         |
-| `name`      | Column name (used in dict records and text projection headers) |
-| `type`      | Data type for validation and formatting               |
-| `unit`      | Optional semantic unit (e.g. `"bytes"`, `"percent"`)  |
-| `format`    | Optional display format hint (e.g. `"human_bytes"`, `"relative_time"`) |
-
-Display hints like `format` tell the viewer how to present values in text projection
-and visual rendering. The data remains machine-typed through the pipeline while the
-display is human-friendly.
-
-### 5.2 Data Records
-
-The protocol supports two interchangeable record shapes. The app chooses based on its
-data's structure:
-
-**Schema + positional arrays** (compact, for tabular data):
+A SCHEMA message says what the rows of a slot are like, with an **Isoform schema** as `isoc` writes it. Its first message
+describes a row.
 
 ```
-DATA {schema: @100, row: ["server.log", 48231, 1738764180]}
-DATA {schema: @100, row: ["config.yml", 892, 1738750000]}
+SCHEMA {slot: 100, schema: <an Isoform schema artifact>}
 ```
 
-**Dict records** (self-describing, for heterogeneous/ad-hoc data):
+So rows can have every type and shape that Isoform has, with messages and lists inside, and can come with a schema that the app
+has already. Values whose shape is not known are a field of bytes with bind type 256: JSON.
+
+What a viewer may do with the fields is metadata of the schema. Whoever does not know it ignores it.
+
+| Key | What it has |
+|---|---|
+| `viewport.hints/1` | For each field: a title, whether it is hidden, and how to write it: `size` (48.2 kB), `percent`, `bar`, `time`, or `plain`. What to sort by. |
+| `viewport.view/1` | A layout for each row (architecture.md §6.6). |
+
+Isoform's own types already say what is a time (milliseconds or nanoseconds since 1970), a duration or a UUID. A schema with
+hints for three fields takes about 150 bytes, once.
+
+**A SCHEMA for a slot that has one starts it again without rows**, also if it is the same. So rows are never read by another
+schema than their own, and this is how an app replaces all of them.
+
+### 5.2 Records
 
 ```
-DATA {row: {filename: "server.log", size: 48231, modified: 1738764180}}
+DATA {schema: 100, records: [<record>, <record>, ...]}
 ```
 
-Both representations are interchangeable from the viewer's perspective. A dict record
-with a schema reference is unpacked using column names from the schema. A positional
-array without a schema is treated as opaque values.
+Each record is a row in Isoform's tagged form, which is that of all messages. One message can have many, so an app sends all that it
+has at the moment together. They are added below those that are there. If one of them cannot be read, none is taken.
 
-**When to use which:**
+A row with a name, a size and a time takes 33 bytes in a message with others, and 62 with a message of its own, header included.
 
-- Schema + arrays: Streaming tabular data (file listings, log entries, table rows).
-  Compact — column names appear once in the schema, not per row.
-- Dicts: Ad-hoc or heterogeneous data where rows may have different shapes, or when
-  self-description is more important than compactness.
+**Replaced:** a list of columns with six types and `unit` and `format` as text, and rows as lists of self-describing values or as
+maps with names. *Reasons:* Isoform describes the same and more. Two kinds of schema would need two of everything that reads them.
+With the schema known, a row need not say what each value is. Rows of different shapes are a schema with a JSON field.
+Whole numbers now take 8 bytes and not as few as they need, so a small row on its own is no smaller than before.
+
+Each side has functions to make schemas from a list of fields: `dataSchema` in `src/core/data.ts` and `vp.data` in Zig.
 
 ### 5.3 Data-View Binding
 
@@ -1065,12 +1052,13 @@ else if VIEWPORT is unset:
 ```
 sock = connect(parse_uri($VIEWPORT))   // e.g. VIEWPORT=unix:///run/user/1000/viewport/sess.sock
 
-// Define schema with display hints
-send(sock, SCHEMA, {slot: 100, columns: [
-  {id: 0, name: "name",     type: "string"},
-  {id: 1, name: "size",     type: "uint64",  unit: "bytes",  format: "human_bytes"},
-  {id: 2, name: "modified", type: "timestamp", format: "relative_time"}
-]})
+// Say what the rows are like, with hints for showing them
+files = dataSchema([
+  {name: "name",     type: "string"},
+  {name: "size",     type: "int", show: "size"},
+  {name: "modified", type: "time"}
+])
+send(sock, SCHEMA, {slot: 100, schema: files.artifact})
 
 // Send tree — scroll region references schema for data projection
 send(sock, TREE, {root: {
@@ -1080,12 +1068,11 @@ send(sock, TREE, {root: {
   ]
 }})
 
-// Stream records (positional arrays — compact)
-send(sock, DATA, {schema: @100, row: ["server.log", 48231, 1738764180]})
-send(sock, DATA, {schema: @100, row: ["config.yml", 892, 1738750000]})
-
-// Or stream as dicts (self-describing)
-send(sock, DATA, {row: {name: "server.log", size: 48231, modified: 1738764180}})
+// Add rows, as many at a time as there are
+send(sock, DATA, {schema: 100, records: [
+  encodeRow(files, ["server.log", 48231, 1738764180000]),
+  encodeRow(files, {name: "config.yml", size: 892})
+]})
 ```
 
 ### C. Interactive application with patches

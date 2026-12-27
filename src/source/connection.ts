@@ -14,10 +14,10 @@ import type {
   VNode,
   PatchOp,
   SlotValue,
-  SchemaColumn,
   OutputMode,
   Subscription,
 } from '../core/types.js';
+import type { DataField, DataSchema, Row } from '../core/data.js';
 import { SourceState } from './state.js';
 
 /**
@@ -85,12 +85,12 @@ export class SourceConnection implements AppConnection {
     this.state.defineSlot(slot, value);
   }
 
-  defineSchema(slot: number, columns: SchemaColumn[]): void {
-    this.state.defineSchema(slot, columns);
+  defineSchema(slot: number, schema: DataSchema | readonly DataField[]): void {
+    this.state.defineSchema(slot, schema);
   }
 
-  emitData(schemaSlot: number, row: unknown[] | Record<string, unknown>): void {
-    this.state.emitData(schemaSlot, row);
+  emitData(slot: number, row: Row | Uint8Array): void {
+    this.state.emitData(slot, row);
   }
 
   onResize(handler: (width: number, height: number) => void): void {

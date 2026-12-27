@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const types = @import("types.zig");
+const data = @import("data.zig");
 const tree_mod = @import("tree.zig");
 const text_runs = @import("text_runs.zig");
 const Allocator = std.mem.Allocator;
@@ -14,8 +15,6 @@ const Allocator = std.mem.Allocator;
 const RenderNode = types.RenderNode;
 const RenderTree = types.RenderTree;
 const NodeType = types.NodeType;
-const SchemaColumn = types.SchemaColumn;
-const DataRow = types.DataRow;
 
 // ── Public API ─────────────────────────────────────────────────────
 
@@ -146,11 +145,9 @@ fn projectScroll(
 
     // Rows sent for its data schema
     if (node.extra.schema) |slot| {
-        if (render_tree.data_rows.get(slot)) |rows| {
-            if (render_tree.schemas.get(slot)) |schema| {
-                const data_text = try projectDataRows(allocator, rows.items, schema);
-                if (data_text.len > 0) try parts.append(allocator, data_text) else allocator.free(data_text);
-            }
+        if (render_tree.tables.get(slot)) |table| {
+            const data_text = try projectDataRows(allocator, table);
+            if (data_text.len > 0) try parts.append(allocator, data_text) else allocator.free(data_text);
         }
     }
 
@@ -174,94 +171,28 @@ fn projectSeparator(allocator: Allocator, indent: []const u8) ![]u8 {
 // ── Data row projection ────────────────────────────────────────────
 
 /// Project data rows as a TSV-like table with a header line.
-fn projectDataRows(allocator: Allocator, rows: []const DataRow, schema: []const SchemaColumn) ![]u8 {
-    if (rows.len == 0) return try allocator.alloc(u8, 0);
-
-    var lines: std.ArrayList([]u8) = .empty;
-    defer {
-        for (lines.items) |line| allocator.free(line);
-        lines.deinit(allocator);
+fn projectDataRows(allocator: Allocator, table: *const types.Table) ![]u8 {
+    if (table.rows.items.len == 0) return allocator.alloc(u8, 0);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var first = true;
+    for (table.schema.fields) |*f| if (!f.hidden) {
+        if (!first) try out.append(a, '\t');
+        first = false;
+        try out.appendSlice(a, try data.clean(a, f.heading()));
+    };
+    for (table.rows.items) |row| {
+        try out.append(a, '\n');
+        first = true;
+        for (table.schema.fields, row) |f, v| if (!f.hidden) {
+            if (!first) try out.append(a, '\t');
+            first = false;
+            try out.appendSlice(a, try data.words(a, v, f.show, null));
+        };
     }
-
-    // Header
-    {
-        var header_parts: std.ArrayList([]u8) = .empty;
-        defer {
-            for (header_parts.items) |p| allocator.free(p);
-            header_parts.deinit(allocator);
-        }
-        for (schema) |col| {
-            try header_parts.append(allocator, try allocator.dupe(u8, col.name));
-        }
-        try lines.append(allocator, try joinSlices(allocator, header_parts.items, "\t"));
-    }
-
-    // Data rows
-    for (rows) |row| {
-        var cells: std.ArrayList([]u8) = .empty;
-        defer {
-            for (cells.items) |c| allocator.free(c);
-            cells.deinit(allocator);
-        }
-        for (schema, 0..) |col, i| {
-            if (i < row.len) {
-                try cells.append(allocator, try formatValue(allocator, row[i], col));
-            } else {
-                try cells.append(allocator, try allocator.dupe(u8, ""));
-            }
-        }
-        try lines.append(allocator, try joinSlices(allocator, cells.items, "\t"));
-    }
-
-    return try joinSlices(allocator, lines.items, "\n");
-}
-
-/// Format a data value for text projection.
-fn formatValue(allocator: Allocator, value: types.DataValue, column: SchemaColumn) ![]u8 {
-    switch (value) {
-        .null_val => return try allocator.dupe(u8, ""),
-        .string => |s| return try allocator.dupe(u8, s),
-        .int => |n| {
-            if (column.format) |fmt| {
-                if (std.mem.eql(u8, fmt, "human_bytes")) {
-                    return try humanBytes(allocator, @floatFromInt(n));
-                }
-            }
-            return try std.fmt.allocPrint(allocator, "{d}", .{n});
-        },
-        .uint => |n| {
-            if (column.format) |fmt| {
-                if (std.mem.eql(u8, fmt, "human_bytes")) {
-                    return try humanBytes(allocator, @floatFromInt(n));
-                }
-            }
-            return try std.fmt.allocPrint(allocator, "{d}", .{n});
-        },
-        .float => |f| {
-            if (column.format) |fmt| {
-                if (std.mem.eql(u8, fmt, "human_bytes")) {
-                    return try humanBytes(allocator, f);
-                }
-            }
-            return try std.fmt.allocPrint(allocator, "{d:.1}", .{f});
-        },
-        .boolean => |b| return try allocator.dupe(u8, if (b) "true" else "false"),
-    }
-}
-
-/// Format a byte count in human-readable form.
-fn humanBytes(allocator: Allocator, bytes: f64) ![]u8 {
-    const units = [_][]const u8{ "B", "KB", "MB", "GB", "TB" };
-    var b = bytes;
-    var i: usize = 0;
-    while (b >= 1024 and i < units.len - 1) {
-        b /= 1024;
-        i += 1;
-    }
-    if (i == 0) {
-        return try std.fmt.allocPrint(allocator, "{d:.0} {s}", .{ b, units[i] });
-    }
-    return try std.fmt.allocPrint(allocator, "{d:.1} {s}", .{ b, units[i] });
+    return allocator.dupe(u8, out.items);
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -572,24 +503,4 @@ test "textProjection skips empty children" {
     defer allocator.free(result);
 
     try std.testing.expectEqualStrings("visible\nalso visible", result);
-}
-
-test "humanBytes formatting" {
-    const allocator = std.testing.allocator;
-
-    {
-        const s = try humanBytes(allocator, 500);
-        defer allocator.free(s);
-        try std.testing.expectEqualStrings("500 B", s);
-    }
-    {
-        const s = try humanBytes(allocator, 1536);
-        defer allocator.free(s);
-        try std.testing.expectEqualStrings("1.5 KB", s);
-    }
-    {
-        const s = try humanBytes(allocator, 1048576);
-        defer allocator.free(s);
-        try std.testing.expectEqualStrings("1.0 MB", s);
-    }
 }

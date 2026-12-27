@@ -6,7 +6,8 @@
  */
 
 import { defineApp, box, text, scroll, column, row, input, clickable, separator, cellInput } from '../app-sdk/index.js';
-import type { AppConnection, SchemaColumn } from '../core/types.js';
+import type { AppConnection } from '../core/types.js';
+import { dataSchema } from '../core/data.js';
 
 const ID = {
   ROOT: 1,
@@ -68,15 +69,13 @@ export const tableViewApp = defineApp({
     let sortAsc = true;
     let selectedRow = -1;
 
-    const schema: SchemaColumn[] = [
-      { id: 0, name: 'name', type: 'string' },
-      { id: 1, name: 'email', type: 'string' },
-      { id: 2, name: 'role', type: 'string' },
-      { id: 3, name: 'status', type: 'string' },
-      { id: 4, name: 'lastLogin', type: 'timestamp', format: 'relative_time' },
-    ];
-
-    conn.defineSchema(SCHEMA_SLOT, schema);
+    const schema = dataSchema([
+      { name: 'name', type: 'string' },
+      { name: 'email', type: 'string' },
+      { name: 'role', type: 'string' },
+      { name: 'status', type: 'string' },
+      { name: 'lastLogin', type: 'time' },
+    ]);
 
     function getFiltered(): DataRow[] {
       let rows = [...SAMPLE_DATA];
@@ -190,9 +189,10 @@ export const tableViewApp = defineApp({
         ])
       );
 
-      // Emit structured data
+      // The same rows as data. The schema again takes the old ones away.
+      conn.defineSchema(SCHEMA_SLOT, schema);
       for (const dataRow of filtered) {
-        conn.emitData(SCHEMA_SLOT, [dataRow.name, dataRow.email, dataRow.role, dataRow.status, dataRow.lastLogin]);
+        conn.emitData(SCHEMA_SLOT, [dataRow.name, dataRow.email, dataRow.role, dataRow.status, dataRow.lastLogin * 1000]);
       }
     }
 

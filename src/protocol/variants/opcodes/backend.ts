@@ -106,10 +106,10 @@ export class OpcodeBackend implements ProtocolBackend {
         return [OP_PATCH, msg.ops.map((op) => this.abbreviatePatchOp(op))];
 
       case MessageType.DATA:
-        return [OP_DATA, msg.schema ?? null, msg.row];
+        return [OP_DATA, msg.schema, msg.records];
 
       case MessageType.SCHEMA:
-        return [OP_SCHEMA, msg.slot, msg.columns.map((c) => this.abbreviateObj(c as any))];
+        return [OP_SCHEMA, msg.slot, msg.schema];
 
       case MessageType.INPUT:
         return [OP_INPUT, this.abbreviateObj(msg.event as any)];
@@ -171,15 +171,15 @@ export class OpcodeBackend implements ProtocolBackend {
       case OP_DATA:
         return {
           type: MessageType.DATA,
-          ...(tuple[1] !== null ? { schema: tuple[1] as number } : {}),
-          row: tuple[2] as unknown[],
+          schema: tuple[1] as number,
+          records: tuple[2] as Uint8Array[],
         };
 
       case OP_SCHEMA:
         return {
           type: MessageType.SCHEMA,
           slot: tuple[1] as number,
-          columns: (tuple[2] as unknown[]).map((c) => this.expandObj(c as Record<string, unknown>)) as any,
+          schema: tuple[2] as Uint8Array,
         };
 
       case OP_INPUT:

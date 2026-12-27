@@ -833,21 +833,21 @@ and sending piped data through the viewer.
 
 These were open questions that have been resolved through prototyping and discussion.
 
-### Data record format: Support both schema+arrays and dicts
+### Data: Isoform schemas and records (owner, 2026-12-27)
 
-**Decision:** The protocol supports two interchangeable record shapes:
-- Schema + positional arrays for tabular streaming data
-- Dict records for ad-hoc/heterogeneous data
+**Decision:** SCHEMA carries an Isoform schema, and DATA carries records of it. Hints and layouts are metadata of the schema. See
+protocol.md §5.
 
-The viewer treats both identically after unpacking. The app chooses based on data shape.
+**Replaces** "schema with positional arrays, or dict records", and the hints on `SchemaColumn`. Both are gone: they
+described less, and what a terminal shows (architecture.md §6.6) already used Isoform schemas. Now an app and
+a command describe their rows alike, and the same code reads them.
 
-**Rationale:** Schema+arrays is compact (column names appear once). Dicts are
-self-describing. Both are natural in different contexts. Columnar batches (Arrow-style)
-were dropped — overkill for terminal-scale data and poor for streaming.
+**A schema starts a slot again.** *Rejected:* keeping the rows, which were made by another schema, and a message to clear
+them.
 
-### Data-view binding: Display hints on schema columns, not row templates
+### Data-view binding: hints in the schema, not row templates
 
-**Decision:** Display hints (format, unit, style) live on `SchemaColumn` definitions.
+**Decision:** Display hints live in the schema.
 The separate `RowTemplateSlot` concept (a VNode layout paired with a schema) has been
 removed.
 
@@ -856,7 +856,7 @@ tree that described how each data row should be rendered. In practice, the layou
 was never used by any viewer — text projection ignored it and just rendered rows as
 TSV using schema column info.
 
-**New design:** Schema columns carry `format` and `unit` hints directly. Scroll regions
+**New design** (hints are metadata of the Isoform schema since 2026-12-27): schema columns carry them directly. Scroll regions
 reference a schema slot via a `schema` prop (instead of a `template` prop). The viewer
 uses schema column definitions for formatting in text projection.
 

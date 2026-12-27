@@ -101,7 +101,7 @@ fn checkKind(schema: std.json.ObjectMap, message: []const u8, field: std.json.Ob
 }
 
 fn checkContent(schema: std.json.ObjectMap, name: []const u8, comptime T: type) anyerror!void {
-    if (T == CellValue or T == types.DataValue) return t.expectEqualStrings("Value", name);
+    if (T == CellValue) return t.expectEqualStrings("Value", name);
     try checkMessage(schema, name, T, comptime tables.fieldsOf(T));
 }
 
@@ -156,14 +156,6 @@ fn from(comptime T: type, a: Allocator, v: std.json.Value) anyerror!T {
             inline for (std.meta.fields(T)) |f| if (v.object.get(camel(f.name))) |x| return @unionInit(T, f.name, try from(f.type, a, x));
             return error.UnknownProperty;
         },
-        types.DataValue => return switch (v) {
-            .null => .null_val,
-            .bool => |b| .{ .boolean = b },
-            .integer => |n| if (n < 0) .{ .int = n } else .{ .uint = @intCast(n) },
-            .float => |n| .{ .float = n },
-            .string => |s| .{ .string = s },
-            else => error.UnknownProperty,
-        },
         CellValue => switch (v) {
             .integer, .float => return .{ .number = try from(f64, a, v) },
             .bool => |b| return .{ .boolean = b },
@@ -216,7 +208,7 @@ fn from(comptime T: type, a: Allocator, v: std.json.Value) anyerror!T {
             var out: T = undefined;
             var used: usize = 0;
             inline for (s.fields) |f| {
-                const name = comptime for (.{ .{ "col_type", "type" }, .{ "node_type", "type" }, .{ "schema_ref", "schema" }, .{ "transition_ref", "transition" } }) |r| {
+                const name = comptime for (.{ .{ "node_type", "type" }, .{ "transition_ref", "transition" } }) |r| {
                     if (std.mem.eql(u8, f.name, r[0])) break r[1];
                 } else camel(f.name);
                 if (v.object.get(name)) |x| {
@@ -245,12 +237,12 @@ fn toMessage(a: Allocator, v: std.json.Value) !Message {
     switch (std.enums.fromInt(types.MessageType, o.get("type").?.integer).?) {
         .env => return .{ .env = .{ .env_info = try from(types.EnvInfo, a, o.get("env").?) } },
         .data => {
-            const row = o.get("row").?;
-            if (row == .array) return .{ .data = try from(types.DataMessage, a, v) };
-            const values = try a.alloc(types.DataValue, row.object.count());
-            for (values, row.object.values()) |*to, x| to.* = try from(types.DataValue, a, x);
-            return .{ .data = .{ .row = values, .row_keys = row.object.keys() } };
+            const list = o.get("records").?.array.items;
+            const records = try a.alloc([]const u8, list.len);
+            for (records, list) |*to, x| to.* = try unhex(a, x.string);
+            return .{ .data = .{ .schema = @intCast(o.get("schema").?.integer), .records = records } };
         },
+        .schema => return .{ .schema = .{ .slot = @intCast(o.get("slot").?.integer), .schema = try unhex(a, o.get("schema").?.string) } },
         .update => {
             const list = o.get("updates").?.array.items;
             const out = try a.alloc(types.CellUpdateWire, list.len);
@@ -262,9 +254,13 @@ fn toMessage(a: Allocator, v: std.json.Value) !Message {
             }
             return .{ .update = .{ .updates = out } };
         },
-        inline .define, .tree, .patch, .schema, .error_msg, .subscribe => |tag| return @unionInit(Message, @tagName(tag), try from(@FieldType(Message, @tagName(tag)), a, v)),
+        inline .define, .tree, .patch, .error_msg, .subscribe => |tag| return @unionInit(Message, @tagName(tag), try from(@FieldType(Message, @tagName(tag)), a, v)),
         else => return error.UnknownProperty,
     }
+}
+
+fn unhex(a: Allocator, s: []const u8) ![]u8 {
+    return std.fmt.hexToBytes(try a.alloc(u8, s.len / 2), s);
 }
 
 const Payload = struct { name: []const u8, message: Message, bytes: []const u8 };
@@ -275,8 +271,7 @@ fn payloads(a: Allocator) ![]const Payload {
     for (out, list) |*to, v| {
         const name = v.object.get("name").?.string;
         errdefer std.debug.print("in {s}\n", .{name});
-        const hex = v.object.get("payload").?.string;
-        to.* = .{ .name = name, .message = try toMessage(a, v.object.get("message").?), .bytes = try std.fmt.hexToBytes(try a.alloc(u8, hex.len / 2), hex) };
+        to.* = .{ .name = name, .message = try toMessage(a, v.object.get("message").?), .bytes = try unhex(a, v.object.get("payload").?.string) };
     }
     return out;
 }
@@ -391,24 +386,6 @@ test "what a newer version sends is passed on" {
     const again = try decoder.decode(a, .tree, try encoder.encode(a, m));
     try t.expectEqual(.text, again.tree.root.props.cursor);
     try t.expectEqual(3, again.tree.root.props.unknown_props.?.len);
-}
-
-test "a value that must be known is an error if it is not" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // A column of type 99.
-    var w: Writer = .init(a);
-    try w.fieldFixed(1, &.{ 5, 0, 0, 0 });
-    try w.beginList(2, .varint);
-    try w.beginItem(.varint);
-    try w.fieldFixed(1, &.{ 0, 0, 0, 0 });
-    try w.fieldBlob(2, .varint, "x");
-    try w.fieldFixed(3, &.{99});
-    try w.endItem();
-    try w.endList();
-    var decoder: Decoder = .{};
-    try t.expectError(error.Missing, decoder.decode(a, .schema, w.list.items));
 }
 
 test "looks are sent once, and after a failure only with a new tree" {

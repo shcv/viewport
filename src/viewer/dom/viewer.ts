@@ -26,7 +26,8 @@ import {
   countNodes,
   treeDepth,
   walkTree,
-  toRowArray,
+  applyData,
+  applySchema,
 } from '../../core/tree.js';
 import { textProjection } from '../../core/text-projection.js';
 import { textOf } from '../../core/text-runs.js';
@@ -85,29 +86,13 @@ export class DomViewer implements ViewerBackend {
         break;
       }
 
-      case MessageType.SCHEMA: {
-        const prev = this.tree.schemaVersions.get(msg.slot);
-        if (prev !== undefined && version > 0n && prev > version) break;
-        this.tree.schemas.set(msg.slot, msg.columns);
-        this.tree.schemaVersions.set(msg.slot, version);
+      case MessageType.SCHEMA:
+        applySchema(this.tree, msg, version);
         break;
-      }
 
-      case MessageType.DATA: {
-        const schemaSlot = msg.schema ?? 0;
-        const prev = this.tree.dataVersions.get(schemaSlot);
-        if (prev !== undefined && version > 0n && prev > version) break;
-        if (!this.tree.dataRows.has(schemaSlot)) {
-          this.tree.dataRows.set(schemaSlot, []);
-        }
-        const rowArray = toRowArray(msg.row, schemaSlot, this.tree);
-        if (rowArray) {
-          this.tree.dataRows.get(schemaSlot)!.push(rowArray);
-        }
-        this.tree.dataVersions.set(schemaSlot, version);
-        this._metrics.dataRowCount++;
+      case MessageType.DATA:
+        this._metrics.dataRowCount += applyData(this.tree, msg, version);
         break;
-      }
 
       case MessageType.ENV:
         this.env = msg.env;

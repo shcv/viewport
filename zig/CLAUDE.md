@@ -567,8 +567,8 @@ Payloads are messages in Isoform's tagged form, described by `../specs/schema/vi
   long as the viewer lives.
 - **`WireMessage`** has every message; `types.ProtocolMessage` has those a viewer takes. `asProtocolMessage` and
   `fromProtocolMessage` convert.
-- **Values.** `CellValue` holds numbers, text, booleans, expressions and compound values; `DataValue` only simple ones.
-  Other shapes are `error.UnsupportedValue`. `DataMessage.row_keys` names the values of a row sent as a map.
+- **Values.** `CellValue` holds numbers, text, booleans, expressions and compound values.
+  Other shapes are `error.UnsupportedValue`. Rows are not values but records of an Isoform schema (`core/data.zig`).
 - **Unknown properties** of elements go to `NodeProps.unknown_props` as whole records and are written back in their
   place. In other messages they are ignored.
 - **Damaged input** gives errors. A test feeds 50,000 damaged messages to the decoder.
@@ -584,7 +584,8 @@ from-scratch implementation of what that model is supposed to do, with every
 one of those bugs deliberately not reproduced.
 
 **API surface**: `setTree(root)`, `patch(ops)`, `defineSlot(slot, value)`,
-`defineSchema(slot, columns)`, `emitData(schema_slot, row)`,
+`defineSchema(slot, fields, sort)`, `useSchema(slot, artifact)`,
+`emitData(slot, row)`, `emitRecord(slot, bytes)`,
 `subscribe(subs)`, `unsubscribe(slots)` accumulate into pending state.
 `flush(allocator) ![]ProtocolMessage` builds messages from pending state.
 `commit() !void` advances published state from pending, bumps `seq`, and
@@ -606,7 +607,7 @@ error path.
 
 **Ownership / deep-copy**: pending and published state each own an arena
 allocator (`std.heap.ArenaAllocator`). Every `VNode`/`PatchOp`/`SlotValue`/
-`SchemaColumn`/`CellSubscription`/data row handed to `SourceState` is
+`CellSubscription`/schema/row handed to `SourceState` is
 deep-copied into the relevant arena before being stored, so the caller's
 original values can be freed or mutated immediately after the call returns,
 and later app-side mutation of what was passed in can never retroactively
@@ -646,15 +647,9 @@ encoding, but this is the single coherent counter the TS reference was
 missing (it has three unrelated seq-like counters and never actually wires
 `published.seq` onto anything sent).
 
-**Data rows and schema redefinition**: `emitData()` stamps each pending row
-with a *snapshot* of whatever schema (pending, else published) is in effect
-for its `schema_slot` at the moment `emitData()` is called — not resolved
-lazily against the schema map at flush time. This stops a same-window
-`defineSchema()` call from retroactively changing how already-queued rows
-should be interpreted (see the dedicated test: two rows emitted between two
-different `defineSchema` calls for the same slot each keep their own schema
-snapshot, even though only the final schema is what actually gets sent as
-the SCHEMA message).
+**Data rows and schema redefinition**: `emitData()` encodes the row at once, by
+the schema of that moment. A new schema starts the slot again without rows,
+here and in the viewer, so no row is ever read by another schema than its own.
 
 **Time model**: no timers, matching the rest of this Zig port — `flush()`/
 `commit()` are called explicitly by the caller whenever it decides to
@@ -674,7 +669,7 @@ helpers) is the caller's job, not `SourceState`'s.
   transport send, with no error path — fixed by the explicit flush/commit/
   discard two-step above.
 - Redefining a schema in the same pending window corrupting earlier-emitted
-  DATA rows — fixed by the per-row schema snapshot above.
+  DATA rows — fixed: rows are encoded when they are added.
 - Three unrelated seq counters, with `published.seq` never reaching the
   wire — fixed by the single `seq` field described above.
 - Pending/published holding app objects by reference (so a later app

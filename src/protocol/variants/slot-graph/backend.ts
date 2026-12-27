@@ -106,11 +106,11 @@ export class SlotGraphBackend implements ProtocolBackend {
       }
 
       case MessageType.SCHEMA:
-        return [{ op: 'set', slot: msg.slot, value: { kind: 'schema', columns: msg.columns } }];
+        return [{ op: 'set', slot: msg.slot, value: { kind: 'schema', schema: msg.schema } }];
 
       case MessageType.DATA:
         // Data rows don't have a natural slot; use a synthetic slot
-        return [{ op: 'set', slot: -1, value: { kind: 'data', schema: msg.schema, row: msg.row } }];
+        return [{ op: 'set', slot: -1, value: { kind: 'data', schema: msg.schema, records: msg.records } }];
 
       case MessageType.INPUT:
         return [{ op: 'set', slot: -2, value: { kind: 'input', event: msg.event } }];
@@ -183,7 +183,7 @@ export class SlotGraphBackend implements ProtocolBackend {
     const specialOp = ops.find((o) => o.slot < 0);
     if (specialOp?.slot === -1) {
       const v = specialOp.value as any;
-      return { type: MessageType.DATA, schema: v.schema, row: v.row };
+      return { type: MessageType.DATA, schema: v.schema, records: v.records };
     }
     if (specialOp?.slot === -2) {
       const v = specialOp.value as any;
@@ -236,7 +236,7 @@ export class SlotGraphBackend implements ProtocolBackend {
       const slot = ops[0].slot;
       const value = ops[0].value as any;
       if (value?.kind === 'schema') {
-        return { type: MessageType.SCHEMA, slot, columns: value.columns };
+        return { type: MessageType.SCHEMA, slot, schema: value.schema };
       }
       if (slot < NODE_SLOT_OFFSET) {
         return { type: MessageType.DEFINE, slot, value };

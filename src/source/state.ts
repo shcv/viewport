@@ -29,9 +29,9 @@ import type {
   VNode,
   PatchOp,
   SlotValue,
-  SchemaColumn,
   Subscription,
 } from '../core/types.js';
+import { dataSchema, encodeRow, type DataField, type DataSchema, type Row } from '../core/data.js';
 import { MessageType } from '../core/types.js';
 
 /** A snapshot of what has been published (sent to the viewer). */
@@ -41,7 +41,7 @@ export interface PublishedSnapshot {
   /** Current slot values. */
   slots: Map<number, SlotValue>;
   /** Current schema definitions. */
-  schemas: Map<number, SchemaColumn[]>;
+  schemas: Map<number, DataSchema>;
   /** Sequence number of the last flush. */
   seq: bigint;
 }
@@ -55,9 +55,10 @@ interface PendingOps {
   /** Pending slot definitions, keyed by slot ID (last-write-wins). */
   slots: Map<number, SlotValue>;
   /** Pending schema definitions, keyed by slot ID (last-write-wins). */
-  schemas: Map<number, SchemaColumn[]>;
+  schemas: Map<number, DataSchema>;
   /** Pending data rows (not coalesced — order matters). */
-  dataRows: Array<{ schemaSlot: number; row: unknown[] | Record<string, unknown> }>;
+  /** The records of each slot, in the order that slots first had one. */
+  records: Map<number, Uint8Array[]>;
   /** Pending cell subscriptions (last-write-wins per slot). */
   subscriptions: Map<number, Subscription>;
   /** Pending unsubscribes. */
@@ -72,7 +73,7 @@ function createPending(): PendingOps {
     patches: [],
     slots: new Map(),
     schemas: new Map(),
-    dataRows: [],
+    records: new Map(),
     subscriptions: new Map(),
     unsubscribes: new Set(),
     dirty: false,
@@ -147,15 +148,21 @@ export class SourceState {
     this.pending.dirty = true;
   }
 
-  /** Define a schema (last-write-wins for same slot ID). */
-  defineSchema(slot: number, columns: SchemaColumn[]): void {
-    this.pending.schemas.set(slot, columns);
+  /** Say what the rows of a slot are like. It starts again without rows. */
+  defineSchema(slot: number, schema: DataSchema | readonly DataField[]): void {
+    this.pending.schemas.set(slot, 'artifact' in schema ? schema : dataSchema(schema));
+    this.pending.records.delete(slot);
     this.pending.dirty = true;
   }
 
-  /** Emit a data row. Data rows are not coalesced (order matters). */
-  emitData(schemaSlot: number, row: unknown[] | Record<string, unknown>): void {
-    this.pending.dataRows.push({ schemaSlot, row });
+  /** Add a row. It is encoded now, by the schema of now. */
+  emitData(slot: number, row: Row | Uint8Array): void {
+    const schema = this.pending.schemas.get(slot) ?? this.published.schemas.get(slot);
+    if (!schema) throw new Error(`no schema in slot ${slot}`);
+    const record = row instanceof Uint8Array ? row : encodeRow(schema, row);
+    const all = this.pending.records.get(slot);
+    if (all) all.push(record);
+    else this.pending.records.set(slot, [record]);
     this.pending.dirty = true;
   }
 
@@ -196,9 +203,9 @@ export class SourceState {
     }
 
     // Schema definitions
-    for (const [slot, columns] of this.pending.schemas) {
-      messages.push({ type: MessageType.SCHEMA, slot, columns });
-      this.published.schemas.set(slot, columns);
+    for (const [slot, schema] of this.pending.schemas) {
+      messages.push({ type: MessageType.SCHEMA, slot, schema: schema.artifact });
+      this.published.schemas.set(slot, schema);
     }
 
     // Subscriptions (before tree: input on the first frame must not race
@@ -222,9 +229,9 @@ export class SourceState {
       messages.push({ type: MessageType.PATCH, ops: this.pending.patches });
     }
 
-    // Data rows (in order)
-    for (const { schemaSlot, row } of this.pending.dataRows) {
-      messages.push({ type: MessageType.DATA, schema: schemaSlot, row });
+    // The rows of each slot go together
+    for (const [schema, records] of this.pending.records) {
+      messages.push({ type: MessageType.DATA, schema, records });
     }
 
     // Reset pending

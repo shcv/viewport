@@ -21,7 +21,6 @@ const RawField = @import("expr.zig").RawField;
 const clone = @import("props.zig").clone;
 const Allocator = std.mem.Allocator;
 const NodeProps = types.NodeProps;
-const DataValue = types.DataValue;
 const Reader = reader.TaggedReader;
 const Writer = writer.TaggedWriter;
 
@@ -107,6 +106,8 @@ const Entry = struct {
     omit: bool = false,
     /// How a list gives the size of each item.
     prefix: writer.ListItemPrefix = .varint,
+    /// Bytes, or a list of them, that need not be text.
+    bytes: bool = false,
     /// What the schema calls it, if not by the property's name.
     name: ?[]const u8 = null,
 };
@@ -286,20 +287,12 @@ fn fieldsOf(comptime T: type) []const Entry {
             .{ .id = 7, .prop = "y" },
         },
         types.DataMessage => &[_]Entry{
-            .{ .id = 1, .prop = "schema_ref", .name = "schema" },
-            .{ .id = 2, .prop = "row", .omit = true },
-            .{ .id = 3, .prop = "row_keys", .name = "names" },
+            .{ .id = 1, .prop = "schema", .req = true },
+            .{ .id = 2, .prop = "records", .omit = true, .bytes = true },
         },
         types.SchemaMessage => &[_]Entry{
             .{ .id = 1, .prop = "slot", .req = true },
-            .{ .id = 2, .prop = "columns", .omit = true },
-        },
-        types.SchemaColumn => &[_]Entry{
-            .{ .id = 1, .prop = "id", .req = true },
-            .{ .id = 2, .prop = "name", .req = true },
-            .{ .id = 3, .prop = "col_type", .req = true, .name = "type" },
-            .{ .id = 4, .prop = "unit" },
-            .{ .id = 5, .prop = "format" },
+            .{ .id = 2, .prop = "schema", .req = true, .bytes = true },
         },
         types.EnvInfo => &[_]Entry{
             .{ .id = 1, .prop = "viewport_version", .req = true },
@@ -413,7 +406,7 @@ fn put(w: *Writer, comptime e: Entry, v: anytype) EncodeError!void {
 /// Write everything in a message.
 fn content(w: *Writer, value: anytype) EncodeError!void {
     const T = @TypeOf(value);
-    if (T == CellValue or T == DataValue) return putValue(w, value, 1);
+    if (T == CellValue) return putValue(w, value, 1);
     return putFields(w, comptime fieldsOf(T), value, &.{}, 0);
 }
 
@@ -468,16 +461,8 @@ fn putNodeProps(w: *Writer, comptime part: enum { look, own }, p: *const NodePro
 }
 
 /// The message Value: data of any shape.
-fn putValue(w: *Writer, value: anytype, depth: u32) EncodeError!void {
+fn putValue(w: *Writer, value: CellValue, depth: u32) EncodeError!void {
     if (depth > max_value_depth) return error.TooDeep;
-    if (@TypeOf(value) == DataValue) return switch (value) {
-        .null_val => {},
-        .boolean => |b| w.fieldFixed(1, &.{@intFromBool(b)}),
-        .int => |n| putInteger(w, n),
-        .uint => |n| if (std.math.cast(i64, n)) |small| putInteger(w, small) else w.fieldFixed(3, std.mem.asBytes(&std.mem.nativeToLittle(u64, n))),
-        .float => |n| putNumber(w, n),
-        .string => |s| w.fieldBlob(5, .varint, s),
-    };
     switch (value) {
         .boolean => |b| try w.fieldFixed(1, &.{@intFromBool(b)}),
         .number => |n| try putNumber(w, n),
@@ -738,11 +723,11 @@ fn get(comptime T: type, comptime e: Entry, a: Allocator, field: reader.Field) D
             while (it.bytes.len > 0) try out.append(a, try it.next());
         } else {
             var it: Items = .{ .bytes = bytes, .prefix = e.prefix };
-            while (try it.next()) |item| try out.append(a, try read(Item, a, item));
+            while (try it.next()) |item| try out.append(a, if (e.bytes) item else try read(Item, a, item));
         }
         return out.items;
     }
-    return try read(T, a, bytes);
+    return if (e.bytes) bytes else try read(T, a, bytes);
 }
 
 fn utf8(bytes: []const u8) DecodeError![]const u8 {
@@ -800,7 +785,7 @@ fn assign(comptime e: Entry, a: Allocator, out: anytype, field: reader.Field) De
 
 fn read(comptime T: type, a: Allocator, bytes: []const u8) DecodeError!T {
     if (T == []const u8) return utf8(bytes);
-    if (T == CellValue or T == DataValue) return readValue(T, a, bytes, 1);
+    if (T == CellValue) return readValue(a, bytes, 1);
     const entries = comptime fieldsOf(T);
     var out: T = undefined;
     inline for (std.meta.fields(T)) |f| if (f.defaultValue()) |v| {
@@ -823,7 +808,6 @@ fn read(comptime T: type, a: Allocator, bytes: []const u8) DecodeError!T {
     if (seen & needed != needed) return error.Missing;
     // One of the kinds of source.
     if (T == types.SizeRule and seen & 0b111_1000 == 0) return error.Missing;
-    if (T == types.DataMessage) if (out.row_keys) |keys| if (keys.len != out.row.len) return error.WrongForm;
     return out;
 }
 
@@ -846,10 +830,10 @@ fn readNodeProps(a: Allocator, comptime entries: []const Entry, bit: u32, bytes:
     }
 }
 
-fn readValue(comptime T: type, a: Allocator, bytes: []const u8, depth: u32) DecodeError!T {
+fn readValue(a: Allocator, bytes: []const u8, depth: u32) DecodeError!CellValue {
     if (depth > max_value_depth) return error.TooDeep;
     var r = try Reader.init(bytes, budgets);
-    const field = try r.next() orelse return if (T == DataValue) .null_val else error.UnsupportedValue;
+    const field = try r.next() orelse return error.UnsupportedValue;
     if (try r.next() != null) return error.WrongForm;
     const form: reader.WireHint = switch (field.id) {
         1 => .fix1,
@@ -863,29 +847,27 @@ fn readValue(comptime T: type, a: Allocator, bytes: []const u8, depth: u32) Deco
             const n = try varint.decodeLength(field.payload);
             if (n.len != field.payload.len) return error.WrongForm;
             const int: i64 = @bitCast(varint.zigzagDecode(n.value, 8));
-            if (T == CellValue) return .{ .number = @floatFromInt(int) };
-            return if (int >= 0) .{ .uint = @intCast(int) } else .{ .int = int };
+            return .{ .number = @floatFromInt(int) };
         },
         3 => {
             const n = std.mem.readInt(u64, field.payload[0..8], .little);
-            return if (T == CellValue) .{ .number = @floatFromInt(n) } else .{ .uint = n };
+            return .{ .number = @floatFromInt(n) };
         },
         4 => {
             const n: f64 = @bitCast(std.mem.readInt(u64, field.payload[0..8], .little));
             if (@floor(n) == n and @abs(n) < 1 << 53) return error.WrongForm;
-            return if (T == CellValue) .{ .number = n } else .{ .float = n };
+            return .{ .number = n };
         },
         5 => return .{ .string = try utf8(field.payload) },
         else => {},
     }
-    if (T == DataValue) return error.UnsupportedValue;
     if (field.id == 6) {
         // An expression: its name, then the arguments.
         var it: Items = .{ .bytes = field.payload };
-        const op = try readValue(CellValue, a, try it.next() orelse return error.UnsupportedValue, depth + 1);
+        const op = try readValue(a, try it.next() orelse return error.UnsupportedValue, depth + 1);
         if (op != .string) return error.UnsupportedValue;
         var args: std.ArrayList(CellValue) = .empty;
-        while (try it.next()) |item| try args.append(a, try readValue(CellValue, a, item, depth + 1));
+        while (try it.next()) |item| try args.append(a, try readValue(a, item, depth + 1));
         return .{ .expr = .{ .op = op.string, .args = args.items } };
     }
     if (field.id != 7) return error.UnsupportedValue;
@@ -921,7 +903,7 @@ fn readValue(comptime T: type, a: Allocator, bytes: []const u8, depth: u32) Deco
 fn readScalar(a: Allocator, bytes: []const u8, depth: u32) DecodeError!union(enum) { number: f64, string: []const u8, boolean: bool, none } {
     var r = try Reader.init(bytes, budgets);
     if (try r.next() == null) return .none;
-    return switch (try readValue(CellValue, a, bytes, depth)) {
+    return switch (try readValue(a, bytes, depth)) {
         .number => |n| .{ .number = n },
         .string => |s| .{ .string = s },
         .boolean => |b| .{ .boolean = b },
@@ -936,7 +918,7 @@ fn readStates(a: Allocator, bytes: []const u8, depth: u32) DecodeError!CellValue
     while (try it.next()) |item| {
         const entry = try readEntry(item);
         if ((try names.getOrPut(a, entry.key)).found_existing) return error.WrongForm;
-        try entries.append(a, .{ .state = entry.key, .value = try readValue(CellValue, a, entry.value, depth + 2) });
+        try entries.append(a, .{ .state = entry.key, .value = try readValue(a, entry.value, depth + 2) });
     }
     return .{ .compound = .{ .entries = entries.items } };
 }

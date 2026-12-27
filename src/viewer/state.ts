@@ -16,7 +16,6 @@ import type {
   RenderTree,
   SessionId,
   SlotValue,
-  SchemaColumn,
   InputEvent,
 } from '../core/types.js';
 import { MessageType } from '../core/types.js';
@@ -24,7 +23,8 @@ import {
   createRenderTree,
   setTreeRoot,
   applyPatches,
-  toRowArray,
+  applyData,
+  applySchema,
 } from '../core/tree.js';
 
 /** Set of changes since last consumeDirty() call. */
@@ -104,30 +104,13 @@ export class ViewerState {
         break;
       }
 
-      case MessageType.SCHEMA: {
-        const prev = this.tree.schemaVersions.get(msg.slot);
-        if (prev !== undefined && version > 0n && prev > version) break;
-        this.tree.schemas.set(msg.slot, msg.columns);
-        this.tree.schemaVersions.set(msg.slot, version);
-        this.dirtySet.schemas.add(msg.slot);
+      case MessageType.SCHEMA:
+        if (applySchema(this.tree, msg, version)) this.dirtySet.schemas.add(msg.slot);
         break;
-      }
 
-      case MessageType.DATA: {
-        const schemaSlot = msg.schema ?? 0;
-        const prev = this.tree.dataVersions.get(schemaSlot);
-        if (prev !== undefined && version > 0n && prev > version) break;
-        if (!this.tree.dataRows.has(schemaSlot)) {
-          this.tree.dataRows.set(schemaSlot, []);
-        }
-        const rowArray = toRowArray(msg.row, schemaSlot, this.tree);
-        if (rowArray) {
-          this.tree.dataRows.get(schemaSlot)!.push(rowArray);
-        }
-        this.tree.dataVersions.set(schemaSlot, version);
-        this.dirtySet.data.add(schemaSlot);
+      case MessageType.DATA:
+        if (applyData(this.tree, msg, version) > 0) this.dirtySet.data.add(msg.schema);
         break;
-      }
 
       case MessageType.INPUT:
         this.dirtySet.inputs.push(msg.event);

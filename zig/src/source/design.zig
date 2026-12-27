@@ -4,7 +4,7 @@
 const std = @import("std");
 const types = @import("../core/types.zig");
 const encoding = @import("../core/encoding.zig");
-const data = @import("data.zig");
+const data = @import("../core/data.zig");
 const Ui = @import("ui.zig").Ui;
 const Reader = @import("../vendor/isoform/reader.zig").TaggedReader;
 const Writer = @import("../vendor/isoform/writer.zig").TaggedWriter;
@@ -219,8 +219,8 @@ fn fill(ui: *Ui, from: *const types.VNode, d: *const Design, all: *const data.Da
         const f = &all.fields[i];
         const v = row[i];
         switch (b.to) {
-            .content => p.content = try data.words(ui.arena, v, f.show),
-            .name => p.name = try data.words(ui.arena, v, f.show),
+            .content => p.content = try data.words(ui.arena, v, f.show, all.zone),
+            .name => p.name = try data.words(ui.arena, v, f.show, all.zone),
             .width, .height => {
                 const n: f64 = switch (v) {
                     .whole => |n| @floatFromInt(n),
@@ -232,7 +232,7 @@ fn fill(ui: *Ui, from: *const types.VNode, d: *const Design, all: *const data.Da
                 if (b.to == .width) p.width = size else p.height = size;
             },
             .color, .background, .icon => {
-                const said = try data.words(ui.arena, v, f.show);
+                const said = try data.words(ui.arena, v, f.show, all.zone);
                 const choice = for (b.choices) |c| {
                     if (std.mem.eql(u8, c.when, said)) break c;
                 } else continue;

@@ -32,20 +32,12 @@
       {"id": 3, "name": "other", "kind": {"type": "message", "message": "Value", "length_encoding": "varint"}, "optional": true, "doc": "A map with a kind. For kinds other than cells."}
     ]},
     {"name": "Data", "unknown_policy": "skip", "fields": [
-      {"id": 1, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": true},
-      {"id": 2, "name": "row", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Value", "size_prefix": 4}}, "element_packing": "varint", "optional": true},
-      {"id": 3, "name": "names", "bind_type": 12, "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "bytes", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "One for each value, if the row has names of its own."}
-    ]},
-    {"name": "Column", "unknown_policy": "skip", "fields": [
-      {"id": 1, "name": "id", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
-      {"id": 2, "name": "name", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": false},
-      {"id": 3, "name": "type", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": false},
-      {"id": 4, "name": "unit", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
-      {"id": 5, "name": "format", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true}
+      {"id": 1, "name": "schema", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false, "doc": "The slot of its schema."},
+      {"id": 2, "name": "records", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "bytes", "size_prefix": 4}}, "element_packing": "varint", "optional": true, "doc": "Rows, each in Isoform's tagged form, as that schema says."}
     ]},
     {"name": "Schema", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
-      {"id": 2, "name": "columns", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Column", "size_prefix": 4}}, "element_packing": "varint", "optional": true}
+      {"id": 2, "name": "schema", "kind": {"type": "bytes", "length_encoding": "varint"}, "optional": false, "doc": "An Isoform schema artifact. Its first message describes a row."}
     ]},
     {"name": "Env", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "viewportVersion", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
@@ -288,7 +280,6 @@
       "Axis": {"width": 1, "signed": false, "open": true, "variants": {"width": 0, "height": 1}},
       "Bound": {"width": 1, "signed": false, "open": true, "variants": {"at-least": 0, "at-most": 1, "equal": 2}},
       "Coalesce": {"width": 1, "signed": false, "open": true, "variants": {"latest": 0, "batch": 1}},
-      "ColumnType": {"width": 1, "signed": false, "open": true, "variants": {"string": 0, "uint64": 1, "int64": 2, "float64": 3, "bool": 4, "timestamp": 5}},
       "Cursor": {"width": 1, "signed": false, "open": true, "variants": {"default": 0, "pointer": 1, "text": 2, "crosshair": 3, "grab": 4, "grabbing": 5, "move": 6, "ew-resize": 7, "ns-resize": 8, "nwse-resize": 9, "nesw-resize": 10, "not-allowed": 11, "wait": 12, "none": 13}},
       "Direction": {"width": 1, "signed": false, "open": true, "variants": {"row": 0, "column": 1}},
       "Easing": {"width": 1, "signed": false, "open": true, "variants": {"out": 0, "in-out": 1, "linear": 2, "spring": 3}},
@@ -325,7 +316,6 @@
     ],
     "fields": [
       {"message": "Collection", "field_id": 10, "enum": "Sort"},
-      {"message": "Column", "field_id": 3, "enum": "ColumnType"},
       {"message": "Effect", "field_id": 2, "enum": "EffectPart"},
       {"message": "Elements", "field_id": 3, "enum": "NodeType"},
       {"message": "Env", "field_id": 2, "enum": "SizeUnit"},

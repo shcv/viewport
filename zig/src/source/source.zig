@@ -16,7 +16,7 @@
 // ── Ownership model ────────────────────────────────────────────────
 //
 // Pending and published state each own an arena allocator. Every VNode /
-// PatchOp / SlotValue / SchemaColumn / CellSubscription handed to this
+// PatchOp / SlotValue / Field / CellSubscription handed to this
 // module by the caller is deep-copied into the relevant arena before being
 // stored — the caller's original data can be freed or mutated immediately
 // after the call returns, and later app-side mutation of what was passed in
@@ -60,14 +60,9 @@
 //   confirms the send succeeded — see the two-step above. (Fixes the TS bug
 //   where flush() commits published state and destroys pending before the
 //   transport sends, with no error path.)
-// - Schema redefinition within one pending window does not corrupt
-//   already-queued DATA rows: each pending data row is stamped with the
-//   `SchemaColumns` slice that was pending for its `schemaSlot` *at the time
-//   emitData() was called* (deep-copied), not resolved lazily against
-//   whatever the schema map holds at flush time. (Fixes the TS bug where
-//   redefining a schema in the same pending window corrupts earlier-emitted
-//   DATA rows — TS resolves rows against a single mutable schema map instead
-//   of a per-row snapshot.)
+// - Rows are encoded when they are added, by the schema of that moment. A new
+//   schema for a slot starts it again without rows, here and in the viewer, so
+//   no row is ever read by another schema than its own.
 // - One coherent seq: a single `u64` on SourceState, incremented exactly
 //   once per successful commit(), and it's what the caller is expected to
 //   stamp on the outgoing frame header's `seq` field (this module doesn't
@@ -90,15 +85,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("../core/types.zig");
+const data = @import("../core/data.zig");
 
 const VNode = types.VNode;
 const NodeProps = types.NodeProps;
 const props_mod = @import("../core/props.zig");
 const PatchOp = types.PatchOp;
 const SlotValue = types.SlotValue;
-const SchemaColumn = types.SchemaColumn;
-const DataRow = types.DataRow;
-const DataValue = types.DataValue;
 const ProtocolMessage = types.ProtocolMessage;
 const CellSubscription = types.CellSubscription;
 
@@ -177,33 +170,6 @@ fn clonePatchOp(arena: Allocator, op: PatchOp) Allocator.Error!PatchOp {
     return out;
 }
 
-fn cloneSchemaColumns(arena: Allocator, cols: []const SchemaColumn) Allocator.Error![]SchemaColumn {
-    const out = try arena.alloc(SchemaColumn, cols.len);
-    for (cols, 0..) |c, i| {
-        out[i] = .{
-            .id = c.id,
-            .name = try cloneString(arena, c.name),
-            .col_type = c.col_type,
-            .unit = try cloneOptString(arena, c.unit),
-            .format = try cloneOptString(arena, c.format),
-        };
-    }
-    return out;
-}
-
-fn cloneDataValue(arena: Allocator, v: DataValue) Allocator.Error!DataValue {
-    return switch (v) {
-        .string => |s| .{ .string = try cloneString(arena, s) },
-        else => v,
-    };
-}
-
-fn cloneDataRow(arena: Allocator, row: []const DataValue) Allocator.Error!DataRow {
-    const out = try arena.alloc(DataValue, row.len);
-    for (row, 0..) |v, i| out[i] = try cloneDataValue(arena, v);
-    return out;
-}
-
 fn cloneCellSubscription(arena: Allocator, sub: CellSubscription) Allocator.Error!CellSubscription {
     return .{
         .slot = sub.slot,
@@ -233,19 +199,6 @@ fn mergeNodeProps(dst: *NodeProps, src: NodeProps) void {
     }
 }
 
-// ── Pending data row: schema-stamped at emit time ──────────────────
-
-const PendingDataRow = struct {
-    schema_slot: u32,
-    /// Snapshot of the schema columns pending for `schema_slot` *at the
-    /// moment emitData() was called*, or null if no schema was pending for
-    /// that slot yet (published schema, if any, applies at send time). This
-    /// is what prevents a later defineSchema() in the same window from
-    /// corrupting earlier rows' interpretation.
-    schema_snapshot: ?[]SchemaColumn,
-    row: DataRow,
-};
-
 // ── Pending / published state ──────────────────────────────────────
 
 // NOTE on hashmap flavor: these use *unmanaged* hashmaps (allocator passed
@@ -264,8 +217,9 @@ const PendingState = struct {
     tree: ?VNode = null,
     patches: std.ArrayList(PatchOp) = .empty,
     slots: std.AutoHashMapUnmanaged(u32, SlotValue) = .empty,
-    schemas: std.AutoHashMapUnmanaged(u32, []SchemaColumn) = .empty,
-    data_rows: std.ArrayList(PendingDataRow) = .empty,
+    schemas: std.AutoHashMapUnmanaged(u32, data.Schema) = .empty,
+    /// The records of each slot, in the order that slots first had one.
+    records: std.AutoArrayHashMapUnmanaged(u32, std.ArrayList([]const u8)) = .empty,
     subscriptions: std.AutoHashMapUnmanaged(u32, CellSubscription) = .empty,
     unsubscribes: std.AutoHashMapUnmanaged(u32, void) = .empty,
     dirty: bool = false,
@@ -283,7 +237,7 @@ const PublishedState = struct {
     arena: std.heap.ArenaAllocator,
     tree: ?VNode = null,
     slots: std.AutoHashMapUnmanaged(u32, SlotValue) = .empty,
-    schemas: std.AutoHashMapUnmanaged(u32, []SchemaColumn) = .empty,
+    schemas: std.AutoHashMapUnmanaged(u32, data.Schema) = .empty,
 
     fn init(backing: Allocator) PublishedState {
         return .{ .arena = std.heap.ArenaAllocator.init(backing) };
@@ -300,7 +254,7 @@ const PublishedState = struct {
 pub const PublishedSnapshot = struct {
     tree: ?VNode,
     slots: *const std.AutoHashMapUnmanaged(u32, SlotValue),
-    schemas: *const std.AutoHashMapUnmanaged(u32, []SchemaColumn),
+    schemas: *const std.AutoHashMapUnmanaged(u32, data.Schema),
     seq: u64,
 };
 
@@ -384,33 +338,38 @@ pub const SourceState = struct {
         self.pending.dirty = true;
     }
 
-    /// Define a schema (last-write-wins for the same slot ID within a
-    /// window). Rows already queued via emitData() before this call keep
-    /// the schema snapshot they were stamped with — see `PendingDataRow`.
-    pub fn defineSchema(self: *SourceState, slot: u32, columns: []const SchemaColumn) Allocator.Error!void {
+    /// Say what the rows of a slot are like. A slot starts again without rows,
+    /// so this is also how to replace them all.
+    pub fn defineSchema(self: *SourceState, slot: u32, fields: []const data.Field, sort: ?data.Sort) !void {
         const arena = self.pending.arena.allocator();
-        const cloned = try cloneSchemaColumns(arena, columns);
-        try self.pending.schemas.put(arena, slot, cloned);
+        return self.useSchema(slot, try data.describe(arena, fields, sort, null));
+    }
+
+    /// The same with an Isoform schema of your own, such as one with messages
+    /// inside.
+    pub fn useSchema(self: *SourceState, slot: u32, schema: []const u8) !void {
+        const arena = self.pending.arena.allocator();
+        try self.pending.schemas.put(arena, slot, try .open(arena, schema));
+        _ = self.pending.records.orderedRemove(slot);
         self.pending.dirty = true;
     }
 
-    /// Emit a data row, stamped with whichever schema (pending, else
-    /// published) is in effect for `schema_slot` right now. Rows are never
-    /// coalesced — order matters and every row is kept.
-    pub fn emitData(self: *SourceState, schema_slot: u32, row: []const DataValue) Allocator.Error!void {
+    /// Add a row, with a value for each field.
+    pub fn emitData(self: *SourceState, slot: u32, row: []const data.Value) !void {
+        const schema = self.pending.schemas.getPtr(slot) orelse self.published.schemas.getPtr(slot) orelse return error.NoSchema;
+        return self.keep(slot, try schema.record(self.pending.arena.allocator(), row));
+    }
+
+    /// Add a record that is in Isoform's tagged form already.
+    pub fn emitRecord(self: *SourceState, slot: u32, record: []const u8) !void {
+        return self.keep(slot, try self.pending.arena.allocator().dupe(u8, record));
+    }
+
+    fn keep(self: *SourceState, slot: u32, record: []const u8) !void {
         const arena = self.pending.arena.allocator();
-        const snapshot: ?[]SchemaColumn = blk: {
-            if (self.pending.schemas.get(schema_slot)) |cols| break :blk cols;
-            if (self.published.schemas.get(schema_slot)) |cols| {
-                break :blk try cloneSchemaColumns(arena, cols);
-            }
-            break :blk null;
-        };
-        try self.pending.data_rows.append(arena, .{
-            .schema_slot = schema_slot,
-            .schema_snapshot = snapshot,
-            .row = try cloneDataRow(arena, row),
-        });
+        const to = try self.pending.records.getOrPut(arena, slot);
+        if (!to.found_existing) to.value_ptr.* = .empty;
+        try to.value_ptr.append(arena, record);
         self.pending.dirty = true;
     }
 
@@ -465,7 +424,7 @@ pub const SourceState = struct {
         // Schema definitions.
         var schema_iter = self.pending.schemas.iterator();
         while (schema_iter.next()) |entry| {
-            try messages.append(allocator, .{ .schema = .{ .slot = entry.key_ptr.*, .columns = entry.value_ptr.* } });
+            try messages.append(allocator, .{ .schema = .{ .slot = entry.key_ptr.*, .schema = entry.value_ptr.artifact } });
         }
 
         // Subscriptions (before tree: input on the first frame must not
@@ -497,13 +456,9 @@ pub const SourceState = struct {
             try messages.append(allocator, .{ .patch = .{ .ops = self.pending.patches.items } });
         }
 
-        // Data rows, in order. schema_ref prefers the row's own snapshot;
-        // DataMessage.schema_ref is the slot id the row was stamped
-        // against (the snapshot itself isn't part of the wire message
-        // shape — it exists only to keep flush() deterministic across
-        // same-window schema redefinitions).
-        for (self.pending.data_rows.items) |pdr| {
-            try messages.append(allocator, .{ .data = .{ .schema_ref = pdr.schema_slot, .row = pdr.row } });
+        // The rows of each slot go together.
+        for (self.pending.records.keys(), self.pending.records.values()) |slot, records| {
+            try messages.append(allocator, .{ .data = .{ .schema = slot, .records = records.items } });
         }
 
         return try messages.toOwnedSlice(allocator);
@@ -514,7 +469,7 @@ pub const SourceState = struct {
     /// window. Safe to call even if flush() returned an empty slice (it's
     /// a no-op in that case, since pending.dirty would already be false —
     /// but calling it unconditionally after a successful send is fine).
-    pub fn commit(self: *SourceState) Allocator.Error!void {
+    pub fn commit(self: *SourceState) !void {
         if (!self.pending.dirty) return;
 
         const parena = self.published.arena.allocator();
@@ -529,7 +484,7 @@ pub const SourceState = struct {
         }
         var schema_iter = self.pending.schemas.iterator();
         while (schema_iter.next()) |entry| {
-            const cloned = try cloneSchemaColumns(parena, entry.value_ptr.*);
+            const cloned: data.Schema = try .open(parena, entry.value_ptr.artifact);
             try self.published.schemas.put(parena, entry.key_ptr.*, cloned);
         }
 
@@ -801,60 +756,40 @@ test "SourceState: defineSlot last-write-wins within a window" {
     try testing.expectEqualStrings("b", messages[0].define.value.other.kind_name);
 }
 
-test "SourceState: schema redefinition in the same window does not corrupt earlier DATA rows" {
+test "SourceState: a new schema starts without rows" {
     var state = SourceState.init(testing.allocator);
     defer state.deinit();
+    try testing.expectError(error.NoSchema, state.emitData(7, &.{.{ .text = "x" }}));
+    try state.defineSchema(7, &.{.{ .name = "v1" }}, null);
+    try state.emitData(7, &.{.{ .text = "under v1" }});
+    try testing.expectError(error.WrongRow, state.emitData(7, &.{.{ .whole = 1 }}));
+    try state.defineSchema(7, &.{.{ .name = "v2", .kind = .whole }}, null);
+    try state.emitData(7, &.{.{ .whole = 42 }});
+    try state.emitData(7, &.{.{ .whole = 43 }});
 
-    const cols_v1 = [_]SchemaColumn{.{ .id = 1, .name = "v1", .col_type = .string }};
-    try state.defineSchema(7, &cols_v1);
-    try state.emitData(7, &.{.{ .string = "row-under-v1" }});
-
-    const cols_v2 = [_]SchemaColumn{.{ .id = 1, .name = "v2", .col_type = .uint64 }};
-    try state.defineSchema(7, &cols_v2);
-    try state.emitData(7, &.{.{ .uint = 42 }});
-
+    // All rows in one message, and a viewer has them.
+    var tree: types.RenderTree = .init(testing.allocator);
+    defer tree.deinit();
     const messages = try state.flush(testing.allocator);
     defer testing.allocator.free(messages);
-
-    // Find the schema message and the two data messages.
-    var schema_msg: ?ProtocolMessage = null;
-    var data_msgs = std.ArrayList(ProtocolMessage).empty;
-    defer data_msgs.deinit(testing.allocator);
-    for (messages) |m| {
-        switch (m) {
-            .schema => schema_msg = m,
-            .data => try data_msgs.append(testing.allocator, m),
-            else => {},
-        }
-    }
-
-    // Only the latest schema (v2) is what's actually sent as a SCHEMA
-    // message (last-write-wins for the DEFINE itself) ...
-    try testing.expectEqualStrings("v2", schema_msg.?.schema.columns[0].name);
-
-    // ... but each row's own pending snapshot is what matters for
-    // correctness, and it must reflect what was pending *when emitted*.
-    try testing.expectEqual(@as(usize, 2), data_msgs.items.len);
-    const pending_rows = state.pending.data_rows.items;
-    try testing.expectEqualStrings("v1", pending_rows[0].schema_snapshot.?[0].name);
-    try testing.expectEqualStrings("v2", pending_rows[1].schema_snapshot.?[0].name);
-}
-
-test "SourceState: data rows are never coalesced and preserve order" {
-    var state = SourceState.init(testing.allocator);
-    defer state.deinit();
-
-    try state.emitData(1, &.{.{ .int = 1 }});
-    try state.emitData(1, &.{.{ .int = 2 }});
-    try state.emitData(1, &.{.{ .int = 3 }});
-
-    const messages = try state.flush(testing.allocator);
-    defer testing.allocator.free(messages);
-
-    try testing.expectEqual(@as(usize, 3), messages.len);
-    try testing.expectEqual(@as(i64, 1), messages[0].data.row[0].int);
-    try testing.expectEqual(@as(i64, 2), messages[1].data.row[0].int);
-    try testing.expectEqual(@as(i64, 3), messages[2].data.row[0].int);
+    try testing.expectEqual(@as(usize, 2), messages.len);
+    try tree.applySchema(messages[0].schema);
+    try testing.expectEqual(2, try tree.applyData(messages[1].data));
+    try state.commit();
+    // Also by a schema that was sent before.
+    try state.emitData(7, &.{.{ .whole = 44 }});
+    const later = try state.flush(testing.allocator);
+    defer testing.allocator.free(later);
+    try testing.expectEqual(@as(usize, 1), later.len);
+    _ = try tree.applyData(later[0].data);
+    const table = tree.tables.get(7).?;
+    try testing.expectEqualStrings("v2", table.schema.fields[0].name);
+    for (table.rows.items, 42..) |row, n| try testing.expectEqual(@as(i64, @intCast(n)), row[0].whole);
+    // What cannot be read changes nothing.
+    try testing.expect(if (tree.applyData(.{ .schema = 7, .records = &.{ later[0].data.records[0], "bad" } })) |_| false else |_| true);
+    try testing.expect(if (tree.applySchema(.{ .slot = 7, .schema = "bad" })) |_| false else |_| true);
+    try testing.expectError(error.NoSchema, tree.applyData(.{ .schema = 8, .records = &.{} }));
+    try testing.expectEqual(3, tree.tables.get(7).?.rows.items.len);
 }
 
 test "SourceState: subscribe/unsubscribe last-write-wins and clear each other" {
@@ -936,12 +871,11 @@ test "SourceState: full mutation surface flushes in the documented message order
     defer state.deinit();
 
     try state.defineSlot(300, .{ .other = .{ .kind_name = "x" } });
-    const cols = [_]SchemaColumn{.{ .id = 1, .name = "c", .col_type = .string }};
-    try state.defineSchema(9, &cols);
+    try state.defineSchema(9, &.{.{ .name = "c" }}, null);
     try state.subscribe(&.{.{ .slot = 128 }});
     try state.setTree(makeTextNode(1, "root"));
     try state.patch(&.{.{ .target = 1, .set = .{ .content = "patched" } }});
-    try state.emitData(9, &.{.{ .string = "row" }});
+    try state.emitData(9, &.{.{ .text = "row" }});
 
     const messages = try state.flush(testing.allocator);
     defer testing.allocator.free(messages);

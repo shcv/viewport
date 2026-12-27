@@ -15,7 +15,7 @@
 //! another terminal that was started from this one, inherits the variable but
 //! has another terminal. Over SSH, where it is not set, the program asks.
 const std = @import("std");
-const data = @import("data.zig");
+const data = @import("../core/data.zig");
 const Allocator = std.mem.Allocator;
 
 pub const START = "\x1b_vp;";

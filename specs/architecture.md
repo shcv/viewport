@@ -403,7 +403,7 @@ the program clears or overwrites stops being part of a result, and a program can
 - Full-screen programs cannot show results. They get the text for when it fails.
 
 Not done: diffs, results that change while a command runs, a compact form for agents, times in the local time zone (they are in
-UTC), and replacing the protocol's own `SCHEMA` message with Isoform schemas, which should follow once this has proved itself.
+UTC).
 
 ---
 
