@@ -1,0 +1,11 @@
+# Read by zsh in place of the user's own file, which follows. See shell.zig.
+if [[ -n ${VP_ZDOTDIR+x} ]]; then
+    export ZDOTDIR=$VP_ZDOTDIR
+    unset VP_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+typeset -g _vp_shell=${${(%):-%x}:A:h}
+[[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && builtin source ${ZDOTDIR:-$HOME}/.zshenv
+[[ -o interactive ]] && builtin source $_vp_shell/marks.zsh
+unset _vp_shell

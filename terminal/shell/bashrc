@@ -1,0 +1,14 @@
+# Read by bash in place of the user's own file, which comes first.
+[ -r ~/.bashrc ] && . ~/.bashrc
+# Tells the terminal where prompts, commands and output begin (OSC 133).
+_vp_ended() { local s=$?; builtin printf '\e]133;D;%s\a' "$s"; return "$s"; }
+_vp_marks() {
+    local s=$?
+    case $PS1 in
+        *'133;A'*) ;;
+        *) PS1='\[\e]133;A\a\]'$PS1'\[\e]133;B\a\]' ;;
+    esac
+    return "$s"
+}
+PROMPT_COMMAND=(_vp_ended "${PROMPT_COMMAND[@]}" _vp_marks)
+PS0=$PS0'\e]133;C\a'

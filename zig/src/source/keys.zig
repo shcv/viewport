@@ -19,6 +19,8 @@ pub const Main = enum { control, command };
 pub const Press = struct {
     key: []const u8,
     modifiers: u32 = 0,
+    /// What the key types without any modifiers, if the viewer knows.
+    plain: u21 = 0,
 };
 
 /// The most keys in a row.
@@ -140,6 +142,8 @@ pub fn compare(keys: []const u8, pressed: []const Press, main: Main) ?enum { no,
 
 fn matches(want: Press, got: Press) bool {
     const a = plain(want.key);
+    // "ctrl+shift+[" is the key with "[" on it, whatever Shift makes of it.
+    if (a.len == 1 and want.modifiers & Modifiers.shift != 0 and got.plain == std.ascii.toLower(a[0])) return want.modifiers & WATCHED == got.modifiers & WATCHED;
     if (!std.ascii.eqlIgnoreCase(a, plain(got.key))) return false;
     // Shift is how some keyboards make "?" at all.
     const sign = a.len == 1 and !std.ascii.isAlphanumeric(a[0]);
@@ -251,6 +255,16 @@ test "keys as written, pressed and shown" {
     try t.expectEqualStrings("Shift+Cmd+Z", try label(a, "mod+shift+z", .command));
     try t.expectEqualStrings("Ctrl++", try label(a, "mod++", .control));
     try t.expectEqualStrings("Ctrl+X S", try label(a, "ctrl+x s", .control));
+}
+
+test "keys that Shift turns into another sign" {
+    const t = std.testing;
+    const both = Modifiers.control | Modifiers.shift;
+    const press: Press = .{ .key = "{", .modifiers = both, .plain = '[' };
+    try t.expectEqual(.same, compare("ctrl+shift+[", &.{press}, .control).?);
+    try t.expectEqual(.same, compare("ctrl+{", &.{press}, .control).?);
+    try t.expectEqual(.no, compare("ctrl+[", &.{press}, .control).?);
+    try t.expectEqual(.same, compare("ctrl+shift+2", &.{.{ .key = "\"", .modifiers = both, .plain = '2' }}, .control).?);
 }
 
 test "layers of a keymap" {

@@ -82,6 +82,10 @@ int32_t vp_web_open(const VpTextTable *text, VpClient *out);
  * Release its result only through vp_free. vp_free(NULL) does nothing. */
 void *vp_alloc(size_t bytes);
 void vp_free(void *memory);
+/* The pixels of a PNG as vp_picture takes them, 4 * width * height bytes, or
+ * NULL if it is broken or has more than 64 million of them. Release them with
+ * vp_free. */
+uint8_t *vp_decode_png(const uint8_t *data, size_t len, uint32_t *width, uint32_t *height);
 
 #ifdef __cplusplus
 }

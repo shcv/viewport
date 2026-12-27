@@ -2,6 +2,7 @@
 //! renderer and content. The adapter owns platform input, IME positioning,
 //! clipboard and the accessibility tree. An idle window does not poll.
 mod access;
+mod system;
 mod contacts;
 mod files;
 use super::Event;
@@ -200,6 +201,8 @@ struct Surface<A> {
     wake: Option<Instant>,
     hold: Option<Instant>,
     ime: bool,
+    /// Where the input method was told that the caret is.
+    ime_at: Option<[f32; 4]>,
     scale: f64,
     proxy: EventLoopProxy<Message>,
     /// The last request that was done.
@@ -241,9 +244,11 @@ impl<A: Application> Surface<A> {
         });
         if ui.caret.is_some() != self.ime {
             self.ime = ui.caret.is_some();
+            self.ime_at = None;
             window.set_ime_allowed(self.ime);
         }
-        if let Some(c) = ui.caret {
+        if let Some(c) = ui.caret && self.ime_at != Some([c.x, c.y, c.width, c.height]) {
+            self.ime_at = Some([c.x, c.y, c.width, c.height]);
             window.set_ime_cursor_area(Point::new(c.x, c.y), LogicalSize::new(c.width.max(1.), c.height));
         }
         if !self.ime || ui.composing || !self.focused {
@@ -267,6 +272,26 @@ impl<A: Application> Surface<A> {
                 }
                 files::What::Paste => {
                     if let Some(Ok(text)) = self.clipboard.as_mut().map(|c| c.get_text()) { let _ = self.proxy.send_event(Message::Paste(text)); }
+                    continue;
+                }
+                files::What::Select => {
+                    if let (Some(to), Ok(text)) = (self.clipboard.as_mut(), std::str::from_utf8(data)) { system::select(to, text); }
+                    continue;
+                }
+                files::What::Selected => {
+                    if let Some(text) = self.clipboard.as_mut().and_then(system::selected) { let _ = self.proxy.send_event(Message::Paste(text)); }
+                    continue;
+                }
+                files::What::Link => { if let Ok(to) = std::str::from_utf8(data) { system::open(to); } continue; }
+                files::What::Notify => { if let Ok(text) = std::str::from_utf8(data) { system::notify(&request.title, text); } continue; }
+                files::What::Title => { if let Ok(text) = std::str::from_utf8(data) { self.window.set_title(text); } continue; }
+                files::What::Attention => {
+                    if !self.focused { self.window.request_user_attention(Some(winit::window::UserAttentionType::Informational)); }
+                    continue;
+                }
+                files::What::Fullscreen => {
+                    let to = self.window.fullscreen().is_none().then_some(winit::window::Fullscreen::Borderless(None));
+                    self.window.set_fullscreen(to);
                     continue;
                 }
                 files::What::Open | files::What::Save => {}
@@ -419,6 +444,7 @@ impl<A: Application> Surface<A> {
             Resized(_) | ScaleFactorChanged { .. } => self.resized()?,
             Focused(focused) => {
                 self.focused = focused;
+                if focused { self.send(Event::new("active"))?; }
                 if !focused {
                     self.modifiers = 0;
                     self.touch = contacts::Contacts::default();
@@ -440,8 +466,10 @@ impl<A: Application> Surface<A> {
             MouseInput { button: MouseButton::Left, state, .. } if self.touch.empty() => {
                 self.pointer(if state.is_pressed() { "down" } else { "up" }, self.mouse, false)?;
             }
-            MouseInput { button: MouseButton::Right, state: ElementState::Pressed, .. } if self.touch.empty() => {
-                self.send(Event { x: self.mouse.x, y: self.mouse.y, modifiers: self.modifiers, ..Event::new("menu") })?;
+            MouseInput { button: b @ (MouseButton::Middle | MouseButton::Right), state, .. } if self.touch.empty() => {
+                let a = if b == MouseButton::Middle { 2 } else { 3 };
+                let event = Event { x: self.mouse.x, y: self.mouse.y, modifiers: self.modifiers, a, b: u32::from(state.is_pressed()), ..Event::new("button") };
+                if !self.send(event)? && b == MouseButton::Right && state.is_pressed() { self.send(Event { x: self.mouse.x, y: self.mouse.y, modifiers: self.modifiers, ..Event::new("menu") })?; }
             }
             MouseWheel { delta, .. } => {
                 let (x, y) = match delta {
@@ -487,6 +515,8 @@ impl<A: Application> Surface<A> {
                     | u32::from(m.alt_key()) * ALT | u32::from(m.super_key()) * META;
             }
             KeyboardInput { event, is_synthetic: false, .. } => self.key(event)?,
+            // Said each time the caret moves. An answer to that would go in circles.
+            Ime(winit::event::Ime::Preedit(text, _)) if text.is_empty() && !self.state.ui.composing => {}
             Ime(winit::event::Ime::Preedit(text, cursor)) => {
                 let a = cursor.map(|c| c.0 as u32).unwrap_or(u32::MAX);
                 self.send(Event { text: &text, a, ..Event::new("preedit") })?;
@@ -547,7 +577,7 @@ where
             let mut s = Surface {
                 app, adapter, window, scale, state: State::default(), told: Told::default(), clipboard: Clipboard::new().ok(),
                 mouse: Point::new(-1., -1.), touch: contacts::Contacts::default(), clicks: None, modifiers: 0,
-                focused: false, caret_on: true, blink: None, wake: None, hold: None, ime: false,
+                focused: false, caret_on: true, blink: None, wake: None, hold: None, ime: false, ime_at: None,
                 proxy: self.proxy.clone(), asked: 0, closing: false, motion: None, trail: Vec::new(), idle: false, drawing: false, lively: false,
             };
             s.publish()?;

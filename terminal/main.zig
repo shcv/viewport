@@ -1,6 +1,7 @@
 //! A terminal. `vp` runs the user's shell and `vp PROGRAM ...` another program.
 //! `--picture FILE` first writes what it looks like once the program is quiet
-//! for half a second, and needs no window.
+//! for a while, and needs no window. `--action NAME` and `--type TEXT` before
+//! the program are done first in it.
 const std = @import("std");
 const vp = @import("viewport");
 const App = @import("app.zig").App;
@@ -18,6 +19,7 @@ const Window = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
     /// The size of the bold font, as part of the other one's.
     bold: f32 = 0,
+    fonts: ?*Fonts = null,
 
     fn faces(self: *Window, a: std.mem.Allocator) !vp.faces.Table {
         const fonts = self.text.fonts();
@@ -33,8 +35,8 @@ const Window = struct {
             if (width[1] > 0) self.bold = width[0] / width[1];
         }
         return .build(a, &.{
-            .{ .name = FACE, .families = &.{FACE}, .size = size },
-            .{ .name = BOLD, .families = &.{BOLD}, .size = size * self.bold },
+            .{ .name = FACE, .families = &.{if (self.fonts) |f| f.names[0] else FACE}, .size = size },
+            .{ .name = BOLD, .families = &.{if (self.fonts) |f| f.names[1] else BOLD}, .size = size * self.bold },
         }, .{}, fonts);
     }
 
@@ -42,11 +44,15 @@ const Window = struct {
         const host = &self.host;
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
+        if (self.fonts) |f| if (f.choose(&self.app.config)) {
+            self.bold = 0;
+        };
         var stack = self.text.asTextStack();
         var table = try self.faces(a);
         stack.faces = &table;
         const event = try host.read(.{ .kind = slice(e.kind), .text = slice(e.text), .x = e.x, .y = e.y, .target = e.target, .modifiers = e.modifiers, .a = e.a, .b = e.b, .dx = e.dx, .dy = e.dy, .zoom = e.zoom, .data = slice(e.data) });
         _ = self.app.read();
+        host.keys.layers = &self.app.keymap;
         try host.begin(.{ .width = view.width, .height = view.height, .stack = &stack, .time = if (e.time > 0) e.time else null, .still = e.less_motion != 0, .main = if (e.command_key != 0) .command else .control }, event);
         while (try host.next()) |ui| {
             try self.app.build(ui);
@@ -91,6 +97,36 @@ const Fonts = struct {
     asked: std.AutoHashMapUnmanaged(u21, void) = .empty,
     files: std.StringHashMapUnmanaged(void) = .empty,
     arena: std.heap.ArenaAllocator = .init(gpa),
+    /// What the letters of the terminal are called, and what was asked for.
+    names: [2][]const u8 = .{ FACE, BOLD },
+    wanted: ?[2][]const u8 = null,
+
+    /// Load the fonts that the settings name. Returns whether they changed.
+    fn choose(f: *Fonts, config: *const @import("config.zig").Config) bool {
+        const family = config.font_family orelse "monospace";
+        const bold = config.font_family_bold orelse family;
+        if (f.wanted) |old| if (std.mem.eql(u8, old[0], family) and std.mem.eql(u8, old[1], bold)) return false;
+        f.load(family, bold) catch |err| std.log.warn("no font for terminals ({t})", .{err});
+        return true;
+    }
+
+    fn load(f: *Fonts, family: []const u8, bold: []const u8) !void {
+        const a = f.arena.allocator();
+        f.wanted = .{ try a.dupe(u8, family), try a.dupe(u8, bold) };
+        for ([_][]const u8{ family, bold }, [_][]const u8{ "", ":bold" }, &f.names) |of, weight, *to| {
+            // What the pattern language would read as something else.
+            const plain = try a.dupe(u8, of);
+            for (plain) |*b| if (std.mem.indexOfScalar(u8, ":,-\\", b.*) != null) {
+                b.* = ' ';
+            };
+            const name = try std.fmt.allocPrintSentinel(a, "terminal {s}{s}", .{ of, weight }, 0);
+            f.add(name, try std.fmt.allocPrint(a, "{s}{s}", .{ plain, weight })) catch |err| {
+                std.log.warn("no font \"{s}\" ({t})", .{ of, err });
+                continue;
+            };
+            to.* = name;
+        }
+    }
 
     fn deinit(f: *Fonts) void {
         f.asked.deinit(gpa);
@@ -113,7 +149,13 @@ const Fonts = struct {
         const f: *Fonts = @ptrCast(@alignCast(context));
         if ((f.asked.getOrPut(gpa, letter >> 7) catch return).found_existing) return;
         var buffer: [64]u8 = undefined;
-        // Color pictures are not drawn as text.
+        // Some of these are in color, some not, and U+FE0F asks for the first.
+        const pictures = letter >= 0x1F000 or (letter >= 0x2300 and letter < 0x2C00);
+        if (pictures) {
+            const pattern = std.fmt.bufPrint(&buffer, "emoji:charset={x}", .{letter}) catch return;
+            f.add(" other", pattern) catch {};
+        }
+        if (letter >= 0x1F000 and letter < 0x1FB00) return;
         const pattern = std.fmt.bufPrint(&buffer, "monospace:charset={x}:color=false", .{letter}) catch return;
         f.add(" other", pattern) catch |err| std.log.warn("no font for U+{X:0>4} ({t})", .{ letter, err });
     }
@@ -133,36 +175,51 @@ pub fn main(init: std.process.Init) !void {
     _ = iterator.next();
     var picture: ?[]const u8 = null;
     var smoke = false;
+    var script: std.ArrayList([2][]const u8) = .empty;
     while (iterator.next()) |arg| {
         if (args.items.len == 0 and std.mem.eql(u8, arg, "--picture")) {
             picture = iterator.next() orelse return error.MissingFile;
         } else if (args.items.len == 0 and std.mem.eql(u8, arg, "--smoke")) {
             smoke = true;
+        } else if (args.items.len == 0 and (std.mem.eql(u8, arg, "--action") or std.mem.eql(u8, arg, "--type"))) {
+            try script.append(arena.allocator(), .{ if (arg[2] == 'a') "action" else "text", iterator.next() orelse return error.MissingText });
         } else try args.append(arena.allocator(), arg);
     }
-    const shell: []const u8 = if (std.c.getenv("SHELL")) |s| std.mem.span(s) else "/bin/sh";
-    if (args.items.len == 0) try args.append(arena.allocator(), shell);
+    const a = arena.allocator();
+    const home: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "";
+    const folder: []const u8 = if (std.c.getenv("XDG_CONFIG_HOME")) |d| std.mem.span(d) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
+    const file = if (std.c.getenv("VP_CONFIG")) |f| std.mem.span(f) else try std.fmt.allocPrint(a, "{s}/viewport/terminal.conf", .{folder});
+    _ = @import("screen.zig").c.ghostty_sys_set(@import("screen.zig").c.GHOSTTY_SYS_OPT_DECODE_PNG, @ptrCast(&png));
 
     var table: c.VpTextTable = undefined;
     const text = c.vp_text_new(&table) orelse return error.NoText;
     defer c.vp_text_free(text);
     var fonts: Fonts = .{ .io = init.io, .text = text };
     defer fonts.deinit();
-    fonts.add(FACE, "monospace") catch |err| std.log.warn("no font for terminals ({t})", .{err});
-    fonts.add(BOLD, "monospace:bold") catch |err| std.log.warn("no bold font for terminals ({t})", .{err});
     var window: Window = .{
         .host = try .init(gpa),
-        .app = .{ .gpa = gpa, .command = args.items, .wake = if (picture == null) &wake else &quiet, .fonts = .{ .context = &fonts, .need = &Fonts.need } },
+        .app = try .init(gpa, init.io, args.items, file, if (picture == null) &wake else &quiet),
+        .fonts = &fonts,
         .text = @as(*const vp.shared_text.Table, @ptrCast(@alignCast(&table))).*,
     };
     defer window.arena.deinit();
     defer window.host.deinit();
     defer window.app.deinit();
-    window.app.open(.tab) catch |err| {
+    const app = &window.app;
+    app.fonts = .{ .context = &fonts, .need = &Fonts.need };
+    app.marks = @import("shell.zig").install(a, init.io) catch null;
+    if (args.items.len == 0) {
+        const shell: []const u8 = if (std.c.getenv("SHELL")) |s| std.mem.span(s) else "/bin/sh";
+        if (app.config.command) |line| {
+            if (std.mem.indexOfScalar(u8, line, ' ') != null) try args.appendSlice(a, &.{ "/bin/sh", "-c", try std.fmt.allocPrint(a, "exec {s}", .{line}) }) else try args.append(a, try a.dupe(u8, line));
+        } else try args.append(a, shell);
+        app.command = args.items;
+    }
+    app.open(.tab) catch |err| {
         std.log.err("{s}: {t}", .{ args.items[0], err });
         return error.NoProgram;
     };
-    if (picture) |file| return paint(init.io, &window, file);
+    if (picture) |to| return paint(init.io, &window, to, script.items);
     const settings: c.VpWindow = .{ .title = "Terminal", .width = 900, .height = 600, .frame_limit = if (smoke) 3 else 0 };
     if (c.vp_window_run(&settings, Window.onEvent, &window) < 0) {
         std.log.err("{s}", .{c.vp_runtime_error()});
@@ -170,7 +227,22 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn paint(io: std.Io, window: *Window, file: []const u8) !void {
+/// For pictures in terminals.
+fn png(_: ?*anyopaque, allocator: ?*const anyopaque, data: [*]const u8, len: usize, out: *@import("screen.zig").c.GhosttySysImage) callconv(.c) bool {
+    const g = @import("screen.zig").c;
+    const pixels = c.vp_decode_png(data, len, &out.width, &out.height);
+    if (pixels == null) return false;
+    defer c.vp_free(pixels);
+    const size = @as(usize, out.width) * out.height * 4;
+    const own = g.ghostty_alloc(@ptrCast(@alignCast(allocator)), size);
+    if (own == null) return false;
+    @memcpy(own[0..size], pixels[0..size]);
+    out.data = own;
+    out.data_len = size;
+    return true;
+}
+
+fn paint(io: std.Io, window: *Window, file: []const u8, script: []const [2][]const u8) !void {
     const view: c.VpView = .{ .width = 900, .height = 600, .scale = 1 };
     const device = c.vp_device_new(900, 600, c.VP_AUTO) orelse return error.NoGraphics;
     defer c.vp_device_free(device);
@@ -182,15 +254,25 @@ fn paint(io: std.Io, window: *Window, file: []const u8) !void {
         _ = try window.update(&view, &event, &out);
         try io.sleep(.fromMilliseconds(100), .awake);
     }
+    for (script) |step| {
+        var e = std.mem.zeroes(c.VpEvent);
+        e.kind = .{ .ptr = step[0].ptr, .len = step[0].len };
+        e.text = .{ .ptr = step[1].ptr, .len = step[1].len };
+        _ = try window.update(&view, &e, &out);
+        for (0..3) |_| {
+            _ = try window.update(&view, &event, &out);
+            try io.sleep(.fromMilliseconds(100), .awake);
+        }
+    }
     if (window.app.tabs.items.len == 0) return error.ProgramEnded;
     _ = try window.update(&view, &event, &out);
     if (c.vp_device_render(device, &out.scene) < 0) return error.NotDrawn;
     const pixels = try gpa.alloc(u8, 900 * 600 * 4);
     defer gpa.free(pixels);
     if (c.vp_device_read(device, pixels.ptr, pixels.len) < 0) return error.NotRead;
-    const png = try vp.png.encodePng(gpa, 900, 600, pixels);
-    defer gpa.free(png);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = png });
+    const encoded = try vp.png.encodePng(gpa, 900, 600, pixels);
+    defer gpa.free(encoded);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = encoded });
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────
@@ -203,12 +285,13 @@ const Bench = struct {
     text: *c.VpText,
     view: c.VpView = .{ .width = 600, .height = 300, .scale = 1 },
     out: c.VpFrame = undefined,
+    time: f64 = 0,
 
     fn init(b: *Bench, command: []const []const u8) !void {
         var table: c.VpTextTable = undefined;
         b.* = .{ .text = c.vp_text_new(&table).?, .window = .{
             .host = try .init(gpa),
-            .app = .{ .gpa = gpa, .command = command, .wake = &quiet },
+            .app = try .init(gpa, t.io, command, null, &quiet),
             .text = @as(*const vp.shared_text.Table, @ptrCast(@alignCast(&table))).*,
         } };
         try b.window.app.open(.tab);
@@ -230,8 +313,11 @@ const Bench = struct {
         e.x = m.x;
         e.y = m.y;
         e.a = m.a;
+        e.b = m.b;
+        e.dy = m.dy;
         e.modifiers = m.modifiers;
         e.target = m.target;
+        e.time = b.time;
         _ = try b.window.update(&b.view, &e, &b.out);
     }
 
@@ -262,6 +348,36 @@ const Bench = struct {
     fn copied(b: *Bench) []const u8 {
         return b.window.host.files.data.items;
     }
+
+    /// The host was asked for this, with these data.
+    fn told(b: *Bench, what: []const u8, data: []const u8) !void {
+        const files = &b.window.host.files;
+        for (files.requests.items) |r| if (std.mem.eql(u8, @tagName(r.what), what)) {
+            if (std.mem.indexOf(u8, files.data.items, data) != null) return;
+        };
+        std.debug.print("\nno {s} of \"{s}\" among {d}, with \"{s}\"\n", .{ what, data, files.requests.items.len, files.data.items });
+        return error.NotAsked;
+    }
+
+    /// Until the shell runs a program. Keys before that are for the shell.
+    fn guest(b: *Bench) !void {
+        for (0..300) |_| {
+            if (b.window.app.active().pty.guest() != null) return;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.NoGuest;
+    }
+
+    fn act(b: *Bench, name: []const u8) !void {
+        try b.send(.{ .kind = "action", .text = name });
+    }
+
+    /// The middle of a cell of the active terminal.
+    fn cell(b: *Bench, x: f32, y: f32) [2]f32 {
+        const app = &b.window.app;
+        const at = app.active().bounds;
+        return .{ at.x + 6 + (x + 0.5) * app.cell[0], at.y + 6 + (y + 0.5) * app.cell[1] };
+    }
 };
 
 test "typing, tabs, copying and pasting" {
@@ -290,6 +406,7 @@ test "typing, tabs, copying and pasting" {
     try t.expectEqualStrings("one2three", b.copied());
     // Control and a letter go to the program. The shell gives a new line.
     try b.say("cat\n");
+    try b.guest();
     try b.key("d", "", M.control);
     try b.say("echo bac\nk\n");
     try b.wait("bac");
@@ -333,7 +450,7 @@ test "splits" {
     try b.key("O", "", M.control | M.shift);
     const second = app.active();
     try t.expect(second != first);
-    try b.key("E", "", M.control | M.shift);
+    try b.key("D", "", M.control | M.shift);
     try b.send(.{ .kind = "layout" });
     const third = app.active();
     try t.expectEqual(3, app.panes.items.len);
@@ -370,4 +487,250 @@ test "much output neither blocks nor gets lost" {
     try b.init(&.{ "sh", "-c", "seq 1 400000; echo the end; sleep 60" });
     defer b.deinit();
     try b.wait("400000\nthe end");
+}
+
+test "links, by the pointer and by letters" {
+    const M = vp.types.Modifiers;
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "echo 'go to https://example.org/x or file:///etc/x'; echo now; sleep 60" });
+    defer b.deinit();
+    const app = &b.window.app;
+    try b.wait("now");
+    const on = b.cell(10, 0);
+    try b.send(.{ .kind = "move", .x = on[0], .y = on[1] });
+    try b.send(.{ .kind = "key", .text = "Control", .modifiers = M.control });
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqualStrings("https://example.org/x", app.active().link.?.address);
+    try b.send(.{ .kind = "down", .x = on[0], .y = on[1], .a = 1, .modifiers = M.control });
+    try b.send(.{ .kind = "up", .x = on[0], .y = on[1], .modifiers = M.control });
+    try b.told("link", "https://example.org/x");
+    // One that could start something needs a yes.
+    const other = b.cell(32, 0);
+    try b.send(.{ .kind = "move", .x = other[0], .y = other[1], .modifiers = M.control });
+    try b.send(.{ .kind = "down", .x = other[0], .y = other[1], .a = 1, .modifiers = M.control });
+    try b.send(.{ .kind = "up", .x = other[0], .y = other[1], .modifiers = M.control });
+    try t.expectEqualStrings("file:///etc/x", app.dialog.?.link);
+    try b.key("Escape", "", 0);
+    try t.expect(app.dialog == null);
+    try b.key("E", "", M.control | M.shift);
+    try t.expectEqual(2, app.active().hints.?.links.len);
+    try b.key("a", "a", 0);
+    try b.told("link", "https://example.org/x");
+    try t.expect(app.active().hints == null);
+}
+
+test "searching, and the scroll bar" {
+    const M = vp.types.Modifiers;
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "seq 1 500; echo end; sleep 60" });
+    defer b.deinit();
+    const app = &b.window.app;
+    try b.wait("500\nend");
+    const pane = app.active();
+    try b.key("F", "", M.control | M.shift);
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "text", .text = "77" });
+    // 77, 177, 277, 377, 477
+    try b.wait("477");
+    try t.expectEqual(5, pane.screen.found().count);
+    try b.key("Enter", "", 0);
+    try t.expectEqual(1, pane.screen.found().at.?);
+    try b.wait("377");
+    try b.key("Enter", "", M.shift);
+    try t.expectEqual(0, pane.screen.found().at.?);
+    try b.key("Escape", "", 0);
+    try t.expect(!pane.searching);
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(pane.node, b.window.host.viewer.core.focus_node.?);
+
+    try b.act("scroll_to_bottom");
+    const right = pane.bounds.x + pane.bounds.width - 4;
+    const low = pane.bounds.y + pane.bounds.height - 5;
+    try b.send(.{ .kind = "down", .x = right, .y = low, .a = 1 });
+    try b.send(.{ .kind = "move", .x = right, .y = pane.bounds.y });
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(0, pane.screen.place().offset);
+    try b.send(.{ .kind = "up", .x = right, .y = pane.bounds.y });
+    try b.send(.{ .kind = "layout" });
+    try b.wait("1\n2\n3");
+    try t.expectEqual(pane.node, b.window.host.viewer.core.focus_node.?);
+    // A drag past the edge goes on by itself.
+    const at = b.cell(1, 1);
+    try b.send(.{ .kind = "down", .x = at[0], .y = at[1], .a = 1 });
+    try b.send(.{ .kind = "move", .x = at[0], .y = pane.bounds.y + pane.bounds.height + 30 });
+    for (0..5) |_| try b.send(.{ .kind = "layout" });
+    try t.expect(pane.screen.place().offset >= 5);
+    try b.send(.{ .kind = "up", .x = at[0], .y = pane.bounds.y + pane.bounds.height + 30 });
+    try b.told("select", "\n3\n4\n5");
+}
+
+test "what programs ask for, and closing" {
+    const M = vp.types.Modifiers;
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    const app = &b.window.app;
+    try b.wait(">");
+    const first = app.active();
+    // "hi" for the clipboard.
+    first.screen.feed("\x1b]52;c;aGk=\x07");
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqualStrings("hi", first.clip.?);
+    try b.key("Escape", "", 0);
+    try t.expectEqual(null, first.clip);
+    try t.expectEqualStrings("", b.copied());
+    first.screen.clipboard = .allow;
+    first.screen.feed("\x1b]52;c;aGk=\x07");
+    try b.send(.{ .kind = "layout" });
+    try b.told("copy", "hi");
+    // Told only while the user is elsewhere.
+    first.screen.feed("\x1b]9;done\x07");
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(0, b.window.host.files.requests.items.len);
+    try b.send(.{ .kind = "layout" });
+    first.screen.feed("\x1b[?1004h");
+    try b.send(.{ .kind = "inactive" });
+    first.screen.feed("\x1b]9;done\x07\x07");
+    try b.send(.{ .kind = "layout" });
+    try b.told("notify", "done");
+    try b.told("attention", "");
+    try b.send(.{ .kind = "active" });
+    first.screen.feed("\x1b[?1004l");
+
+    // A new tab begins in the same folder, and says what runs in it.
+    try b.key("c", "", M.control);
+    try b.say("cd /usr/bin\n");
+    try b.say("echo fol$((1+1))der\n");
+    try b.wait("fol2der");
+    try b.key("T", "", M.control | M.shift);
+    try b.wait(">");
+    try b.say("pwd; exec sleep 60\n");
+    try b.wait("\n/usr/bin");
+    try t.expect(app.active() != first);
+    // This one is the shell itself by now, so it just closes. The other has a guest.
+    try b.act("close_tab");
+    try t.expectEqual(1, app.tabs.items.len);
+    try b.say("sleep 60\n");
+    try b.guest();
+    try b.key("W", "", M.control | M.shift);
+    try t.expect(app.dialog.? == .close);
+    try b.key("Escape", "", 0);
+    try t.expectEqual(1, app.tabs.items.len);
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "close" });
+    try t.expect(app.dialog.? == .close);
+    try b.key("Tab", "", 0);
+    try b.key("Enter", "", 0);
+    try t.expectEqual(0, app.tabs.items.len);
+    try b.told("close", "");
+}
+
+test "tabs are named and moved, and commands are found by typing" {
+    const M = vp.types.Modifiers;
+    var b: Bench = undefined;
+    try b.init(&.{ "sleep", "60" });
+    defer b.deinit();
+    const app = &b.window.app;
+    try b.key("P", "", M.control | M.shift);
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "text", .text = "tab ne" });
+    try b.key("ArrowDown", "", 0);
+    try b.key("ArrowUp", "", 0);
+    try b.key("Enter", "", 0);
+    try t.expectEqual(2, app.tabs.items.len);
+    try b.key("T", "", M.control | M.shift | M.alt);
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "text", .text = "logs" });
+    try b.key("Enter", "", 0);
+    try t.expectEqualStrings("logs", app.tabs.items[1].name.?);
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqualStrings("logs", b.window.host.titled.items);
+    const id = app.tabs.items[1].id;
+    // The key with "," on it.
+    try b.send(.{ .kind = "key", .text = "<", .a = ',', .modifiers = M.control | M.shift });
+    try t.expectEqual(id, app.tabs.items[0].id);
+    try t.expectEqual(0, app.current);
+    // Dragged to the right end.
+    const f = &b.window.host.frame.?;
+    const from = f.bounds(app.tabs.items[0].node).?;
+    const to = f.bounds(app.tabs.items[1].node).?;
+    try b.send(.{ .kind = "down", .x = from.x + 5, .y = from.y + 5, .a = 1 });
+    try b.send(.{ .kind = "move", .x = to.x + to.width - 3, .y = from.y + 5 });
+    try b.send(.{ .kind = "up", .x = to.x + to.width - 3, .y = from.y + 5 });
+    try t.expectEqual(id, app.tabs.items[1].id);
+    // The middle button closes, and splits get even.
+    try b.send(.{ .kind = "layout" });
+    const first = b.window.host.frame.?.bounds(app.tabs.items[0].node).?;
+    try b.send(.{ .kind = "button", .x = first.x + 5, .y = first.y + 5, .a = 2, .b = 1 });
+    try t.expectEqual(1, app.tabs.items.len);
+    try t.expectEqual(id, app.tabs.items[0].id);
+    try b.act("new_split:right");
+    try b.act("new_split:right");
+    try b.act("equalize_splits");
+    try b.send(.{ .kind = "layout" });
+    for (app.panes.items) |p| try t.expectApproxEqAbs(app.panes.items[0].bounds.width, p.bounds.width, 6);
+    const wide = app.active().bounds.width;
+    try b.act("resize_split:left");
+    try b.send(.{ .kind = "layout" });
+    try t.expect(app.active().bounds.width > wide);
+    try b.act("toggle_split_zoom");
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(b.view.width, app.active().bounds.width);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
+
+test "shells tell where commands begin" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // Not with the settings of whoever runs this.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".zshrc", .data = "PS1='%# '\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".bashrc", .data = "PS1='$ '\n" });
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", arena.allocator());
+    for ([_][*:0]const u8{ "HOME", "ZDOTDIR", "XDG_CACHE_HOME" }) |name| _ = setenv(name, home, 1);
+    const dir = try @import("shell.zig").install(arena.allocator(), t.io);
+    for ([_][]const u8{ "zsh", "bash" }) |name| {
+        const found = std.process.run(gpa, t.io, .{ .argv = &.{ "sh", "-c", "command -v \"$1\"", "sh", name } }) catch continue;
+        defer gpa.free(found.stdout);
+        defer gpa.free(found.stderr);
+        if (found.stdout.len == 0) continue;
+        var b: Bench = undefined;
+        const command = [_][]const u8{std.mem.trim(u8, found.stdout, "\n")};
+        try b.init(&command);
+        defer b.deinit();
+        const app = &b.window.app;
+        app.marks = dir;
+        try b.act("new_tab");
+        const s = app.active().screen;
+        // Slow ones have a prompt after a while. What is typed waits.
+        try b.say("echo aa$((1+1))bb; echo cc\n");
+        try b.wait("aa2bb");
+        const out = for (0..300) |_| {
+            try b.send(.{ .kind = "layout" });
+            if (try s.output(b.window.arena.allocator(), false)) |v| if (s.began == null) break v;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.NoMarks;
+        try t.expectEqualStrings("aa2bb\ncc", std.mem.trim(u8, out, "\n"));
+    }
+}
+
+test "an idle terminal rests" {
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "echo ready; sleep 60" });
+    defer b.deinit();
+    try b.wait("ready");
+    const host = &b.window.host;
+    b.time = 1000;
+    try b.send(.{ .kind = "active" });
+    try b.send(.{ .kind = "layout" });
+    var frames: usize = 0;
+    while (host.wait()) |after| : (frames += 1) {
+        if (frames == 100) return error.NeverRests;
+        b.time += after;
+        try b.send(.{ .kind = "frame" });
+    }
+    // It blinked for a while.
+    try t.expect(frames > 10 and b.time > 10_000);
 }

@@ -39,7 +39,7 @@ unsafe fn string<'a>(raw: *const c_char) -> Result<&'a str, String> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vp_runtime_version() -> u32 { 8 }
+pub extern "C" fn vp_runtime_version() -> u32 { 9 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vp_runtime_error() -> *const c_char {
@@ -99,6 +99,27 @@ pub extern "C" fn vp_alloc(bytes: usize) -> *mut std::ffi::c_void {
         raw.cast::<usize>().write(total);
         raw.add(ALIGN).cast()
     }
+}
+
+/// # Safety
+/// `data` has len readable bytes and the outputs are writable. The result is
+/// released through vp_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp_decode_png(data: *const u8, len: usize, width: *mut u32, height: *mut u32) -> *mut u8 {
+    if data.is_null() || width.is_null() || height.is_null() { return ptr::null_mut(); }
+    // SAFETY: as specified above.
+    let found = viewport_text::decode_png(unsafe { std::slice::from_raw_parts(data, len) }, 64 << 20);
+    let Some(p) = found else { return ptr::null_mut() };
+    let out = vp_alloc(p.pixels.len()).cast::<u8>();
+    if !out.is_null() {
+        // SAFETY: just allocated with this size.
+        unsafe {
+            ptr::copy_nonoverlapping(p.pixels.as_ptr(), out, p.pixels.len());
+            *width = p.width;
+            *height = p.height;
+        }
+    }
+    out
 }
 
 /// # Safety

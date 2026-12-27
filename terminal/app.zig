@@ -1,27 +1,54 @@
-//! The terminal's window: a tab for each program. Everything around the
-//! programs is made of Viewport's usual components.
+//! The terminal's window: a tab for each program, which can be split. What is
+//! around the programs is made of Viewport's usual components.
 const std = @import("std");
 const vp = @import("viewport");
 const Pty = @import("pty.zig").Pty;
 const screens = @import("screen.zig");
+const actions = @import("actions.zig");
+const config_mod = @import("config.zig");
+const links = @import("links.zig");
+const shell = @import("shell.zig");
+const draw_mod = @import("draw.zig");
+const Action = actions.Action;
+const Config = config_mod.Config;
 const Screen = screens.Screen;
 const Ui = vp.ui.Ui;
+const Node = vp.ui.Node;
 const w = vp.widgets;
 const forms = vp.forms;
 const Rect = vp.ComputedLayout;
 const Mod = vp.types.Modifiers;
 const Token = vp.slots.TokenSlot;
 
-const DARK: screens.Theme = .{ .fg = .{ 216, 220, 228 }, .bg = .{ 22, 24, 29 } };
-const LIGHT: screens.Theme = .{ .fg = .{ 36, 41, 47 }, .bg = .{ 255, 255, 255 } };
-const PADDING = 6;
 const WHEEL_ROW = 20;
 pub const FACE = "terminal";
 pub const BOLD = "terminal bold";
 
+/// The cursor blinks this often, and no longer than this without a key.
+const BLINK = 600;
+const BLINKING = 15_000;
+
+/// Letters on links, for those to type them.
+pub const Hints = struct {
+    arena: std.heap.ArenaAllocator,
+    links: []const screens.Link,
+    /// How many letters each has, and what was typed of them.
+    length: u8,
+    typed: u8 = 0,
+    first: u8 = 0,
+    copy: bool,
+
+    const LETTERS = "asdfghjklqwertyuiopzxcvbnm";
+
+    pub fn name(h: *const Hints, i: usize) [2]u8 {
+        return if (h.length == 1) .{ LETTERS[i], 0 } else .{ LETTERS[i / LETTERS.len], LETTERS[i % LETTERS.len] };
+    }
+};
+
 /// One program and its screen.
-const Pane = struct {
+pub const Pane = struct {
     id: u64,
+    gpa: std.mem.Allocator,
     pty: Pty,
     screen: *Screen,
     size: Pty.Size,
@@ -33,10 +60,68 @@ const Pane = struct {
     node: u32 = 0,
     /// Where it is in the window.
     bounds: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+    /// It gets what is typed, and the program was told so.
+    used: bool = true,
+    told: bool = false,
+    /// The last key, and whether the cursor shows since.
+    touched: ?f64 = null,
+    lit: bool = true,
+    /// The pointer hides while the user types.
+    typing: ?[2]f32 = null,
+    /// Under the pointer, while Control is held. In this frame's memory.
+    link: ?screens.Link = null,
+    /// The user pressed on it.
+    opening: ?[]const u8 = null,
+    hints: ?Hints = null,
+    searching: bool = false,
+    query: std.ArrayList(u8) = .empty,
+    /// Go to the first match once there is one.
+    jump: bool = false,
+    bar: ?enum { thin, wide } = null,
+    /// Where the scroll bar was when it was grabbed.
+    grabbed: ?f32 = null,
+    /// Text for the clipboard, which waits for the user.
+    clip: ?[]const u8 = null,
+    pictures: std.ArrayList(Picture) = .empty,
+    /// The next free slot, of all programs.
+    slots: *u32,
+
+    pub const Picture = struct { id: u32, source: [4]u32, slot: u32, generation: ?u64, seen: bool = true };
 
     fn title(p: *const Pane) ?[]const u8 {
         const v = p.screen.title();
         return if (v.len > 0 and std.unicode.utf8ValidateSlice(v)) v else null;
+    }
+
+    pub fn send(p: *Pane) void {
+        const out = &p.screen.out;
+        if (out.items.len > 0) p.pty.write(out.items);
+        out.clearRetainingCapacity();
+    }
+
+    /// The program is in the middle of changing the screen.
+    pub fn waits(p: *const Pane, most: f64) bool {
+        const since = p.screen.holding orelse return false;
+        return screens.clock() - since < most;
+    }
+
+    pub fn unhint(p: *Pane) void {
+        if (p.hints) |*h| h.arena.deinit();
+        p.hints = null;
+    }
+
+    /// Where the handle of the scroll bar is, and how long.
+    pub fn thumb(p: *const Pane, height: f32) [2]f32 {
+        const place = p.screen.place();
+        const total: f32 = @floatFromInt(@max(1, place.total));
+        const long = @min(height, @max(24, height * @as(f32, @floatFromInt(place.len)) / total));
+        const free = @max(1, total - @as(f32, @floatFromInt(place.len)));
+        return .{ (height - long) * @min(1, @as(f32, @floatFromInt(place.offset)) / free), long };
+    }
+
+    fn theme(p: *Pane, dark: *const config_mod.Theme) void {
+        p.screen.paint(dark) catch {};
+        p.send();
     }
 };
 
@@ -77,42 +162,155 @@ const Part = union(enum) {
     }
 };
 
+/// Turn toward even sizes: each terminal in a row gets as much.
+fn even(p: Part, stacked: ?bool) f32 {
+    const s = switch (p) {
+        .pane => return 1,
+        .split => |s| s,
+    };
+    const a = even(s.parts[0], s.stacked);
+    const b = even(s.parts[1], s.stacked);
+    s.percent = 100 * a / (a + b);
+    return if (stacked == s.stacked) a + b else 1;
+}
+
+/// Move the closest divider that goes this way. Returns whether it is in here.
+fn nudge(p: Part, pane: *const Pane, stacked: bool, by: f32) enum { absent, here, done } {
+    const s = switch (p) {
+        .pane => |own| return if (own == pane) .here else .absent,
+        .split => |s| s,
+    };
+    for (s.parts) |each| switch (nudge(each, pane, stacked, by)) {
+        .absent => {},
+        .done => return .done,
+        .here => {
+            if (s.stacked != stacked) return .here;
+            s.percent = std.math.clamp(s.percent + by, 10, 90);
+            return .done;
+        },
+    };
+    return .absent;
+}
+
 const Split = struct { id: u64, parts: [2]Part, percent: f32 = 50, stacked: bool };
 
-const Tab = struct { root: Part, active: *Pane };
+const Tab = struct {
+    id: u64,
+    root: Part,
+    active: *Pane,
+    zoomed: bool = false,
+    /// Given by the user.
+    name: ?[]const u8 = null,
+    /// Something in it wants the user.
+    marked: bool = false,
+    node: u32 = 0,
+};
+
+/// What the whole window waits for.
+const Dialog = union(enum) {
+    commands,
+    rename,
+    /// These have programs that would end.
+    close: enum { terminal, tab, window },
+    /// Of a kind that can start any program. Owned.
+    link: []const u8,
+};
 
 pub const App = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     /// All programs, in every tab.
     panes: std.ArrayList(*Pane) = .empty,
     tabs: std.ArrayList(Tab) = .empty,
     current: usize = 0,
     next_id: u64 = 1,
+    next_slot: u32 = 1,
+    /// Pictures of programs that are gone.
+    left: std.ArrayList(u32) = .empty,
     command: []const []const u8,
     wake: *const fn () callconv(.c) void,
     /// Asked for a font with this character, before it is first drawn.
     fonts: ?struct { context: *anyopaque, need: *const fn (*anyopaque, u21) void } = null,
+    config: Config,
+    /// Of what is in `config`.
+    arena: *std.heap.ArenaAllocator,
+    /// Read again on request.
+    file: ?[]const u8 = null,
+    keymap: [1][]const vp.ui.keys.Binding = .{&.{}},
+    /// Where shells find what tells about prompts.
+    marks: ?[]const u8 = null,
     dark: bool = true,
     text_size: f32 = 14,
-    /// Give the keyboard to the program once this is built.
-    focus: bool = true,
+    /// Which gets the keyboard once this is built.
+    focus: enum { none, pane, field } = .pane,
     /// Done for this frame. An event can build it several times, and the focus
     /// only moves after the last one.
     asked: bool = false,
-    /// Why the last tab could not be opened.
+    /// What went wrong, for the user to see. Owned.
     problem: ?[]const u8 = null,
+    dialog: ?Dialog = null,
+    /// What is typed in the dialog, and which row is chosen.
+    text: std.ArrayList(u8) = .empty,
+    row: usize = 0,
     /// The size of one character, in units and for this scale.
     cell: [2]f32 = .{ 8, 18 },
     scale: f32 = 1,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, command: []const []const u8, file: ?[]const u8, wake: *const fn () callconv(.c) void) !App {
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(gpa);
+        var app: App = .{ .gpa = gpa, .io = io, .command = command, .wake = wake, .file = file, .arena = arena, .config = .{ .arena = arena.allocator() } };
+        try app.reload();
+        return app;
+    }
 
     pub fn deinit(app: *App) void {
         while (app.panes.items.len > 0) app.close(app.panes.items[0]);
         app.panes.deinit(app.gpa);
         app.tabs.deinit(app.gpa);
+        app.left.deinit(app.gpa);
+        app.text.deinit(app.gpa);
+        app.shut();
+        if (app.problem) |p| app.gpa.free(p);
+        app.arena.deinit();
+        app.gpa.destroy(app.arena);
     }
 
-    fn theme(app: *const App) screens.Theme {
-        return if (app.dark) DARK else LIGHT;
+    pub fn theme(app: *const App) *const config_mod.Theme {
+        return app.config.theme(app.dark);
+    }
+
+    /// Read the settings.
+    fn reload(app: *App) !void {
+        const arena = try app.gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(app.gpa);
+        const a = arena.allocator();
+        const new: Config = if (app.file) |file| .load(a, app.io, file) else .{ .arena = a };
+        var bound: std.ArrayList(vp.ui.keys.Binding) = .empty;
+        for (std.enums.values(Action)) |action| for (try new.keysFor(a, action)) |keys| try bound.append(a, .{ .keys = keys, .command = actions.info.get(action).name });
+        app.arena.deinit();
+        app.gpa.destroy(app.arena);
+        app.arena = arena;
+        app.config = new;
+        app.keymap = .{bound.items};
+        app.dark = new.is_dark;
+        app.text_size = new.font_size;
+        for (app.panes.items) |pane| {
+            try pane.screen.set(app.options());
+            pane.screen.clipboard = std.meta.stringToEnum(@FieldType(Screen, "clipboard"), @tagName(new.clipboard_write)).?;
+            pane.theme(app.theme());
+        }
+        if (new.problems.items.len > 0) app.fail("{s}", .{try std.mem.join(a, " ", new.problems.items)});
+    }
+
+    fn options(app: *const App) screens.Options {
+        const c = &app.config;
+        return .{ .scrollback = c.scrollback, .images = c.image_storage, .contrast = c.minimum_contrast, .cursor = c.cursor_style, .blink = c.cursor_blink };
+    }
+
+    fn fail(app: *App, comptime format: []const u8, args: anytype) void {
+        if (app.problem) |p| app.gpa.free(p);
+        app.problem = std.fmt.allocPrint(app.gpa, format, args) catch null;
     }
 
     /// The one that gets the keyboard.
@@ -120,43 +318,63 @@ pub const App = struct {
         return app.tabs.items[app.current].active;
     }
 
+    pub const Where = enum { tab, beside, below };
+
     /// Run the command once more: in a new tab, or beside or below this one.
-    pub fn open(app: *App, where: enum { tab, beside, below }) !void {
+    pub fn open(app: *App, where: Where) !void {
+        return app.openWith(where, null);
+    }
+
+    /// The same for another program.
+    fn openWith(app: *App, where: Where, program: ?[]const []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(app.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
         const pane = try app.gpa.create(Pane);
         errdefer app.gpa.destroy(pane);
-        const size: Pty.Size = if (app.tabs.items.len > 0 and app.active().size.cols > 0) app.active().size else .{ .cols = 80, .rows = 24 };
-        const screen = try Screen.create(app.gpa, size.cols, size.rows, app.theme());
+        const near = if (app.tabs.items.len > 0) app.active() else null;
+        const size: Pty.Size = if (near != null and near.?.size.cols > 0) near.?.size else .{ .cols = 80, .rows = 24 };
+        const screen = try Screen.create(app.gpa, size.cols, size.rows, app.theme(), app.options());
         errdefer screen.destroy();
+        // Until the first layout, about right.
+        try screen.resize(size.cols, size.rows, .{ @intFromFloat(@max(1, @round(app.cell[0] * app.scale))), @intFromFloat(@max(1, app.cell[1] * app.scale)) });
         const split: ?*Split = if (where == .tab) null else try app.gpa.create(Split);
         errdefer if (split) |s| app.gpa.destroy(s);
         try app.tabs.ensureUnusedCapacity(app.gpa, 1);
         try app.panes.ensureUnusedCapacity(app.gpa, 1);
+        const argv = program orelse app.command;
+        const start: shell.Start = if (app.marks) |dir| (if (app.config.shell_integration) try shell.start(a, dir, argv) else .{ .argv = argv }) else .{ .argv = argv };
+        const folder = (if (near != null and app.config.inherit_folder) near.?.pty.folder(a) else null) orelse if (near == null) app.config.working_directory else null;
+        screen.clipboard = std.meta.stringToEnum(@FieldType(Screen, "clipboard"), @tagName(app.config.clipboard_write)).?;
         // The next layout tells it the real size.
-        pane.* = .{ .id = app.next_id, .screen = screen, .size = .{ .cols = 0, .rows = 0 }, .pty = try .start(app.command, size, app.wake) };
+        pane.* = .{ .id = app.next_id, .gpa = app.gpa, .screen = screen, .slots = &app.next_slot, .size = .{ .cols = 0, .rows = 0 }, .pty = try .start(start.argv, .{ .folder = folder, .env = start.env }, size, app.wake) };
         app.panes.appendAssumeCapacity(pane);
         if (split) |s| {
             const tab = &app.tabs.items[app.current];
+            tab.zoomed = false;
             const place = tab.root.find(tab.active).?;
             s.* = .{ .id = app.next_id + 1, .parts = .{ place.*, .{ .pane = pane } }, .stacked = where == .below };
             place.* = .{ .split = s };
             tab.active = pane;
         } else {
             app.current = @min(app.current + 1, app.tabs.items.len);
-            app.tabs.insertAssumeCapacity(app.current, .{ .root = .{ .pane = pane }, .active = pane });
+            app.tabs.insertAssumeCapacity(app.current, .{ .id = app.next_id + 1, .root = .{ .pane = pane }, .active = pane });
         }
         app.next_id += 2;
-        app.focus = true;
+        app.focus = .pane;
     }
 
     fn close(app: *App, pane: *Pane) void {
         for (app.tabs.items, 0..) |*tab, i| {
             if (tab.root == .pane and tab.root.pane == pane) {
+                if (tab.name) |n| app.gpa.free(n);
                 _ = app.tabs.orderedRemove(i);
                 if (app.current > i or app.current >= app.tabs.items.len) app.current -|= 1;
                 break;
             }
             if (tab.root.remove(app.gpa, pane)) |near| {
                 if (tab.active == pane) tab.active = near;
+                tab.zoomed = false;
                 break;
             }
         }
@@ -164,11 +382,20 @@ pub const App = struct {
             _ = app.panes.orderedRemove(i);
             break;
         };
-        app.focus = true;
+        if (app.dialog == null) app.focus = .pane;
+        for (pane.pictures.items) |p| app.left.append(app.gpa, p.slot) catch {};
+        pane.pictures.deinit(app.gpa);
+        pane.unhint();
         pane.pty.stop();
         pane.screen.destroy();
-        if (pane.paste) |p| app.gpa.free(p);
+        for ([_]?[]const u8{ pane.paste, pane.opening, pane.clip }) |text| if (text) |v| app.gpa.free(v);
+        pane.query.deinit(app.gpa);
         app.gpa.destroy(pane);
+    }
+
+    fn closeTab(app: *App, at: usize) void {
+        const id = app.tabs.items[at].id;
+        while (app.tabs.items.len > at and app.tabs.items[at].id == id) app.close(app.tabs.items[at].root.first());
     }
 
     /// Take what the programs printed. Returns whether any is left.
@@ -179,16 +406,10 @@ pub const App = struct {
             const data = pane.pty.take();
             defer pane.pty.free(data);
             pane.screen.feed(data);
-            app.send(pane);
+            pane.send();
             if (pane.pty.over()) app.close(pane) else i += 1;
         }
         return app.panes.items.len > 0;
-    }
-
-    fn send(_: *App, pane: *Pane) void {
-        const out = &pane.screen.out;
-        if (out.items.len > 0) pane.pty.write(out.items);
-        out.clearRetainingCapacity();
     }
 
     // ── The page ──────────────────────────────────────────────────────
@@ -197,7 +418,12 @@ pub const App = struct {
         _ = ui.begin("terminal", .box, .{ .direction = .column, .flex = 1, .background = .token(Token.surface) });
         defer ui.end();
         app.asked = false;
-        app.commands(ui);
+        if (app.tabs.items.len > 0) if (ui.asked()) |name| if (actions.named(name)) |action| {
+            ui.input.asked = null;
+            ui.refresh();
+            try app.run(ui, action);
+        };
+        try app.heed(ui);
         if (app.tabs.items.len == 0) {
             ui.close();
             return;
@@ -205,23 +431,223 @@ pub const App = struct {
         if (app.tabs.items.len > 1) try app.strip(ui);
         if (app.problem) |p| {
             const row = ui.begin("problem", .box, .{ .direction = .row, .@"align" = .center, .gap = 8, .padding = .{ .uniform = 6 } });
+            defer ui.end();
             row.props.role = .status;
-            _ = w.text(ui, try std.fmt.allocPrint(ui.arena, "No new terminal: {s}", .{p}));
-            if (w.button(ui, "dismiss", .{ .label = "Dismiss" })) app.problem = null;
-            ui.end();
+            ui.look(w.text(ui, try ui.arena.dupe(u8, p))).flex = 1;
+            if (w.button(ui, "dismiss", .{ .label = "Dismiss" })) {
+                app.gpa.free(p);
+                app.problem = null;
+                app.focus = .pane;
+            }
         }
+        if (app.tabs.items.len == 0) return ui.close();
         const tab = &app.tabs.items[app.current];
-        try app.part(ui, tab, tab.root, 1);
-        const pane = tab.active;
+        if (tab.zoomed) try app.canvas(ui, tab, tab.active, 1) else try app.part(ui, tab, tab.root, 1);
+        ui.windowTitle(try app.titleOf(ui.arena, tab, app.current));
+        try app.dialogs(ui, tab.active);
+        if (app.tabs.items.len > 0) app.active().send();
+    }
+
+    /// Everything that the user has to answer.
+    fn dialogs(app: *App, ui: *Ui, pane: *Pane) !void {
         if (pane.paste) |text| switch (forms.confirm(ui, "paste", .{ .title = "Paste several lines?", .message = "The program may run each line at once.", .ok = "Paste" })) {
-            .none => {},
+            .none => return,
             .ok => {
                 _ = try pane.screen.paste(text, true);
-                app.forget(pane);
+                app.drop(&pane.paste);
             },
-            else => app.forget(pane),
+            else => app.drop(&pane.paste),
         };
-        app.send(pane);
+        if (pane.clip) |text| {
+            var end = @min(text.len, 200);
+            while (end < text.len and text[end] & 0xC0 == 0x80) end -= 1;
+            const message = try std.fmt.allocPrint(ui.arena, "It is: {s}{s}", .{ text[0..end], if (end < text.len) "…" else "" });
+            switch (forms.confirm(ui, "clip", .{ .title = "Let the program fill the clipboard?", .message = message, .ok = "Allow", .other = "Always here" })) {
+                .none => return,
+                .ok, .other => |answer| {
+                    ui.copy(text);
+                    if (answer == .other) pane.screen.clipboard = .allow;
+                },
+                .cancel => {},
+            }
+            app.drop(&pane.clip);
+        }
+        const wanted = app.dialog orelse {
+            for (app.panes.items) |each| if (app.config.confirm_close and each.pty.guest() != null) {
+                ui.unsaved();
+                break;
+            };
+            if (ui.closeAsked()) app.dialog = .{ .close = .window };
+            return;
+        };
+        switch (wanted) {
+            .commands => try app.commands(ui),
+            .rename => {
+                const box = w.dialog(ui, "rename", "Rename tab", 360);
+                defer ui.end();
+                const field = w.fieldNode(ui, "name", .{ .name = "Name", .value = app.text.items, .placeholder = "As the program says" });
+                if (app.focus != .none) {
+                    ui.focus(field);
+                    app.asked = true;
+                }
+                if (ui.edited(field)) |text| try app.write(&app.text, text);
+                if (ui.dismissed(box)) app.shut() else if (ui.submitted(field)) {
+                    const tab = &app.tabs.items[app.current];
+                    if (tab.name) |old| app.gpa.free(old);
+                    tab.name = null;
+                    if (app.text.items.len > 0) tab.name = try app.gpa.dupe(u8, app.text.items);
+                    app.shut();
+                }
+            },
+            .close => |what| {
+                const name = for (app.panes.items) |each| {
+                    if (what == .terminal and each != pane) continue;
+                    if (what == .tab and app.tabs.items[app.current].root.find(each) == null) continue;
+                    if (each.pty.guest() != null) break each.pty.name(ui.arena) orelse "A program";
+                } else "A program";
+                switch (forms.confirm(ui, "close", .{ .title = "Close it anyway?", .message = try std.fmt.allocPrint(ui.arena, "{s} is still running and would end.", .{name}), .ok = "Close" })) {
+                    .none => {},
+                    .ok => {
+                        app.shut();
+                        switch (what) {
+                            .terminal => app.close(pane),
+                            .tab => app.closeTab(app.current),
+                            .window => while (app.panes.items.len > 0) app.close(app.panes.items[0]),
+                        }
+                        if (app.tabs.items.len == 0) ui.close();
+                    },
+                    else => app.shut(),
+                }
+            },
+            .link => |address| switch (forms.confirm(ui, "link", .{ .title = "Open this?", .message = try std.fmt.allocPrint(ui.arena, "{s}\nAddresses of this kind can start other programs.", .{address}), .ok = "Open", .other = "Copy" })) {
+                .none => {},
+                else => |answer| {
+                    if (answer == .ok) ui.openLink(address);
+                    if (answer == .other) ui.copy(address);
+                    app.shut();
+                },
+            },
+        }
+    }
+
+    fn drop(app: *App, text: *?[]const u8) void {
+        app.gpa.free(text.*.?);
+        text.* = null;
+        app.focus = .pane;
+    }
+
+    /// No dialog any more.
+    fn shut(app: *App) void {
+        if (app.dialog) |d| if (d == .link) app.gpa.free(d.link);
+        app.dialog = null;
+        app.focus = .pane;
+    }
+
+    fn write(app: *App, to: *std.ArrayList(u8), text: []const u8) !void {
+        const own = try app.gpa.dupe(u8, text);
+        defer app.gpa.free(own);
+        to.clearRetainingCapacity();
+        try to.appendSlice(app.gpa, own);
+    }
+
+    /// All that can be done, to choose from by typing a part of its name.
+    fn commands(app: *App, ui: *Ui) !void {
+        const box = w.dialog(ui, "commands", "Commands", 460);
+        defer ui.end();
+        const field = w.fieldNode(ui, "wanted", .{ .name = "Search commands", .value = app.text.items, .placeholder = "Type to search" });
+        if (app.focus != .none) {
+            ui.focus(field);
+            app.asked = true;
+        }
+        if (ui.edited(field)) |text| {
+            try app.write(&app.text, text);
+            app.row = 0;
+        }
+        var found: std.ArrayList(Action) = .empty;
+        for (std.enums.values(Action)) |action| {
+            const i = actions.info.get(action);
+            if (i.hidden or action == .command_palette) continue;
+            var words = std.mem.tokenizeScalar(u8, app.text.items, ' ');
+            while (words.next()) |word| {
+                if (std.ascii.indexOfIgnoreCase(i.title, word) == null) break;
+            } else try found.append(ui.arena, action);
+        }
+        if (ui.pressed(box, "ArrowDown")) app.row += 1;
+        if (ui.pressed(box, "ArrowUp")) app.row -|= 1;
+        if (ui.pressed(box, "PageDown")) app.row += 10;
+        if (ui.pressed(box, "PageUp")) app.row -|= 10;
+        app.row = @min(app.row, found.items.len -| 1);
+        var chosen: ?Action = if (ui.submitted(field) and found.items.len > 0) found.items[app.row] else null;
+        const row_height = 28;
+        const shown: usize = 10;
+        const list = ui.begin("found", .box, .{ .role = .listbox, .direction = .column, .height = .{ .number = shown * row_height } });
+        list.props.name = "Commands";
+        const top = ui.state("top", struct { at: f64 }, .{ .at = 0 });
+        const last: f64 = @floatFromInt(found.items.len -| shown);
+        _ = ui.scrolled(list, &top.at, last * row_height);
+        const seen = ui.state("seen", struct { row: usize }, .{ .row = 0 });
+        if (seen.row != app.row) top.at = std.math.clamp(top.at, @as(f64, @floatFromInt((app.row + 1) -| shown)) * row_height, @as(f64, @floatFromInt(app.row)) * row_height);
+        seen.row = app.row;
+        const first: usize = @intFromFloat(@min(last, @max(0, top.at / row_height)));
+        for (found.items[first..@min(found.items.len, first + shown)], first..) |action, i| {
+            const info = actions.info.get(action);
+            const item = ui.begin(@tagName(action), .box, .{ .role = .option, .interactive = .clickable, .tab_index = -1 });
+            defer ui.end();
+            item.props.name = info.title;
+            item.props.states = if (i == app.row) &.{"selected"} else &.{};
+            ui.dress(item, .menu_item);
+            ui.look(item).height = .{ .number = row_height };
+            _ = w.text(ui, info.title);
+            _ = ui.add(null, .box, .{ .flex = 1 });
+            if (ui.keysFor(info.name, null)) |keys| ui.dress(w.text(ui, w.keysLabel(ui, keys)), .menu_keys);
+            if (ui.clicked(item)) chosen = action;
+        }
+        ui.end();
+        if (found.items.len == 0) _ = w.text(ui, "Nothing has this name.");
+        if (ui.dismissed(box)) return app.shut();
+        if (chosen) |action| {
+            app.shut();
+            try app.run(ui, action);
+        }
+    }
+
+    /// What the programs asked for since the last time.
+    fn heed(app: *App, ui: *Ui) !void {
+        for (app.tabs.items, 0..) |*tab, i| for (app.panes.items) |pane| {
+            if (tab.root.find(pane) == null) continue;
+            const s = pane.screen;
+            const asks = &s.asks;
+            const watched = ui.active() and i == app.current and (tab.active == pane or !tab.zoomed);
+            if (watched) tab.marked = false;
+            var mark = asks.rang;
+            if (asks.notice) |n| if (!watched and app.config.notifications) {
+                ui.notify(if (n.title.len > 0) n.title else try app.titleOf(ui.arena, tab, i), n.body);
+                mark = true;
+            };
+            if (asks.ended) |e| if (e.after >= app.config.notify_after and (app.config.notify_finish == .always or (app.config.notify_finish == .unfocused and !watched))) {
+                ui.notify(if (e.code != null and e.code.? != 0) "A command failed" else "A command is done", try app.titleOf(ui.arena, tab, i));
+                mark = true;
+            };
+            if (mark and !watched) tab.marked = true;
+            if (mark and !ui.active()) ui.attention();
+            if (asks.clip) |c| {
+                if (c.selection) {
+                    if (s.clipboard == .allow) ui.copySelected(c.text);
+                } else if (s.clipboard == .allow) ui.copy(c.text) else {
+                    if (pane.clip) |old| app.gpa.free(old);
+                    pane.clip = null;
+                    pane.clip = try app.gpa.dupe(u8, c.text);
+                }
+            }
+            s.forget();
+        };
+    }
+
+    fn titleOf(app: *App, a: std.mem.Allocator, tab: *const Tab, i: usize) ![]const u8 {
+        _ = app;
+        if (tab.name) |n| return a.dupe(u8, n);
+        if (tab.active.title()) |v| return a.dupe(u8, v);
+        return tab.active.pty.name(a) orelse std.fmt.allocPrint(a, "Terminal {d}", .{i + 1});
     }
 
     fn part(app: *App, ui: *Ui, tab: *Tab, p: Part, flex: f32) !void {
@@ -239,69 +665,388 @@ pub const App = struct {
     }
 
     fn canvas(app: *App, ui: *Ui, tab: *Tab, pane: *Pane, flex: f32) !void {
-        const area = ui.add(pane.id, .canvas, .{ .role = .img, .interactive = .focusable, .cursor = .text, .flags = .{ .keys = true } });
+        const screen = pane.screen;
+        const area = ui.begin(pane.id, .canvas, .{ .role = .img, .interactive = .focusable, .flags = .{ .keys = true } });
         ui.look(area).flex = flex;
-        ui.look(area).background = .{ .literal = try hex(ui.arena, screens.color(pane.screen.colors.background)) };
+        ui.look(area).background = .{ .literal = try draw_mod.hex(ui.arena, if (screen.rows.items.len > 0) screens.color(screen.colors.background) else app.theme().bg) };
         area.props.name = if (pane.title()) |v| try ui.arena.dupe(u8, v) else "Terminal";
-        area.props.description = try pane.screen.words(ui.arena);
+        area.props.description = try screen.words(ui.arena);
         pane.node = area.id;
-        if (app.focus) {
+        if (app.focus == .pane) {
             if (pane == tab.active) {
                 ui.focus(area);
                 app.asked = true;
             }
         } else if (ui.focused(area)) tab.active = pane;
-        try app.input(ui, pane, area);
-        app.send(pane);
+        pane.used = pane == tab.active;
+        if (app.config.focus_follows_mouse and !pane.used and app.focus == .none and app.dialog == null and ui.hovered(area) and pane.typing == null) {
+            tab.active = pane;
+            app.focus = .pane;
+            ui.refresh();
+        }
+        const attended = ui.active() and ui.focused(area);
+        if (attended != pane.told) {
+            pane.told = attended;
+            try screen.attend(attended);
+        }
+        const cursor = try app.input(ui, pane, area);
+        ui.look(area).cursor = cursor;
+        // Blinks after a key, but not forever: that would keep the computer busy.
+        pane.lit = true;
+        if (ui.time()) |now| {
+            const since = now - (pane.touched orelse now);
+            if (pane.touched == null) pane.touched = now;
+            if (attended and !ui.host.view.still and screen.rows.items.len > 0 and screen.cursor.blinking and since < BLINKING) {
+                pane.lit = @mod(since, 2 * BLINK) < BLINK;
+                ui.wake(BLINK - @mod(since, BLINK));
+            }
+            if (screen.animate(now)) |after| ui.wake(after);
+            if (screen.holding != null and pane.waits(0.15)) ui.wake(150);
+        }
+        try app.menu(ui, pane, area);
+        ui.end();
+        try app.scrollBar(ui, pane, area);
+        if (pane.searching) try app.search(ui, pane, area);
+        pane.send();
     }
 
-    fn forget(app: *App, pane: *Pane) void {
-        app.gpa.free(pane.paste.?);
-        pane.paste = null;
-        app.focus = true;
+    fn menu(app: *App, ui: *Ui, pane: *Pane, area: *const Node) !void {
+        const list = [_]Action{ .copy, .paste, .select_all, .search, .open_links, .copy_output, .split_right, .split_down, .toggle_split_zoom, .rename_tab, .new_tab, .close_surface };
+        var items: [list.len]w.Item = undefined;
+        for (&items, list) |*item, action| {
+            const info = actions.info.get(action);
+            item.* = .{ .label = info.title, .action = info.name, .apart = action == .search or action == .split_right or action == .rename_tab };
+            if (action == .copy) item.disabled = !pane.screen.selecting();
+        }
+        if (w.contextMenu(ui, area, "Terminal", &items)) |i| {
+            app.focus = .pane;
+            app.tabs.items[app.current].active = pane;
+            try app.run(ui, list[i]);
+        }
     }
 
-    fn openShown(app: *App, where: @typeInfo(@TypeOf(open)).@"fn".params[1].type.?) void {
-        app.problem = null;
-        app.open(where) catch |err| {
-            app.problem = @errorName(err);
-        };
+    fn scrollBar(app: *App, ui: *Ui, pane: *Pane, area: *const Node) !void {
+        const place = pane.screen.place();
+        pane.bar = null;
+        if (app.config.scrollbar == .never or place.total <= place.len) return;
+        ui.group(pane.id);
+        defer ui.endGroup();
+        const track = ui.add("bar", .box, .{ .interactive = .clickable, .tab_index = -1, .width = .{ .number = 10 }, .place = .{ .side = .over, .@"align" = .end, .align_y = .fill } });
+        ui.extra(track).place.?.anchor = area.id;
+        // A wheel, keys and commands do the same, so it is only for the pointer.
+        track.props.name = "Scroll";
+        const height = pane.bounds.height;
+        if (ui.dragged(track)) |by| {
+            const r = pane.thumb(height);
+            const box = if (ui.host.frame) |*f| f.bounds(track.id) orelse return else return;
+            if (pane.grabbed == null) {
+                const y = ui.host.pointer[1] - box.y;
+                // Beside the handle, it comes to the pointer.
+                pane.grabbed = if (y >= r[0] and y < r[0] + r[1]) r[0] else y - r[1] / 2;
+            }
+            const free: f32 = @floatFromInt(place.total - place.len);
+            const to = std.math.clamp((pane.grabbed.? + by[1]) / @max(1, height - r[1]), 0, 1);
+            pane.screen.scrollTo(@intFromFloat(@round(to * free)));
+        }
+        if (pane.grabbed != null and !ui.held(track)) {
+            pane.grabbed = null;
+            app.focus = .pane;
+        }
+        const away = place.offset + place.len < place.total;
+        pane.bar = if (ui.hovered(track) or pane.grabbed != null) .wide else if (away) .thin else null;
     }
 
-    fn commands(app: *App, ui: *Ui) void {
+    fn search(app: *App, ui: *Ui, pane: *Pane, area: *const Node) !void {
+        const screen = pane.screen;
+        ui.group(pane.id);
+        defer ui.endGroup();
+        const box = ui.begin("search", .box, .{ .role = .group, .direction = .row, .@"align" = .center, .gap = 6, .place = .{ .side = .over, .@"align" = .end, .gap = 8 } });
+        defer ui.end();
+        ui.dress(box, .panel);
+        ui.extra(box).place.?.anchor = area.id;
+        ui.look(box).padding = .{ .uniform = 6 };
+        ui.look(box).direction = .row;
+        ui.look(box).@"align" = .center;
+        ui.look(box).width = .{ .number = @min(380, @max(200, pane.bounds.width - 32)) };
+        const field = w.fieldNode(ui, "text", .{ .name = "Search", .value = pane.query.items, .placeholder = "Search" });
+        ui.look(field).flex = 1;
+        ui.look(field).min_width = 60;
+        if (app.focus == .field and app.dialog == null and app.tabs.items[app.current].active == pane) {
+            ui.focus(field);
+            app.asked = true;
+        }
+        if (ui.edited(field)) |text| {
+            try app.write(&pane.query, text);
+            try screen.find(pane.query.items);
+            pane.jump = true;
+        }
+        const back = ui.modifiers() & Mod.shift != 0;
+        const next = ui.submitted(field);
+        var up = next and !back or ui.pressed(box, "ArrowUp");
+        const down = next and back or ui.pressed(box, "ArrowDown");
+        const done = screen.searchOn(8);
+        if (!done) ui.wake(0);
+        var found = screen.found();
+        if (pane.jump and found.count > 0 and (done or found.count > 50)) {
+            pane.jump = false;
+            up = true;
+        }
+        if (up or down) {
+            screen.seek(up);
+            found = screen.found();
+        }
+        const count = if (pane.query.items.len == 0) "" else if (found.count == 0) (if (done) "None" else "…") else if (found.at) |at| try std.fmt.allocPrint(ui.arena, "{d} of {d}", .{ at + 1, found.count }) else try std.fmt.allocPrint(ui.arena, "{d}", .{found.count});
+        const said = w.text(ui, count);
+        said.props.role = .status;
+        ui.look(said).min_width = 64;
+        if (w.button(ui, "older", .{ .label = "Previous match", .icon = .arrow_left, .icon_only = true })) screen.seek(true);
+        if (w.button(ui, "newer", .{ .label = "Next match", .icon = .arrow_right, .icon_only = true })) screen.seek(false);
+        if (w.button(ui, "done", .{ .label = "Close search", .icon = .close, .icon_only = true }) or ui.pressed(box, "Escape")) {
+            pane.searching = false;
+            pane.query.clearRetainingCapacity();
+            try screen.find("");
+            app.focus = .pane;
+            ui.refresh();
+        }
+    }
+
+    // ── What the user can do ──────────────────────────────────────────
+
+    fn run(app: *App, ui: *Ui, action: Action) !void {
         const n = app.tabs.items.len;
         if (n == 0) return;
-        if (ui.command("tab.new", "ctrl+shift+t")) app.openShown(.tab);
-        if (ui.command("split.beside", "ctrl+shift+o")) app.openShown(.beside);
-        if (ui.command("split.below", "ctrl+shift+e")) app.openShown(.below);
-        if (ui.command("tab.next", "ctrl+Tab") or ui.command("tab.right", "ctrl+PageDown")) app.go((app.current + 1) % n);
-        if (ui.command("tab.previous", "ctrl+shift+Tab") or ui.command("tab.left", "ctrl+PageUp")) app.go((app.current + n - 1) % n);
-        inline for (.{ .{ "left", "ArrowLeft", -1, 0 }, .{ "right", "ArrowRight", 1, 0 }, .{ "up", "ArrowUp", 0, -1 }, .{ "down", "ArrowDown", 0, 1 } }) |d| {
-            if (ui.command("split." ++ d[0], "ctrl+alt+" ++ d[1])) app.toward(d[2], d[3]);
+        const tab = &app.tabs.items[app.current];
+        const pane = tab.active;
+        const screen = pane.screen;
+        switch (action) {
+            .new_tab => app.openShown(.tab, null),
+            .split_right => app.openShown(.beside, null),
+            .split_down => app.openShown(.below, null),
+            .split => app.openShown(if (pane.bounds.width >= pane.bounds.height) .beside else .below, null),
+            .new_window => app.window(ui) catch |err| app.fail("No new window: {t}", .{err}),
+            .close_surface => app.closeAsk(ui, .terminal),
+            .close_tab => app.closeAsk(ui, .tab),
+            .next_tab => app.go((app.current + 1) % n),
+            .previous_tab => app.go((app.current + n - 1) % n),
+            .move_tab_left => app.move(app.current, (app.current + n - 1) % n),
+            .move_tab_right => app.move(app.current, (app.current + 1) % n),
+            .tab_1, .tab_2, .tab_3, .tab_4, .tab_5, .tab_6, .tab_7, .tab_8 => {
+                const i = @intFromEnum(action) - @intFromEnum(Action.tab_1);
+                if (i < n) app.go(i);
+            },
+            .last_tab => app.go(n - 1),
+            .next_split, .previous_split => {
+                var at: usize = 0;
+                var mine: std.ArrayList(*Pane) = .empty;
+                try leaves(tab.root, ui.arena, &mine);
+                for (mine.items, 0..) |each, i| if (each == pane) {
+                    at = i;
+                };
+                const count = mine.items.len;
+                tab.active = mine.items[if (action == .next_split) (at + 1) % count else (at + count - 1) % count];
+                if (count > 1) tab.zoomed = false;
+                app.focus = .pane;
+            },
+            .split_to_left => app.toward(-1, 0),
+            .split_to_right => app.toward(1, 0),
+            .split_to_up => app.toward(0, -1),
+            .split_to_down => app.toward(0, 1),
+            .grow_left => _ = nudge(tab.root, pane, false, -4),
+            .grow_right => _ = nudge(tab.root, pane, false, 4),
+            .grow_up => _ = nudge(tab.root, pane, true, -4),
+            .grow_down => _ = nudge(tab.root, pane, true, 4),
+            .equalize_splits => _ = even(tab.root, null),
+            .toggle_split_zoom => {
+                tab.zoomed = !tab.zoomed and tab.root == .split;
+                app.focus = .pane;
+            },
+            .copy => if (try screen.selected(ui.arena)) |text| ui.copy(text),
+            .paste => ui.paste(),
+            .paste_selection => ui.pasteSelected(),
+            .select_all => screen.selectAll(),
+            .search => {
+                pane.searching = true;
+                app.focus = .field;
+            },
+            .search_next => screen.seek(true),
+            .search_previous => screen.seek(false),
+            .open_links, .copy_links => try app.hint(pane, action == .copy_links),
+            .line_up => screen.lines(-1),
+            .line_down => screen.lines(1),
+            .page_up => screen.page(false),
+            .page_down => screen.page(true),
+            .top => screen.edge(false),
+            .bottom => screen.edge(true),
+            .previous_prompt => screen.prompts(-1),
+            .next_prompt => screen.prompts(1),
+            .show_scrollback => if (try screen.everything(ui.arena)) |text| app.pager(ui, text, true),
+            .show_output => if (try screen.output(ui.arena, true)) |text| app.pager(ui, text, false) else app.fail("There is no last output. The shell has to tell where commands begin.", .{}),
+            .copy_output => if (try screen.output(ui.arena, false)) |text| ui.copy(text) else app.fail("There is no last output. The shell has to tell where commands begin.", .{}),
+            .clear_screen => if (!screen.alone()) {
+                screen.feed("\x1b[H\x1b[2J\x1b[3J");
+                // The shell shows its prompt again.
+                try screen.say("\x0c");
+            },
+            .reset => {
+                screen.feed("\x1bc");
+                screen.progress = null;
+                try screen.say("\x0c");
+            },
+            .larger => app.text_size = @min(100, app.text_size + 1),
+            .smaller => app.text_size = @max(5, app.text_size - 1),
+            .standard_size => app.text_size = app.config.font_size,
+            .toggle_fullscreen => ui.fullscreen(),
+            .toggle_theme => {
+                app.dark = !app.dark;
+                for (app.panes.items) |each| each.theme(app.theme());
+            },
+            .rename_tab => {
+                try app.write(&app.text, tab.name orelse "");
+                app.dialog = .rename;
+                app.focus = .field;
+            },
+            .command_palette => {
+                app.text.clearRetainingCapacity();
+                app.row = 0;
+                app.dialog = .commands;
+                app.focus = .field;
+            },
+            .open_config => app.edit() catch |err| app.fail("The settings cannot be opened: {t}", .{err}),
+            .reload_config => {
+                if (app.problem) |p| app.gpa.free(p);
+                app.problem = null;
+                try app.reload();
+            },
         }
-        const pane = app.active();
-        if (ui.command("edit.copy", "ctrl+shift+c")) if (pane.screen.selected(ui.arena) catch null) |text| ui.copy(text);
-        if (ui.command("edit.paste", "ctrl+shift+v")) ui.paste();
-        if (ui.command("scroll.up", "shift+PageUp")) pane.screen.page(false);
-        if (ui.command("scroll.down", "shift+PageDown")) pane.screen.page(true);
-        if (ui.command("text.larger", "ctrl+=") or ui.command(null, "ctrl++")) app.text_size = @min(40, app.text_size + 1);
-        if (ui.command("text.smaller", "ctrl+-")) app.text_size = @max(7, app.text_size - 1);
-        if (ui.command("text.standard", "ctrl+0")) app.text_size = 14;
-        if (ui.command("theme.other", "ctrl+shift+l")) {
-            app.dark = !app.dark;
-            for (app.panes.items) |each| each.screen.paint(app.theme()) catch {};
+        pane_send(app);
+    }
+
+    fn pane_send(app: *App) void {
+        for (app.panes.items) |pane| pane.send();
+    }
+
+    fn leaves(p: Part, a: std.mem.Allocator, out: *std.ArrayList(*Pane)) !void {
+        switch (p) {
+            .pane => |pane| try out.append(a, pane),
+            .split => |s| for (s.parts) |each| try leaves(each, a, out),
         }
-        if (ui.command("terminal.close", "ctrl+shift+w")) app.close(pane);
+    }
+
+    fn openShown(app: *App, where: Where, program: ?[]const []const u8) void {
+        app.openWith(where, program) catch |err| app.fail("No new terminal: {t}", .{err});
+    }
+
+    fn closeAsk(app: *App, ui: *Ui, what: @FieldType(Dialog, "close")) void {
+        const tab = &app.tabs.items[app.current];
+        const busy = app.config.confirm_close and for (app.panes.items) |pane| {
+            if (if (what == .tab) tab.root.find(pane) == null else pane != tab.active) continue;
+            if (pane.pty.guest() != null) break true;
+        } else false;
+        if (busy) {
+            app.dialog = .{ .close = what };
+            return;
+        }
+        if (what == .tab) app.closeTab(app.current) else app.close(tab.active);
+        if (app.tabs.items.len == 0) ui.close();
+    }
+
+    /// Another window is another process, so that one cannot end the other.
+    fn window(app: *App, ui: *Ui) !void {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(ui.arena, try std.process.executablePathAlloc(app.io, ui.arena));
+        try argv.appendSlice(ui.arena, app.command);
+        const folder = app.active().pty.folder(ui.arena);
+        const child = try app.gpa.create(std.process.Child);
+        errdefer app.gpa.destroy(child);
+        child.* = try std.process.spawn(app.io, .{ .argv = argv.items, .cwd = if (folder) |f| .{ .path = f } else .inherit });
+        const Wait = struct {
+            fn wait(gpa: std.mem.Allocator, io: std.Io, c: *std.process.Child) void {
+                _ = c.wait(io) catch {};
+                gpa.destroy(c);
+            }
+        };
+        (try std.Thread.spawn(.{}, Wait.wait, .{ app.gpa, app.io, child })).detach();
+    }
+
+    /// Show text in the user's pager, in a tab of its own.
+    fn pager(app: *App, ui: *Ui, text: []const u8, last: bool) void {
+        const dir = if (std.c.getenv("XDG_RUNTIME_DIR")) |d| std.mem.span(d) else "/tmp";
+        app.pagerIn(ui, text, last, dir) catch |err| app.fail("No pager: {t}", .{err});
+    }
+
+    fn pagerIn(app: *App, ui: *Ui, text: []const u8, last: bool, dir: []const u8) !void {
+        var random: [8]u8 = undefined;
+        app.io.random(&random);
+        const file = try std.fmt.allocPrint(ui.arena, "{s}/vp-{x}", .{ dir, std.mem.readInt(u64, &random, .little) });
+        try std.Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = text, .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) } });
+        // Nobody but the pager has it from here on.
+        const run_it = "exec 3<\"$1\"; rm -f \"$1\"; exec less -R $2 <&3";
+        app.openShown(.tab, &.{ "/bin/sh", "-c", run_it, "sh", file, if (last) "+G" else "+g" });
+    }
+
+    fn edit(app: *App) !void {
+        const file = app.file orelse return error.NoFile;
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDirPath(app.io, std.fs.path.dirname(file).?);
+        cwd.writeFile(app.io, .{ .sub_path = file, .data = config_mod.TEMPLATE, .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
+        app.openShown(.tab, &.{ "/bin/sh", "-c", "exec ${VISUAL:-${EDITOR:-vi}} \"$1\"", "sh", file });
+    }
+
+    fn hint(app: *App, pane: *Pane, copy: bool) !void {
+        pane.unhint();
+        var h: Hints = .{ .arena = .init(app.gpa), .links = &.{}, .length = 1, .copy = copy };
+        errdefer h.arena.deinit();
+        h.links = try pane.screen.addresses(h.arena.allocator());
+        const n = Hints.LETTERS.len;
+        if (h.links.len == 0) {
+            h.arena.deinit();
+            return app.fail("There are no links on the screen.", .{});
+        }
+        h.links = h.links[0..@min(h.links.len, n * n)];
+        if (h.links.len > n) h.length = 2;
+        pane.hints = h;
+        app.focus = .pane;
+    }
+
+    /// A key while letters are on the links.
+    fn choose(app: *App, ui: *Ui, pane: *Pane, k: vp.ui.Keystroke) !void {
+        if (k.phase == .release or vp.ui.keys.modifierOnly(k.key)) return;
+        const h = &pane.hints.?;
+        const letter = if (k.key.len == 1) std.ascii.toLower(k.key[0]) else 0;
+        const hit = for (h.links, 0..) |l, i| {
+            const name = h.name(i);
+            if (h.typed == 0 and name[0] == letter or h.typed == 1 and name[0] == h.first and name[1] == letter) break l;
+        } else return pane.unhint();
+        h.typed += 1;
+        h.first = letter;
+        if (h.typed < h.length) return;
+        if (h.copy) ui.copy(hit.address) else try app.follow(ui, hit.address);
+        pane.unhint();
+    }
+
+    fn follow(app: *App, ui: *Ui, address: []const u8) !void {
+        if (links.harmless(address)) return ui.openLink(address);
+        app.shut();
+        app.dialog = .{ .link = try app.gpa.dupe(u8, address) };
+        ui.refresh();
     }
 
     fn go(app: *App, i: usize) void {
         app.current = i;
-        app.focus = true;
+        app.tabs.items[i].marked = false;
+        app.focus = .pane;
+    }
+
+    fn move(app: *App, from: usize, to: usize) void {
+        const tab = app.tabs.orderedRemove(from);
+        app.tabs.insertAssumeCapacity(to, tab);
+        if (app.current == from) app.current = to else if (from < app.current and to >= app.current) app.current -= 1 else if (from > app.current and to <= app.current) app.current += 1;
     }
 
     /// To the closest terminal on this side.
     fn toward(app: *App, x: f32, y: f32) void {
         const tab = &app.tabs.items[app.current];
+        tab.zoomed = false;
         const from = tab.active.bounds;
         var best: f32 = std.math.inf(f32);
         for (app.panes.items) |pane| {
@@ -317,33 +1062,77 @@ pub const App = struct {
                 tab.active = pane;
             }
         }
-        app.focus = true;
+        app.focus = .pane;
     }
 
     fn strip(app: *App, ui: *Ui) !void {
-        const labels = try ui.arena.alloc([]const u8, app.tabs.items.len);
-        for (labels, app.tabs.items, 1..) |*label, tab, n| {
-            const title = tab.active.title() orelse {
-                label.* = try std.fmt.allocPrint(ui.arena, "Terminal {d}", .{n});
-                continue;
-            };
+        const list = ui.begin("tabs", .box, .{ .role = .tablist });
+        defer ui.end();
+        ui.dress(list, .tabs);
+        list.props.name = "Terminals";
+        const n = app.tabs.items.len;
+        if (ui.pressed(list, "ArrowRight")) app.go((app.current + 1) % n);
+        if (ui.pressed(list, "ArrowLeft")) app.go((app.current + n - 1) % n);
+        var gone: ?usize = null;
+        var moved: ?[2]usize = null;
+        for (app.tabs.items, 0..) |*tab, i| {
+            const node = ui.begin(tab.id, .box, .{ .role = .tab, .interactive = .clickable });
+            defer ui.end();
+            tab.node = node.id;
+            const on: []const []const u8 = if (i == app.current) &.{"selected"} else &.{};
+            const title = try app.titleOf(ui.arena, tab, i);
+            node.props.name = title;
+            node.props.states = on;
+            node.props.tab_index = if (i == app.current) 0 else -1;
+            ui.dress(node, .tab);
             var end = @min(title.len, 40);
             while (end < title.len and title[end] & 0xC0 == 0x80) end -= 1;
-            label.* = try std.fmt.allocPrint(ui.arena, "{s}{s}", .{ title[0..end], if (end < title.len) "…" else "" });
+            const percent = if (tab.active.screen.progress) |p| (if (p.percent) |v| try std.fmt.allocPrint(ui.arena, "{d}%  ", .{v}) else "… ") else "";
+            const label = w.text(ui, try std.fmt.allocPrint(ui.arena, "{s}{s}{s}{s}", .{ if (tab.marked) "● " else "", percent, title[0..end], if (end < title.len) "…" else "" }));
+            label.props.states = on;
+            ui.dress(label, .tab_label);
+            if (ui.clicked(node)) {
+                app.go(i);
+                if (ui.clicks() == 2) try app.run(ui, .rename_tab);
+            }
+            if (ui.input.button) |b| if (b.now.which == .middle) if (ui.otherButton(node)) |o| {
+                if (o.down) gone = i;
+            };
+            // Dragged over another one, it takes its place.
+            if (ui.dragged(node)) |by| if (@abs(by[0]) > 4) for (app.tabs.items, 0..) |other, to| {
+                if (to == i) continue;
+                const f = if (ui.host.frame) |*f| f else break;
+                const r = f.bounds(other.node) orelse continue;
+                const x = ui.host.pointer[0];
+                if (if (to > i) x > r.x + r.width / 2 and x < r.x + r.width else x < r.x + r.width / 2 and x > r.x) moved = .{ i, to };
+            };
         }
-        if (w.tabs(ui, "tabs", "Terminals", labels, app.current)) |i| app.go(i);
+        if (w.button(ui, "new", .{ .label = "New tab", .icon = .plus, .icon_only = true })) app.openShown(.tab, null);
+        if (moved) |m| {
+            app.move(m[0], m[1]);
+            ui.refresh();
+        }
+        if (gone) |i| {
+            app.go(i);
+            app.closeAsk(ui, .tab);
+        }
     }
 
     fn cellAt(app: *const App, pane: *const Pane, p: [2]f32) [2]u16 {
-        const x = std.math.clamp((p[0] - PADDING) / app.cell[0], 0, @as(f32, @floatFromInt(pane.size.cols -| 1)));
-        const y = std.math.clamp((p[1] - PADDING) / app.cell[1], 0, @as(f32, @floatFromInt(pane.size.rows -| 1)));
+        const x = std.math.clamp((p[0] - app.config.padding[0]) / app.cell[0], 0, @as(f32, @floatFromInt(pane.size.cols -| 1)));
+        const y = std.math.clamp((p[1] - app.config.padding[1]) / app.cell[1], 0, @as(f32, @floatFromInt(pane.size.rows -| 1)));
         return .{ @intFromFloat(x), @intFromFloat(y) };
     }
 
-    fn input(app: *App, ui: *Ui, pane: *Pane, area: *const vp.ui.Node) !void {
+    /// Keys and the pointer. Returns the pointer to show.
+    fn input(app: *App, ui: *Ui, pane: *Pane, area: *const Node) !vp.types.Cursor {
         const screen = pane.screen;
         if (ui.keystroke(area)) |k| {
-            if (k.key.len > 0) {
+            if (k.phase != .release) pane.touched = ui.time();
+            if (pane.hints != null) {
+                try app.choose(ui, pane, k);
+            } else if (k.key.len > 0) {
+                if (app.config.hide_mouse and k.text.len > 0) pane.typing = ui.host.pointer;
                 try screen.press(.{
                     .name = k.key,
                     .text = k.text,
@@ -360,203 +1149,130 @@ pub const App = struct {
                 });
             } else if (!k.pasted) {
                 try screen.say(k.text);
-            } else if (!try screen.paste(k.text, false)) {
+            } else if (!try screen.paste(k.text, !app.config.paste_protection)) {
                 if (pane.paste) |old| app.gpa.free(old);
                 pane.paste = null;
                 pane.paste = try app.gpa.dupe(u8, k.text);
             }
         }
-        const box = if (ui.host.frame) |*f| f.bounds(area.id) orelse return else return;
-        const pointer = [2]f32{ ui.host.pointer[0] - box.x, ui.host.pointer[1] - box.y };
-        const pixels = [2]f32{ @max(0, (pointer[0] - PADDING) * app.scale), @max(0, (pointer[1] - PADDING) * app.scale) };
+        pane.link = null;
+        const box = if (ui.host.frame) |*f| f.bounds(area.id) orelse return .text else return .text;
+        const place = ui.host.pointer;
+        const pointer = [2]f32{ place[0] - box.x, place[1] - box.y };
+        const pixels = [2]f32{ @max(0, (pointer[0] - app.config.padding[0]) * app.scale), @max(0, (pointer[1] - app.config.padding[1]) * app.scale) };
         const at = app.cellAt(pane, pointer);
-        if (ui.wheel(area)) |by| try screen.wheel(by[1] / WHEEL_ROW, pixels);
+        const held = ui.host.viewer.core.modifiers;
+        if (ui.wheel(area)) |by| {
+            pane.unhint();
+            if (held & Mod.control != 0) {
+                app.text_size = std.math.clamp(app.text_size - std.math.sign(by[1]), 5, 100);
+            } else try screen.wheel(by[1] / WHEEL_ROW * app.config.scroll_speed, pixels);
+        }
         // Shift leaves the pointer to the user, as in other terminals.
-        const theirs = screen.watched() and ui.host.viewer.core.modifiers & Mod.shift == 0;
-        const L = screens.c.GHOSTTY_MOUSE_BUTTON_LEFT;
+        const theirs = screen.watched() and held & Mod.shift == 0;
+        const C = screens.c;
+        const changed = pane.at == null or pane.at.?[0] != at[0] or pane.at.?[1] != at[1];
+        // Links show while Control is held.
+        if (!theirs and held & Mod.control != 0 and !pane.held and pane.hints == null) if (ui.pointerIn(area)) |_| {
+            for (try screen.addresses(ui.arena)) |l| if (l.covers(at[0], at[1])) {
+                pane.link = l;
+            };
+        };
         if (ui.dragged(area)) |_| {
-            const moved = pane.at == null or pane.at.?[0] != at[0] or pane.at.?[1] != at[1];
             if (!pane.held) {
                 pane.held = true;
-                if (theirs) try screen.point(.press, L, pixels, true) else screen.select(at[0], at[1], ui.clicks());
-            } else if (moved) {
-                if (theirs) try screen.point(.motion, L, pixels, true) else screen.selectTo(at[0], at[1]);
+                pane.unhint();
+                if (theirs) {
+                    try screen.point(.press, C.GHOSTTY_MOUSE_BUTTON_LEFT, pixels, true);
+                } else if (pane.link) |l| {
+                    if (pane.opening) |old| app.gpa.free(old);
+                    pane.opening = null;
+                    pane.opening = try app.gpa.dupe(u8, l.address);
+                } else if (held & Mod.shift != 0 and !screen.watched() and screen.selecting() and screen.anchor != null) {
+                    screen.selectTo(at[0], at[1], false);
+                } else screen.select(at[0], at[1], ui.clicks());
+            } else if (changed) {
+                if (pane.opening) |old| {
+                    app.gpa.free(old);
+                    pane.opening = null;
+                    screen.select(at[0], at[1], 1);
+                } else if (theirs) try screen.point(.motion, C.GHOSTTY_MOUSE_BUTTON_LEFT, pixels, true) else screen.selectTo(at[0], at[1], held & Mod.alt != 0);
             }
             pane.at = at;
         }
+        if (pane.held and !theirs and ui.held(area) and pane.opening == null) {
+            // Past the edge there is more.
+            const by: isize = if (pointer[1] < 0) -1 else if (pointer[1] > box.height) 1 else 0;
+            if (by != 0) {
+                const far = if (by < 0) -pointer[1] else pointer[1] - box.height;
+                screen.lines(by * @as(isize, @intFromFloat(1 + @min(20, far / 20))));
+                screen.selectTo(at[0], at[1], held & Mod.alt != 0);
+                ui.wake(40);
+            }
+        }
         if (pane.held and !ui.held(area)) {
             pane.held = false;
-            if (theirs) try screen.point(.release, L, pixels, false);
+            if (pane.opening) |address| {
+                pane.opening = null;
+                defer app.gpa.free(address);
+                try app.follow(ui, try ui.arena.dupe(u8, address));
+            } else if (theirs) {
+                try screen.point(.release, C.GHOSTTY_MOUSE_BUTTON_LEFT, pixels, false);
+            } else if (app.config.copy_on_select != .false) if (try screen.selected(ui.arena)) |text| {
+                ui.copySelected(text);
+                if (app.config.copy_on_select == .clipboard) ui.copy(text);
+            };
         }
+        if (ui.input.button) |b| if (theirs or b.now.which == .middle) if (ui.otherButton(area)) |o| {
+            if (theirs) {
+                try screen.point(if (o.down) .press else .release, if (o.which == .middle) C.GHOSTTY_MOUSE_BUTTON_MIDDLE else C.GHOSTTY_MOUSE_BUTTON_RIGHT, pixels, o.down);
+            } else if (o.down and app.config.middle_click == .@"primary-paste") {
+                app.tabs.items[app.current].active = pane;
+                app.focus = .pane;
+                ui.pasteSelected();
+            }
+        };
         if (theirs and !pane.held) if (ui.pointerIn(area)) |_| {
-            if (pane.at == null or pane.at.?[0] != at[0] or pane.at.?[1] != at[1]) try screen.point(.motion, 0, pixels, false);
+            if (changed) try screen.point(.motion, 0, pixels, false);
             pane.at = at;
         };
+        if (pane.typing) |from| {
+            if (std.mem.eql(f32, &from, &place)) return .none;
+            pane.typing = null;
+        }
+        if (pane.link != null) return .pointer;
+        return shapeOf(screen.shape(), theirs);
     }
 
     // ── Drawing, after the page is laid out ───────────────────────────
 
     pub fn draw(app: *App, host: *vp.ui.Host, scale: f32) !void {
+        for (app.left.items) |slot| host.viewer.pictures.remove(slot);
+        app.left.clearRetainingCapacity();
         if (app.tabs.items.len == 0) return;
-        if (app.asked) app.focus = false;
-        const root = &app.tabs.items[app.current].root;
-        for (app.panes.items) |pane| if (root.find(pane) != null) try app.drawPane(host, pane, scale);
-    }
-
-    fn drawPane(app: *App, host: *vp.ui.Host, pane: *Pane, scale: f32) !void {
-        const screen = pane.screen;
-        const frame = &host.frame.?;
-        const area = vp.Surface.get(&frame.tree, pane.node) orelse return;
-        pane.bounds = area.bounds;
-        const stack = host.view.stack.?;
-        const face = stack.faces.?.get(FACE);
-        const plain: vp.text_stack.ShapeOptions = .{ .size = face.size, .family = face.family };
-        const metrics = stack.measureLine("M" ** 16, plain);
-        app.scale = scale;
-        // Whole pixels up and down, so that lines and blocks meet.
-        app.cell = .{ metrics.width / 16, @max(1, @round(face.size * 1.3 * scale)) / scale };
-        const cols = @max(2, (area.bounds.width - 2 * PADDING) / app.cell[0]);
-        const rows = @max(1, (area.bounds.height - 2 * PADDING) / app.cell[1]);
-        const size: Pty.Size = .{ .cols = @intFromFloat(@min(cols, 1000)), .rows = @intFromFloat(@min(rows, 1000)), .width = @intFromFloat(@min(area.bounds.width * scale, 65535)), .height = @intFromFloat(@min(area.bounds.height * scale, 65535)) };
-        if (!std.meta.eql(size, pane.size)) {
-            pane.size = size;
-            try screen.resize(size.cols, size.rows, .{ @intFromFloat(@max(1, @round(app.cell[0] * scale))), @intFromFloat(@max(1, app.cell[1] * scale)) });
-            pane.pty.resize(size);
-            app.send(pane);
-        }
-        try screen.update();
-
-        const a = frame.arena;
-        const pen: Pen = .{ .app = app, .area = area, .a = a, .line_height = app.cell[1] / face.size, .size = face.size };
-        const accent: screens.Color = if (app.dark) .{ 58, 82, 128 } else .{ 173, 207, 255 };
-        for (screen.rows.items, 0..) |*row, y| {
-            for (row.backs.items) |s| try pen.fill(s, y, s.color);
-            if (row.chosen) |r| try pen.fill(.{ .col = r[0], .cols = r[1] + 1 - r[0], .color = accent }, y, accent);
-            for (row.runs.items) |*run| {
-                if (app.fonts) |f| if (run.drawn == 0 and run.text[0] >= 0x80) f.need(f.context, firstOf(run.text));
-                try pen.write(run, y, run.color);
-            }
-            for (row.lines.items) |l| try pen.line(l, y);
-        }
-        const cur = &screen.cursor;
-        if (cur.viewport_has_value) {
-            const x = cur.viewport_x - @intFromBool(cur.wide_tail);
-            const at = pen.cellBox(x, cur.viewport_y, 1);
-            const focused = host.viewer.core.focus_node == pane.node;
-            if (focused) host.caret = .{ .x = area.bounds.x + at.x, .y = area.bounds.y + at.y, .width = at.width, .height = at.height };
-            if (cur.visible) try pen.cursor(screen, x, focused);
+        if (app.asked) app.focus = .none;
+        const tab = &app.tabs.items[app.current];
+        for (app.panes.items) |pane| {
+            if (if (tab.zoomed) pane == tab.active else tab.root.find(pane) != null) try draw_mod.pane(app, host, pane, scale);
         }
     }
 };
 
-const Pen = struct {
-    app: *const App,
-    area: vp.Surface,
-    a: std.mem.Allocator,
-    size: f32,
-    line_height: f32,
-
-    /// To the nearest pixel, so that neighbors share their edge.
-    fn snap(p: Pen, v: f32, from: f32) f32 {
-        return @round((v + from) * p.app.scale) / p.app.scale - from;
-    }
-
-    fn cellBox(p: Pen, col: usize, row: usize, cols: usize) Rect {
-        const b = p.area.bounds;
-        const x0 = p.snap(PADDING + @as(f32, @floatFromInt(col)) * p.app.cell[0], b.x);
-        const x1 = p.snap(PADDING + @as(f32, @floatFromInt(col + cols)) * p.app.cell[0], b.x);
-        const y0 = p.snap(PADDING + @as(f32, @floatFromInt(row)) * p.app.cell[1], b.y);
-        return .{ .x = x0, .y = y0, .width = x1 - x0, .height = p.app.cell[1] };
-    }
-
-    fn box(p: Pen, r: Rect, color: screens.Color) !void {
-        try p.area.draw(.box, r, .{ .background = .{ .literal = try hex(p.a, color) } });
-    }
-
-    fn fill(p: Pen, s: screens.Span, row: usize, color: screens.Color) !void {
-        try p.box(p.cellBox(s.col, row, s.cols), color);
-    }
-
-    fn write(p: Pen, run: *const screens.Run, row: usize, color: screens.Color) !void {
-        const r = p.cellBox(run.col, row, run.cols);
-        if (run.drawn != 0) return p.character(run.drawn, r, color);
-        // The rows are read again before this frame is gone.
-        try p.area.draw(.text, .{ .x = PADDING + @as(f32, @floatFromInt(run.col)) * p.app.cell[0], .y = r.y, .width = @as(f32, @floatFromInt(run.cols + 2)) * p.app.cell[0], .height = r.height }, .{
-            .content = try p.a.dupe(u8, run.text),
-            .face = if (run.bold) BOLD else FACE,
-            .line_height = p.line_height,
-            .italic = if (run.italic) true else null,
-            .color = .{ .literal = try hex(p.a, color) },
-        });
-    }
-
-    fn line(p: Pen, l: screens.Line, row: usize) !void {
-        const r = p.cellBox(l.span.col, row, l.span.cols);
-        const thick = @max(1, @round(p.size / 14 * p.app.scale)) / p.app.scale;
-        const y = switch (l.kind) {
-            .under => r.height - 2 * thick,
-            .twice => r.height - 3 * thick,
-            .through => p.snap(r.height * 0.55, 0),
-            .over => 0,
-        };
-        try p.box(.{ .x = r.x, .y = r.y + y, .width = r.width, .height = thick }, l.span.color);
-        if (l.kind == .twice) try p.box(.{ .x = r.x, .y = r.y + y + 2 * thick, .width = r.width, .height = thick }, l.span.color);
-    }
-
-    fn character(p: Pen, letter: u21, r: Rect, color: screens.Color) !void {
-        if (screens.boxes.block(letter)) |part| {
-            var e: [4]f32 = undefined;
-            for (&e, part, 0..) |*to, v, i| to.* = p.snap(@as(f32, @floatFromInt(v)) / 8 * (if (i % 2 == 0) r.width else r.height), 0);
-            return p.box(.{ .x = r.x + e[0], .y = r.y + e[1], .width = e[2] - e[0], .height = e[3] - e[1] }, color);
-        }
-        const arms = screens.boxes.arms(letter).?;
-        const light = @max(1, @round(p.size / 14 * p.app.scale)) / p.app.scale;
-        const x = p.snap((r.width - light) / 2, 0);
-        const y = p.snap((r.height - light) / 2, 0);
-        for (arms, 0..) |arm, i| {
-            if (arm == 0) continue;
-            const thick = if (arm == 2) 2 * light else light;
-            try p.box(switch (i) {
-                0 => .{ .x = r.x + x, .y = r.y, .width = thick, .height = y + thick },
-                1 => .{ .x = r.x + x, .y = r.y + y, .width = r.width - x, .height = thick },
-                2 => .{ .x = r.x + x, .y = r.y + y, .width = thick, .height = r.height - y },
-                else => .{ .x = r.x, .y = r.y + y, .width = x + thick, .height = thick },
-            }, color);
-        }
-    }
-
-    fn cursor(p: Pen, screen: *const Screen, x: u16, active: bool) !void {
-        const c = screens.c;
-        const cur = &screen.cursor;
-        const y = cur.viewport_y;
-        const color = if (screen.colors.cursor_has_value) screens.color(screen.colors.cursor) else screens.color(screen.colors.foreground);
-        // Over a wide character it is as wide.
-        const under: ?*const screens.Run = for (screen.rows.items[y].runs.items) |*run| {
-            if (x >= run.col and x < run.col + run.cols) break run;
-        } else null;
-        const r = p.cellBox(x, y, if (cur.wide_tail) 2 else 1);
-        const thick = @max(1, @round(p.size / 9 * p.app.scale)) / p.app.scale;
-        const style = if (active) @as(c_int, @intCast(cur.visual_style)) else c.GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW;
-        switch (style) {
-            c.GHOSTTY_CURSOR_STYLE_BAR => try p.box(.{ .x = r.x, .y = r.y, .width = thick, .height = r.height }, color),
-            c.GHOSTTY_CURSOR_STYLE_UNDERLINE => try p.box(.{ .x = r.x, .y = r.y + r.height - thick, .width = r.width, .height = thick }, color),
-            c.GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => try p.area.draw(.box, r, .{ .border = .{ .width = .{ .uniform = 1 }, .color = .{ .literal = try hex(p.a, color) } } }),
-            else => {
-                try p.box(r, color);
-                const run = under orelse return;
-                const plain = run.drawn == 0 and run.text.len == run.cols;
-                const one: screens.Run = .{ .col = x, .cols = 1, .color = run.color, .text = if (plain) run.text[x - run.col ..][0..1] else run.text, .drawn = run.drawn, .bold = run.bold, .italic = run.italic };
-                try p.write(&one, y, screens.color(screen.colors.background));
-            },
-        }
-    }
-};
-
-fn firstOf(text: []const u8) u21 {
-    const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return 0;
-    return std.unicode.utf8Decode(text[0..@min(len, text.len)]) catch 0;
-}
-
-fn hex(a: std.mem.Allocator, v: screens.Color) ![]const u8 {
-    return std.fmt.allocPrint(a, "#{x:0>2}{x:0>2}{x:0>2}", .{ v[0], v[1], v[2] });
+fn shapeOf(shape: c_int, theirs: bool) vp.types.Cursor {
+    const c = screens.c;
+    return switch (shape) {
+        c.GHOSTTY_MOUSE_SHAPE_TEXT, c.GHOSTTY_MOUSE_SHAPE_VERTICAL_TEXT => if (theirs) .default else .text,
+        c.GHOSTTY_MOUSE_SHAPE_POINTER => .pointer,
+        c.GHOSTTY_MOUSE_SHAPE_CROSSHAIR, c.GHOSTTY_MOUSE_SHAPE_CELL => .crosshair,
+        c.GHOSTTY_MOUSE_SHAPE_GRAB => .grab,
+        c.GHOSTTY_MOUSE_SHAPE_GRABBING => .grabbing,
+        c.GHOSTTY_MOUSE_SHAPE_MOVE, c.GHOSTTY_MOUSE_SHAPE_ALL_SCROLL => .move,
+        c.GHOSTTY_MOUSE_SHAPE_COL_RESIZE, c.GHOSTTY_MOUSE_SHAPE_EW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_E_RESIZE, c.GHOSTTY_MOUSE_SHAPE_W_RESIZE => .ew_resize,
+        c.GHOSTTY_MOUSE_SHAPE_ROW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_NS_RESIZE, c.GHOSTTY_MOUSE_SHAPE_N_RESIZE, c.GHOSTTY_MOUSE_SHAPE_S_RESIZE => .ns_resize,
+        c.GHOSTTY_MOUSE_SHAPE_NWSE_RESIZE, c.GHOSTTY_MOUSE_SHAPE_NW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_SE_RESIZE => .nwse_resize,
+        c.GHOSTTY_MOUSE_SHAPE_NESW_RESIZE, c.GHOSTTY_MOUSE_SHAPE_NE_RESIZE, c.GHOSTTY_MOUSE_SHAPE_SW_RESIZE => .nesw_resize,
+        c.GHOSTTY_MOUSE_SHAPE_NOT_ALLOWED, c.GHOSTTY_MOUSE_SHAPE_NO_DROP => .not_allowed,
+        c.GHOSTTY_MOUSE_SHAPE_WAIT, c.GHOSTTY_MOUSE_SHAPE_PROGRESS => .wait,
+        else => .default,
+    };
 }

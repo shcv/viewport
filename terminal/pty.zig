@@ -16,10 +16,17 @@ const MOST = 1 << 20;
 pub const Pty = struct {
     shared: *Shared,
 
+    pub const Options = struct {
+        /// Where it starts. By default where this program is.
+        folder: ?[]const u8 = null,
+        /// "NAME=value", besides the environment of this program.
+        env: []const []const u8 = &.{},
+    };
+
     pub const Size = struct { cols: u16, rows: u16, width: u16 = 0, height: u16 = 0 };
 
     /// `wake` is called from another thread when there is something to `take`.
-    pub fn start(argv: []const []const u8, size: Size, wake: *const fn () callconv(.c) void) !Pty {
+    pub fn start(argv: []const []const u8, o: Options, size: Size, wake: *const fn () callconv(.c) void) !Pty {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -27,7 +34,8 @@ pub const Pty = struct {
         const args = try a.allocSentinel(?[*:0]const u8, argv.len, null);
         for (args, argv) |*to, from| to.* = try a.dupeZ(u8, from);
         const file = try find(a, argv[0]);
-        const env = try environment(a);
+        const begin: ?[*:0]const u8 = if (o.folder) |f| try a.dupeZ(u8, f) else null;
+        const env = try environment(a, o);
 
         const s = try allocator.create(Shared);
         errdefer allocator.destroy(s);
@@ -45,6 +53,8 @@ pub const Pty = struct {
                 var fd: c.fd_t = 3;
                 while (fd < 1024) : (fd += 1) _ = c.close(fd);
             }
+            // It may be gone by now. Then this one has to do.
+            if (begin) |f| _ = c.chdir(f);
             _ = c.execve(file, args, env);
             const problem = "vp: this program cannot be run\r\n";
             _ = c.write(2, problem, problem.len);
@@ -111,6 +121,48 @@ pub const Pty = struct {
         _ = ioctl(p.shared.master, if (linux) 0x5414 else 0x80087467, &w);
     }
 
+    /// The process that has the terminal now, if it is not the one that was
+    /// started: what the user runs in a shell.
+    pub fn guest(p: Pty) ?c.pid_t {
+        const group = p.front() orelse return null;
+        return if (group != p.shared.pid) group else null;
+    }
+
+    fn front(p: Pty) ?c.pid_t {
+        const s = p.shared;
+        s.lock();
+        defer s.unlock();
+        if (s.exited) return null;
+        const group = tcgetpgrp(s.master);
+        return if (group > 0) group else null;
+    }
+
+    /// The folder of that process, or else of the one that was started. Only
+    /// Linux tells.
+    pub fn folder(p: Pty, a: std.mem.Allocator) ?[]const u8 {
+        if (!linux) return null;
+        const group = p.front() orelse return null;
+        const link = std.fmt.allocPrintSentinel(a, "/proc/{d}/cwd", .{group}, 0) catch return null;
+        const out = a.alloc(u8, 4096) catch return null;
+        const n = c.readlink(link, out.ptr, out.len);
+        return if (n > 0 and n < out.len and out[0] == '/') out[0..@intCast(n)] else null;
+    }
+
+    /// The name of the process that has the terminal.
+    pub fn name(p: Pty, a: std.mem.Allocator) ?[]const u8 {
+        if (!linux) return null;
+        const group = p.front() orelse return null;
+        const file = std.fmt.allocPrintSentinel(a, "/proc/{d}/comm", .{group}, 0) catch return null;
+        const fd = c.open(file, .{ .CLOEXEC = true });
+        if (fd < 0) return null;
+        defer _ = c.close(fd);
+        const out = a.alloc(u8, 64) catch return null;
+        const n = c.read(fd, out.ptr, out.len);
+        if (n <= 0) return null;
+        const text = std.mem.trimEnd(u8, out[0..@intCast(n)], "\n");
+        return if (text.len > 0 and std.unicode.utf8ValidateSlice(text)) text else null;
+    }
+
     /// The program is gone, and everything it wrote was taken.
     pub fn over(p: Pty) bool {
         const s = p.shared;
@@ -123,26 +175,31 @@ pub const Pty = struct {
         return .{ .col = size.cols, .row = size.rows, .xpixel = size.width, .ypixel = size.height };
     }
 
-    fn find(a: std.mem.Allocator, name: []const u8) ![*:0]const u8 {
-        if (std.mem.indexOfScalar(u8, name, '/') != null) return try a.dupeZ(u8, name);
+    fn find(a: std.mem.Allocator, program: []const u8) ![*:0]const u8 {
+        if (std.mem.indexOfScalar(u8, program, '/') != null) return try a.dupeZ(u8, program);
         const path: []const u8 = if (c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
         var dirs = std.mem.splitScalar(u8, path, ':');
         while (dirs.next()) |dir| {
-            const whole = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ if (dir.len > 0) dir else ".", name }, 0);
+            const whole = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ if (dir.len > 0) dir else ".", program }, 0);
             if (c.access(whole, c.X_OK) == 0) return whole;
         }
         return error.ProgramNotFound;
     }
 
-    fn environment(a: std.mem.Allocator) ![:null]const ?[*:0]const u8 {
+    fn environment(a: std.mem.Allocator, o: Options) ![:null]const ?[*:0]const u8 {
         var list: std.ArrayList(?[*:0]const u8) = .empty;
         var i: usize = 0;
         const ours = [_][]const u8{ "TERM=", "COLORTERM=", "TERM_PROGRAM=", "TERM_PROGRAM_VERSION=", "WINDOWID=", "LINES=", "COLUMNS=" };
         while (environ[i]) |entry| : (i += 1) {
-            for (ours) |name| {
-                if (std.mem.startsWith(u8, std.mem.span(entry), name)) break;
-            } else try list.append(a, entry);
+            const text = std.mem.span(entry);
+            const replaced = for (ours) |start_of| {
+                if (std.mem.startsWith(u8, text, start_of)) break true;
+            } else for (o.env) |new| {
+                if (std.mem.startsWith(u8, text, new[0 .. std.mem.indexOfScalar(u8, new, '=').? + 1])) break true;
+            } else o.folder != null and std.mem.startsWith(u8, text, "PWD=");
+            if (!replaced) try list.append(a, entry);
         }
+        for (o.env) |new| try list.append(a, try a.dupeZ(u8, new));
         // What most systems have a description of.
         try list.append(a, "TERM=xterm-256color");
         try list.append(a, "COLORTERM=truecolor");
@@ -254,4 +311,5 @@ const Shared = struct {
     }
 };
 
+extern "c" fn tcgetpgrp(fd: c.fd_t) c.pid_t;
 extern "c" fn waitid(kind: c_int, id: c.pid_t, info: *anyopaque, options: c_int) c_int;

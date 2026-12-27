@@ -174,6 +174,7 @@ pub const Atlas = struct {
     /// text gives the same letters, so nothing has to be tracked to keep it.
     pub const Run = struct {
         letters: []const Letter,
+        colored: []const Colored = &.{},
         /// In layout units.
         advance: f32,
         baseline: ?f32,
@@ -181,6 +182,9 @@ pub const Atlas = struct {
 
         /// In target pixels, from the whole pixel of the start and the baseline.
         pub const Letter = struct { x: f32, y: f32, key: Key, at: PixelRect };
+
+        /// A letter in color, where a picture is its number.
+        pub const Colored = struct { x: f32, y: f32, w: f32, h: f32, picture: u32 };
     };
 
     const Drawn = struct { pieces: []const Piece, scene: u32 };
@@ -298,6 +302,7 @@ pub const Atlas = struct {
         var it = self.runs.iterator();
         while (it.next()) |e| if (age == null or self.scene -% e.value_ptr.scene > age.?) {
             self.allocator.free(e.value_ptr.letters);
+            self.allocator.free(e.value_ptr.colored);
             // Removing by pointer leaves the others where they are.
             self.runs.removeByPtr(e.key_ptr);
         };
@@ -314,6 +319,8 @@ pub const Atlas = struct {
         try self.runs.ensureUnusedCapacity(self.allocator, 1);
         var own = run;
         own.letters = try self.allocator.dupe(Run.Letter, run.letters);
+        errdefer self.allocator.free(own.letters);
+        own.colored = try self.allocator.dupe(Run.Colored, run.colored);
         own.scene = self.scene;
         self.runs.putAssumeCapacityNoClobber(hash, own);
     }

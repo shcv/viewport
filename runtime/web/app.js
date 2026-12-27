@@ -58,6 +58,18 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
       if (r.id <= asked) continue;
       asked = r.id;
       if (r.what === "copy") { navigator.clipboard?.writeText(new TextDecoder().decode(bytes)).catch(() => {}); continue; }
+      if (r.what === "link") {
+        if (/^(https?|mailto):/i.test(new TextDecoder().decode(bytes))) window.open(new TextDecoder().decode(bytes), "_blank", "noopener");
+        continue;
+      }
+      if (r.what === "fullscreen") { (document.fullscreenElement ? document.exitFullscreen() : stage.requestFullscreen()).catch(() => {}); continue; }
+      if (r.what === "title") { document.title = new TextDecoder().decode(bytes); continue; }
+      if (r.what === "notify") {
+        if (globalThis.Notification?.permission === "granted") new Notification(r.title, { body: new TextDecoder().decode(bytes) });
+        else globalThis.Notification?.requestPermission?.();
+        continue;
+      }
+      if (["select", "selected", "attention"].includes(r.what)) continue; // Pages have no such thing.
       if (r.what === "paste") {
         // Refused unless the user allows it. Then only the browser's own keys paste.
         navigator.clipboard?.readText?.().then(text => { if (text && !closed) send("paste", { text }); }).catch(() => {});

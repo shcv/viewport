@@ -8,6 +8,8 @@
 //! display scale nor the platform can move a line break.
 
 pub mod c;
+mod color;
+pub use color::{Picture, decode_png};
 mod editing;
 pub use editing::Span;
 
@@ -79,6 +81,10 @@ pub struct Image {
     pub left: i32,
     pub top: i32,
     pub pixels: Vec<u8>,
+    /// For a letter in color, the pixels to the em. It then has four bytes per
+    /// pixel, red, green, blue and opacity, and all else is in its own pixels:
+    /// make it larger or smaller for the size.
+    pub color: Option<f32>,
 }
 
 struct Face {
@@ -92,6 +98,8 @@ struct Face {
     units: f32,
     x_height: Option<f32>,
     scale: f32,
+    /// It has pictures for its letters.
+    color: bool,
 }
 
 pub const NORMAL: u16 = 400;
@@ -260,7 +268,8 @@ impl Engine {
             return Err("font exceeds 32 MiB".into());
         }
         let font = Font::new(data, 0).ok_or("not a font")?;
-        if font.units_per_em() == 0 || font.outline_glyphs().is_empty() {
+        let color = !font.bitmap_strikes().is_empty() && font.outline_glyphs().is_empty();
+        if font.units_per_em() == 0 || (font.outline_glyphs().is_empty() && !color) {
             return Err("the font has no outlines".into());
         }
         let units = f32::from(font.units_per_em());
@@ -274,7 +283,7 @@ impl Engine {
             .filter(|v| (0.25..=0.9).contains(v));
         let scale = self.fonts.first().and_then(|f| f.x_height)
             .zip(x_height).map_or(1., |(reference, actual)| (reference / actual).clamp(0.75, 1.5));
-        self.fonts.push(Face { name: name.into(), font, weights: RefCell::default(), ascent, descent, units, x_height, scale });
+        self.fonts.push(Face { name: name.into(), font, weights: RefCell::default(), ascent, descent, units, x_height, scale, color });
         *self.prepared.get_mut() = LayoutCache::default();
         Ok(())
     }
@@ -304,7 +313,14 @@ impl Engine {
             let shared = matches!(script, Script::Common | Script::Inherited);
             let has = |i: usize| charmaps.get(i).is_some_and(|c| c.map_unicode(ch).is_some());
             let first = first as usize;
-            let find = || if has(first) { Some(first) } else { (0..charmaps.len()).find(|&i| has(i)) };
+            // U+FE0F after a character asks for its picture, and U+FE0E for a plain letter.
+            let picture = ch as u32 > 0xff && match text[end..].chars().next() {
+                Some('\u{fe0f}') => true,
+                Some('\u{fe0e}') => false,
+                _ => color::emoji(ch),
+            };
+            let colored = if picture { (0..charmaps.len()).find(|&i| self.fonts[i].color && has(i)) } else { None };
+            let find = || if let Some(i) = colored { Some(i) } else if has(first) { Some(first) } else { (0..charmaps.len()).find(|&i| has(i)) };
             if let Some((range, l, s, font)) = runs.last_mut()
                 && *l == level
                 && (shared || *s == script || matches!(*s, Script::Common | Script::Inherited))
@@ -464,6 +480,10 @@ impl Engine {
             return None;
         }
         let face = self.fonts.get((id >> 24) as usize)?;
+        if face.color {
+            let (p, left, top, per_em) = color::letter(&face.font, GlyphId::new(id & 0xff_ffff), style.size.max(1.))?;
+            return Some(Rc::new(Image { width: p.width, height: p.height, left: left.round() as i32, top: top.round() as i32, pixels: p.pixels, color: Some(per_em) }));
+        }
         let font = face.at(style.weight);
         let outline = font.outline_glyphs().get(GlyphId::new(id & 0xff_ffff))?;
         let mut path = Path { commands: vec![], x: f32::from(quarter.min(3)) / 4., slant: if style.italic { SLANT } else { 0. } };
@@ -475,7 +495,7 @@ impl Engine {
             return None;
         }
         let (pixels, at) = mask.render();
-        let image = Rc::new(Image { width: at.width, height: at.height, left: at.left, top: -at.top, pixels });
+        let image = Rc::new(Image { width: at.width, height: at.height, left: at.left, top: -at.top, pixels, color: None });
         if self.drawn.len() >= CACHE || self.drawn_bytes + image.pixels.len() > CACHE_BYTES {
             self.drawn.clear();
             self.drawn_bytes = 0;

@@ -60,9 +60,13 @@ pub const Event = union(enum) {
     input: interaction.Event,
     /// Move the scroll area under the pointer by this much, x then y.
     scroll: [2]f32,
+    /// The window is in use, or no longer.
+    active: bool,
     /// The user asks for a menu about what is at this point, or about an
     /// element. See `Ui.menuAsked`.
     menu: struct { at: [2]f32, target: ?u32 = null },
+    /// The middle or right button.
+    button: Button,
     /// Two fingers moved and spread, or a wheel turned with Control held.
     pinch: Pinch,
     /// Run a control by its action name, for a menu, shortcut or agent.
@@ -72,6 +76,9 @@ pub const Event = union(enum) {
     /// The user wants to close the window. See `Ui.unsaved`.
     close,
 };
+
+/// See `Ui.otherButton`. `at` is from the top left of the window here.
+pub const Button = struct { which: enum { middle, right }, down: bool, at: [2]f32 };
 
 /// Where the middle of the fingers is, how far it moved, and the ratio of the
 /// distance between them to what it was.
@@ -102,7 +109,7 @@ pub const Message = struct {
     /// text that the key types, and `a` is its character without modifiers.
     data: []const u8 = "",
 
-    pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, gesture, inactive, action, frame, file, close };
+    pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, button, gesture, active, inactive, action, frame, file, close };
 };
 
 const Entry = struct {
@@ -191,6 +198,7 @@ const Input = struct {
     under: []const u32 = &.{},
     /// Where the user asks for a menu, and what is there.
     menu: ?struct { at: [2]f32, path: []const u32 } = null,
+    button: ?struct { now: Button, path: []const u32 } = null,
     /// The key is held down, and this is not the first time.
     repeat: bool = false,
     /// Something was asked for by name, and no element has that action.
@@ -449,6 +457,58 @@ pub const Ui = struct {
         ui.host.files.ask("", .{ .what = .paste }, "") catch |err| ui.fail(err);
     }
 
+    /// The same for what was last selected with the pointer, where the system
+    /// has that. The middle button pastes it.
+    pub fn copySelected(ui: *Ui, content: []const u8) void {
+        ui.host.files.ask("", .{ .what = .select }, content) catch |err| ui.fail(err);
+    }
+
+    pub fn pasteSelected(ui: *Ui) void {
+        ui.host.files.ask("", .{ .what = .selected }, "") catch |err| ui.fail(err);
+    }
+
+    /// Open an address, such as "https://example.org", in the user's browser.
+    /// Other kinds of addresses can start any program, so ask before those.
+    pub fn openLink(ui: *Ui, address: []const u8) void {
+        ui.host.files.ask("", .{ .what = .link }, address) catch |err| ui.fail(err);
+    }
+
+    /// Tell the user something outside the window.
+    pub fn notify(ui: *Ui, title: []const u8, content: []const u8) void {
+        ui.host.files.ask("", .{ .what = .notify, .title = title }, content) catch |err| ui.fail(err);
+    }
+
+    /// The user works in this window, not in another one.
+    pub fn active(ui: *const Ui) bool {
+        return ui.host.active;
+    }
+
+    /// Mark the window for the user, if it is not the one in use.
+    pub fn attention(ui: *Ui) void {
+        ui.host.files.ask("", .{ .what = .attention }, "") catch |err| ui.fail(err);
+    }
+
+    /// Name the window. Only a change is sent.
+    pub fn windowTitle(ui: *Ui, content: []const u8) void {
+        const host = ui.host;
+        if (std.mem.eql(u8, host.titled.items, content)) return;
+        host.titled.clearRetainingCapacity();
+        host.titled.appendSlice(host.allocator, content) catch |err| return ui.fail(err);
+        host.files.ask("", .{ .what = .title }, content) catch |err| ui.fail(err);
+    }
+
+    /// Fill the screen, or stop that.
+    pub fn fullscreen(ui: *Ui) void {
+        ui.host.files.ask("", .{ .what = .fullscreen }, "") catch |err| ui.fail(err);
+    }
+
+    /// What an input method is putting together for this element, which takes
+    /// all keys. Show it at the caret. It is not typed yet: that comes through
+    /// `keystroke`.
+    pub fn composed(ui: *const Ui, node: *const Node) []const u8 {
+        return if (ui.host.viewer.core.focus_node == node.id) ui.host.composed.items else "";
+    }
+
     /// Where text goes in an element that takes all keys, from the top left of
     /// the window. Input methods show their choices there. Only after layout
     /// or with the place from the last frame.
@@ -569,6 +629,20 @@ pub const Ui = struct {
         ui.input.menu = null;
         _ = ui.take(true);
         return .{ menu.at[0] - r.x, menu.at[1] - r.y };
+    }
+
+    /// The middle or right button was pressed or released here. A right button
+    /// that nobody takes asks for a menu, see `menuAsked`. `at` is from the top
+    /// left of this element.
+    pub fn otherButton(ui: *Ui, node: *const Node) ?Button {
+        const b = ui.input.button orelse return null;
+        if (std.mem.indexOfScalar(u32, b.path, node.id) == null) return null;
+        const r = ui.host.frame.?.bounds(node.id) orelse return null;
+        ui.input.button = null;
+        _ = ui.take(true);
+        var out = b.now;
+        out.at = .{ out.at[0] - r.x, out.at[1] - r.y };
+        return out;
     }
 
     /// The modifier keys held during this event. See `types.Modifiers`.
@@ -1098,7 +1172,7 @@ pub const Host = struct {
     /// `keys` is null if it has none. In the frame's memory.
     commands: std.ArrayList(struct { name: []const u8, keys: ?[]const u8 }) = .empty,
     /// The keys pressed so far of a sequence. See `begun`.
-    prefix: struct { len: usize = 0, at: [keys.MOST]struct { name: [24]u8, len: usize, modifiers: u32 } = undefined } = .{},
+    prefix: struct { len: usize = 0, at: [keys.MOST]struct { name: [24]u8, len: usize, modifiers: u32, plain: u21 } = undefined } = .{},
     /// See `Ui.opener`.
     opener: ?u32 = null,
     /// What asked for `Ui.dismissed` in the frame on screen.
@@ -1130,6 +1204,10 @@ pub const Host = struct {
     trail: Trail = .{},
     /// What `state` last said about the elements, as JSON, and in which build.
     said: struct { pass: u64 = 0, nodes: std.ArrayList(u8) = .empty } = .{},
+    composed: std.ArrayList(u8) = .empty,
+    /// The user works in this window, not in another one.
+    active: bool = true,
+    titled: std.ArrayList(u8) = .empty,
     /// The points in between of the event last read.
     between: std.ArrayList([3]f32) = .empty,
     ui: Ui = undefined,
@@ -1157,6 +1235,8 @@ pub const Host = struct {
         self.opened.deinit(self.allocator);
         self.trail.points.deinit(self.allocator);
         self.between.deinit(self.allocator);
+        self.composed.deinit(self.allocator);
+        self.titled.deinit(self.allocator);
         self.said.nodes.deinit(self.allocator);
         for (&self.arenas) |*a| a.deinit();
         self.files.deinit();
@@ -1195,6 +1275,8 @@ pub const Host = struct {
             .frame => return .frame,
             .scroll => return .{ .scroll = .{ m.x, m.y } },
             .menu => return .{ .menu = .{ .at = .{ m.x, m.y }, .target = target } },
+            .active, .inactive => return .{ .active = kind == .active },
+            .button => return .{ .button = .{ .which = if (m.a == 2) .middle else .right, .down = m.b != 0, .at = .{ m.x, m.y } } },
             .action => return .{ .action = m.text },
             .close => return .close,
             .file => return .{ .file = .{ .id = m.target, .answer = switch (m.a) {
@@ -1227,7 +1309,6 @@ pub const Host = struct {
             } },
             .focus, .blur => .{ .input = .{ .kind = if (kind == .focus) .focus else .blur, .target = target } },
             .cancel => .cancel_pointer,
-            .inactive => .deactivate,
             .key, .repeat, .release => .{ .input = .{
                 .kind = .key,
                 .key_name = m.text,
@@ -1266,7 +1347,7 @@ pub const Host = struct {
         for (pressed) |p| {
             const to = &self.prefix.at[self.prefix.len];
             if (p.key.len > to.name.len) return;
-            to.* = .{ .name = undefined, .len = p.key.len, .modifiers = p.modifiers };
+            to.* = .{ .name = undefined, .len = p.key.len, .modifiers = p.modifiers, .plain = p.plain };
             @memcpy(to.name[0..p.key.len], p.key);
             self.prefix.len += 1;
         }
@@ -1276,7 +1357,7 @@ pub const Host = struct {
     /// them, so that the user knows. Usually empty.
     pub fn begun(self: *const Host, arena: Allocator) ![]const keys.Press {
         const out = try arena.alloc(keys.Press, self.prefix.len);
-        for (out, self.prefix.at[0..self.prefix.len]) |*p, *from| p.* = .{ .key = try arena.dupe(u8, from.name[0..from.len]), .modifiers = from.modifiers };
+        for (out, self.prefix.at[0..self.prefix.len]) |*p, *from| p.* = .{ .key = try arena.dupe(u8, from.name[0..from.len]), .modifiers = from.modifiers, .plain = from.plain };
         return out;
     }
 
@@ -1284,7 +1365,7 @@ pub const Host = struct {
     fn keyed(self: *Host, f: *embedded.Frame, e: *types.InputEvent, last: *[]const keys.Press) anyerror!?Input {
         const name = e.key_name orelse return null;
         const core = &self.viewer.core;
-        const press = self.keys.translated(.{ .key = name, .modifiers = e.modifiers orelse core.modifiers });
+        const press = self.keys.translated(.{ .key = name, .modifiers = e.modifiers orelse core.modifiers, .plain = self.typing.plain });
         e.key_name = press.key;
         e.modifiers = press.modifiers;
         if (e.phase == .release or keys.modifierOnly(press.key)) return null;
@@ -1457,6 +1538,16 @@ pub const Host = struct {
                 }
                 in.menu = .{ .at = at, .path = path.items };
             },
+            .active => |on| {
+                self.active = on;
+                if (!on) in.result = try f.router(0).dispatch(.deactivate);
+            },
+            .button => |b| {
+                var path: std.ArrayList(u32) = .empty;
+                if (f.router(0).layerAt(b.at[0], b.at[1])) |i| try beneath(f.arena, f.layers.items[i].root, b.at[0], b.at[1], &path);
+                self.pointer = b.at;
+                in.button = .{ .now = b, .path = path.items };
+            },
             .file => |given| {
                 const last = given.answer != .file or given.answer.file.last;
                 const name = try self.files.answered(f.arena, given.id, last) orelse return in;
@@ -1526,9 +1617,17 @@ pub const Host = struct {
                     .input => |key| if (key.kind == .key) {
                         in.typed = .{ .key = key.key_name orelse "", .text = self.typing.text, .plain = self.typing.plain, .modifiers = core.modifiers, .phase = key.phase orelse .press };
                     },
-                    .text => |text| in.typed = .{ .text = text.value, .pasted = text.source == .paste },
+                    .text => |text| {
+                        in.typed = .{ .text = text.value, .pasted = text.source == .paste };
+                        self.composed.clearRetainingCapacity();
+                    },
+                    .preedit => |p| if (p.value.len > 0 or self.composed.items.len > 0) {
+                        self.composed.clearRetainingCapacity();
+                        try self.composed.appendSlice(self.allocator, p.value);
+                        in.result.handled = true;
+                    },
                     else => {},
-                };
+                } else self.composed.clearRetainingCapacity();
                 if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
                     in.key = e.input.key_name;
                     in.pressed = pressed;
@@ -1609,7 +1708,10 @@ pub const Host = struct {
         // Drawing a frame again says nothing new about its elements.
         const caret = if (frame.router(0).core.focus_node) |id| if (frame.tree.node_index.get(id)) |n| if (n.flags().keys) self.caret else null else null else null;
         var now = if (self.replayed and self.said.pass == self.shown) try frame.snapshotOf(&.{}, self.said.nodes.items) else try frame.snapshot();
-        if (caret) |at| now.caret = at;
+        if (caret) |at| {
+            now.caret = at;
+            now.composing = self.composed.items.len > 0;
+        }
         if (now.encoded == null) {
             now.encoded = try semantics.encode(arena, now.nodes);
             self.said.pass = 0;

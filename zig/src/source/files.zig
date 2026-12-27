@@ -1,4 +1,5 @@
-//! Asking the host to open and save files, or to close the window. The app
+//! Asking the host for what only it can do: files, the clipboard, links,
+//! notifications and the window itself. The app
 //! says what it wants while it builds, under a name of its choice, and gets the
 //! answer in a later event under the same name. See `Ui.openFile`.
 const std = @import("std");
@@ -52,7 +53,12 @@ pub const Request = struct {
     id: u32 = 0,
     /// `copy` puts its data on the clipboard, as text. `paste` answers with
     /// `Message` "paste", if there is text.
-    what: enum { open, save, close, copy, paste },
+    /// `select` and `selected` are the same for what was last selected with
+    /// the pointer, on systems that have this besides the clipboard. The data
+    /// of `link` is an address, of `notify` a text under `title`, and of
+    /// `title` the title of the window. `attention` marks the window in the
+    /// taskbar, and `fullscreen` begins or ends that.
+    what: enum { open, save, close, copy, paste, select, selected, link, notify, title, attention, fullscreen },
     title: []const u8 = "",
     kinds: []const Kind = &.{},
     many: bool = false,

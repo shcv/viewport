@@ -11,7 +11,7 @@ const ShapeOptions = text_stack.ShapeOptions;
 const Glyph = extern struct { id: u32, cluster: u32, x_offset: f32, y_offset: f32, advance: f32 };
 const Line = extern struct { start: usize, end: usize, width: f32 };
 const Metrics = extern struct { width: f32, line_height: f32, baseline: f32 };
-const Drawn = extern struct { pixels: [*]const u8, width: u32, height: u32, left: i32, top: i32 };
+const Drawn = extern struct { pixels: [*]const u8, width: u32, height: u32, left: i32, top: i32, per_em: f32 };
 
 /// Matches `Table` in `text/src/c.rs`, which says why flags are `u32`.
 pub const Table = extern struct {
@@ -114,13 +114,14 @@ fn rasterizeGlyph(ptr: *anyopaque, allocator: Allocator, id: u32, opts: ShapeOpt
     const t = of(ptr);
     var d: Drawn = undefined;
     if (t.draw(t.context, id, sizeOf(opts), opts.look(), @intFromEnum(variant), &d) == 0) return error.RasterizeFailed;
-    const len = @as(usize, d.width) * d.height;
+    const len = @as(usize, d.width) * d.height * @as(usize, if (d.per_em > 0) 4 else 1);
     return .{
         .width = d.width,
         .height = d.height,
         .bitmap = if (len == 0) &.{} else try allocator.dupe(u8, d.pixels[0..len]),
         .bearing_x = @floatFromInt(d.left),
         .bearing_y = @floatFromInt(d.top),
+        .per_em = d.per_em,
     };
 }
 

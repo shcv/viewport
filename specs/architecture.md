@@ -331,12 +331,22 @@ The first step is built, in `terminal/`: tabs and splits, each with a program in
   dividers and dialogs are the usual components. A screen reader gets the visible text as the area's description.
 - Threads read the programs' output into at most 1 MB each and wake the window. The emulation runs in the window's thread,
   so it needs no locks. A program that prints faster than that waits.
-- Programs cannot read or write the clipboard, ask for the title, or show files as pictures. Pasting several lines asks
-  first, unless the program marks pastes.
+- Programs cannot read the clipboard, ask for the title, or show files as pictures (they can send a picture's bytes, up to
+  128 MB in all). Pasting several lines asks first, unless the program marks pastes.
+- **What a program asks for waits for a person** (2026-12-27). To fill the clipboard asks each time, unless the settings or an
+  "Always here" say otherwise. Notifications only show while the user is elsewhere. A flood of either keeps the last one.
+- **Links** open with Ctrl held. `http`, `https` and `mailto` open at once. Any other kind can start any program with any
+  file, so it asks. If a program made the link, its real address shows at the bottom.
+- **The settings are Ghostty's format and names, and the keys kitty's** where the two differ. People already have such files
+  and habits, and a third set would help nobody. The file is our own (`~/.config/viewport/terminal.conf`), since settings
+  that we lack would otherwise be reported each time. Commands and their keys are a `Keymap` layer (app-framework.md §10).
+- **Shell marks** (OSC 133) come from small files that zsh and bash read at the start. They let the terminal find prompts and
+  the output of one command, which step two, rich results, needs as well. Written by us, since the usual ones have licenses
+  of their own.
 - `TERM` is `xterm-256color`, which every system knows, also over SSH.
 - libghostty-vt needs a newer Zig than we use, so `tools/get-terminal-library.sh` builds a pinned version of it apart.
 
-Missing: colored emoji, pictures, a scroll bar, search, links, settings, and text of an input method while it is composed.
+`terminal/README.md` lists the keys, and what Ghostty and kitty have that this has not.
 
 ---
 

@@ -787,7 +787,8 @@ fn event(app: *App, e: *const c.VpEvent) !vp.interaction.Result {
     return switch (try translate(app, e)) {
         .none, .frame => .{ .handled = std.mem.eql(u8, try slice(e.kind), "blink") },
         .input => |ev| try f.router(0).dispatch(ev),
-        .scroll, .menu, .pinch => .{},
+        .scroll, .menu, .button, .pinch => .{},
+        .active => |on| if (on) .{} else try f.router(0).dispatch(.deactivate),
         .action, .file, .close => error.UnknownEvent,
     };
 }
@@ -1023,6 +1024,39 @@ export fn vp_copy(app: *App, text: [*c]const u8, size: usize) void {
 export fn vp_paste(app: *App) void {
     const ui = build(app) orelse return;
     ui.paste();
+}
+
+export fn vp_composed(app: *App, id: u32) c.VpBytes {
+    const ui, const node = nodeOf(app, id) orelse return bytes("");
+    return bytes(ui.composed(node));
+}
+
+export fn vp_other_button(app: *App, id: u32, at: *[2]f32, down: *i32) i32 {
+    const ui, const node = nodeOf(app, id) orelse return 0;
+    const b = ui.otherButton(node) orelse return 0;
+    at.* = b.at;
+    down.* = @intFromBool(b.down);
+    return if (b.which == .middle) 2 else 3;
+}
+
+export fn vp_open_link(app: *App, address: [*c]const u8, size: usize) void {
+    const ui = build(app) orelse return;
+    if (address != null) ui.openLink(address[0..size]);
+}
+
+export fn vp_notify(app: *App, title: [*c]const u8, content: [*c]const u8) void {
+    const ui = build(app) orelse return;
+    if (title != null and content != null) ui.notify(std.mem.span(title), std.mem.span(content));
+}
+
+export fn vp_window_title(app: *App, title: [*c]const u8) void {
+    const ui = build(app) orelse return;
+    if (title != null) ui.windowTitle(std.mem.span(title));
+}
+
+export fn vp_fullscreen(app: *App) void {
+    const ui = build(app) orelse return;
+    ui.fullscreen();
 }
 
 export fn vp_hovered(app: *App, id: u32) i32 {

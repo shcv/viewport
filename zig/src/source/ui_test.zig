@@ -1109,3 +1109,60 @@ test "an element can take all keys, and what they type" {
     try app.expect("");
     try t.expect(host.viewer.core.focus_node.? != app.id);
 }
+
+test "other buttons, text being composed, and what is asked of the host" {
+    const Bench = struct {
+        got: std.ArrayList(u8) = .empty,
+        take: bool = true,
+        menus: u32 = 0,
+        id: u32 = 0,
+
+        fn step(app: *@This(), host: *Host, event: ui_mod.Event) !void {
+            try host.begin(.{ .width = 300, .height = 200 }, event);
+            while (try host.next()) |ui| {
+                const area = ui.add("area", .canvas, .{ .width = .{ .number = 100 }, .height = .{ .number = 50 }, .interactive = .focusable, .flags = .{ .keys = true } });
+                app.id = area.id;
+                if (app.take) if (ui.otherButton(area)) |b| {
+                    try app.got.print(t.allocator, "{s} {} {d},{d} ", .{ @tagName(b.which), b.down, b.at[0], b.at[1] });
+                    ui.openLink("https://example.org");
+                    ui.notify("Title", "Text");
+                };
+                if (ui.menuAsked(area) != null) app.menus += 1;
+                ui.windowTitle("Name");
+                ui.caret(.{ .x = 0, .y = 0, .width = 1, .height = 1 });
+                if (ui.composed(area).len > 0) try app.got.print(t.allocator, "({s}) ", .{ui.composed(area)});
+                if (ui.keystroke(area)) |k| try app.got.print(t.allocator, "{s} ", .{k.text});
+                if (!ui.active()) try app.got.print(t.allocator, "away ", .{});
+            }
+            _ = try host.finish();
+        }
+    };
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Bench = .{};
+    defer app.got.deinit(t.allocator);
+    try app.step(&host, .none);
+    try t.expectEqual(1, host.files.requests.items.len);
+    try app.step(&host, try host.read(.{ .kind = "button", .x = 15, .y = 30, .a = 2, .b = 1 }));
+    try t.expect(host.handled);
+    // The title is not said again.
+    try t.expectEqual(2, host.files.requests.items.len);
+    try t.expectEqualStrings("https://example.orgText", host.files.data.items);
+    app.take = false;
+    try app.step(&host, try host.read(.{ .kind = "button", .x = 15, .y = 30, .a = 3, .b = 1 }));
+    // Nobody took it, so the host asks for a menu next.
+    try t.expect(!host.handled);
+    try app.step(&host, try host.read(.{ .kind = "menu", .x = 15, .y = 30 }));
+    try t.expectEqual(1, app.menus);
+    app.take = true;
+    try app.step(&host, try host.read(.{ .kind = "focus", .target = app.id }));
+    app.got.clearRetainingCapacity();
+    try app.step(&host, try host.read(.{ .kind = "preedit", .text = "ni", .a = 2 }));
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    try t.expect(std.mem.indexOf(u8, try host.state(arena.allocator(), &host.frame.?), "\"composing\":true") != null);
+    try app.step(&host, try host.read(.{ .kind = "ime", .text = "你" }));
+    try app.step(&host, try host.read(.{ .kind = "inactive" }));
+    try app.step(&host, try host.read(.{ .kind = "active" }));
+    try t.expectEqualStrings("(ni) 你 away ", app.got.items);
+}

@@ -8,16 +8,64 @@ terminal/build.sh --release     # → target/release/vp
 terminal/build.sh --test && target/debug/vp-test
 ```
 
+## Keys
+
+Ctrl+Shift+P lists all commands with their keys. These are kitty's keys, or Ghostty's where kitty has none.
+
 | Keys | |
 |---|---|
-| Ctrl+Shift+T, Ctrl+Shift+W | new tab, close this terminal |
-| Ctrl+Shift+O, Ctrl+Shift+E | split beside, split below |
-| Ctrl+Tab, Ctrl+PageUp/PageDown | other tab |
-| Ctrl+Alt+arrows | other split |
-| Ctrl+Shift+C, Ctrl+Shift+V | copy, paste |
-| Shift+PageUp/PageDown | scroll |
+| Ctrl+Shift+T, Ctrl+Shift+Q, Ctrl+Shift+N | new tab, close tab, new window (all in the folder you are in) |
+| Ctrl+Shift+Enter, Ctrl+Shift+O, Ctrl+Shift+D | split along the longer side, to the right, downwards |
+| Ctrl+Shift+W | close this terminal |
+| Ctrl+Tab, Ctrl+Shift+Left/Right, Alt+1 to 9 | other tab |
+| Ctrl+Shift+, and . | move the tab |
+| Ctrl+Alt+arrows, Ctrl+Shift+[ and ] | other split |
+| Ctrl+Alt+Shift+arrows, Ctrl+Alt+Enter | move the divider, enlarge this split |
+| Ctrl+Shift+C, Ctrl+Shift+V, Shift+Insert | copy, paste, paste what was selected last |
+| Ctrl+Shift+F | search: Enter goes up, Shift+Enter down |
+| Ctrl+Shift+E | open a link by the letters on it |
+| Ctrl+Shift+Z, Ctrl+Shift+X | previous and next prompt |
+| Ctrl+Shift+G, Ctrl+Shift+H | the last output, or everything, in `less` |
+| Shift+PageUp/PageDown, Ctrl+Shift+Up/Down | scroll |
 | Ctrl+plus, minus, 0 | text size |
-| Ctrl+Shift+L | light or dark |
+| Ctrl+Shift+F2, Ctrl+Shift+F5 | edit the settings, read them again |
+| Ctrl+Shift+F11, Ctrl+Shift+Delete | full screen, reset |
 
-Two clicks select a word and three a line. Hold Shift to select in a program that uses the mouse.
-`vp --picture FILE PROGRAM ...` writes a PNG of the program's screen without opening a window.
+## Pointer
+
+Two clicks select a word and three a line; with Alt a drag selects a rectangle. What is selected can be pasted with the
+middle button. Ctrl+click opens a link. Hold Shift to select in a program that uses the mouse. Two clicks on a tab rename it, a
+drag moves it, and the middle button closes it.
+
+## Settings
+
+`~/.config/viewport/terminal.conf` has a `name = value` on each line, with Ghostty's names:
+
+```
+font-family = JetBrains Mono
+font-size = 13
+theme = dark:Nord,light:GitHub Light
+copy-on-select = clipboard
+notify-on-command-finish = unfocused
+keybind = ctrl+shift+y=new_tab
+keybind = ctrl+shift+w=unbind
+```
+
+- Themes are files of Ghostty's kind in `~/.config/viewport/themes` or `~/.config/ghostty/themes`, or those that Ghostty
+  installed. None come with it.
+- A setting that is not known, or has a wrong value, is named at the top of the window. The others still count.
+- All names are in `config.zig`, and all commands for `keybind` in `actions.zig`.
+
+## Shells
+
+zsh and bash get a few lines of ours when they start, without a change to your files, so that prompts can be found
+(`shell/`). fish does this by itself. `shell-integration = none` turns it off.
+
+## Not there yet
+
+A drop-down terminal, see-through or blurred backgrounds, custom shaders, control by scripts, saved sessions, broadcasting
+keys, selecting by words while dragging, ligature settings, and color fonts of the COLR kind. Folders of new tabs, names of
+running programs and the question before closing need Linux or, for the last, macOS.
+
+`vp --picture FILE PROGRAM ...` writes a PNG of the window without opening one. `--action NAME` and `--type TEXT` before the
+program are done first.

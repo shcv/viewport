@@ -111,6 +111,10 @@ pub const RasterizedGlyph = struct {
     bitmap: []const u8,
     bearing_x: f32 = 0,
     bearing_y: f32 = 0,
+    /// Not zero for a letter in color, such as an emoji. The bitmap then has
+    /// red, green, blue and opacity, and this many pixels to the em, whatever
+    /// size was asked for.
+    per_em: f32 = 0,
 };
 
 pub const WeightRun = extern struct { end: usize, look: u32 };

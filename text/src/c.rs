@@ -34,6 +34,8 @@ pub struct Drawn {
     pub height: u32,
     pub left: i32,
     pub top: i32,
+    /// See `Image::color`. Zero for a letter without color.
+    pub per_em: f32,
 }
 
 #[repr(C)]
@@ -159,7 +161,7 @@ unsafe extern "C" fn draw(cx: *mut Context, id: u32, size: f32, look: u32, quart
         let cx = &mut *cx;
         cx.image = cx.engine.draw(id, style(size, look, 0), quarter.min(3) as u8);
         let Some(i) = &cx.image else { return 0 };
-        out.write(Drawn { pixels: i.pixels.as_ptr(), width: i.width, height: i.height, left: i.left, top: i.top });
+        out.write(Drawn { pixels: i.pixels.as_ptr(), width: i.width, height: i.height, left: i.left, top: i.top, per_em: i.color.unwrap_or(0.) });
         1
     }
 }

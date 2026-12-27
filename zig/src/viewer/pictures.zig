@@ -24,8 +24,54 @@ pub const Pictures = struct {
     allocator: Allocator,
     map: std.AutoArrayHashMapUnmanaged(u32, Picture) = .empty,
     revision: u32 = 0,
+    /// Letters in color that were drawn, by glyph and size class.
+    letters: std.AutoHashMapUnmanaged(u64, Letter) = .empty,
+    /// Whose glyphs they are.
+    letters_of: ?*const anyopaque = null,
+
+    /// Lengths are for a type size of one.
+    pub const Letter = struct { id: u32, left: f32, top: f32, width: f32, height: f32 };
+    /// Numbers from here on are for letters.
+    pub const LETTERS = MAX_ID - (1 << 16);
+    const MOST_LETTERS = 2000;
+
+    /// Before a frame. Returns whether letters were dropped.
+    pub fn tidy(self: *Pictures, context: ?*const anyopaque) bool {
+        if (self.letters.count() <= MOST_LETTERS and self.letters_of == context) return false;
+        self.letters_of = context;
+        if (self.letters.count() == 0) return false;
+        var it = self.letters.valueIterator();
+        while (it.next()) |l| self.remove(l.id);
+        self.letters.clearRetainingCapacity();
+        return true;
+    }
+
+    /// A few sizes are enough, since the graphics layer resizes them.
+    pub fn sizeClass(size: f32) u32 {
+        return @as(u32, 1) << @intFromFloat(std.math.clamp(@ceil(@log2(@max(1, size))), 4, 7));
+    }
+
+    pub fn letterKey(glyph: u32, size: f32) u64 {
+        return @as(u64, sizeClass(size)) << 32 | glyph;
+    }
+
+    pub fn addLetter(self: *Pictures, key: u64, bitmap: @import("text_stack.zig").RasterizedGlyph) !Letter {
+        const e = bitmap.per_em;
+        const l: Letter = .{
+            .id = LETTERS + 1 + self.letters.count(),
+            .left = bitmap.bearing_x / e,
+            .top = bitmap.bearing_y / e,
+            .width = @as(f32, @floatFromInt(bitmap.width)) / e,
+            .height = @as(f32, @floatFromInt(bitmap.height)) / e,
+        };
+        try self.letters.ensureUnusedCapacity(self.allocator, 1);
+        try self.put(l.id, bitmap.width, bitmap.height, bitmap.bitmap);
+        self.letters.putAssumeCapacity(key, l);
+        return l;
+    }
 
     pub fn deinit(self: *Pictures) void {
+        self.letters.deinit(self.allocator);
         for (self.map.values()) |p| self.allocator.free(bytes(p));
         self.map.deinit(self.allocator);
     }
@@ -36,7 +82,11 @@ pub const Pictures = struct {
 
     /// Copies the pixels. Setting a number again replaces its picture.
     pub fn set(self: *Pictures, id: u32, width: u32, height: u32, pixels: []const u8) !void {
-        if (id == 0 or id > MAX_ID) return error.InvalidId;
+        if (id == 0 or id > LETTERS) return error.InvalidId;
+        return self.put(id, width, height, pixels);
+    }
+
+    fn put(self: *Pictures, id: u32, width: u32, height: u32, pixels: []const u8) !void {
         if (width == 0 or height == 0 or width > MAX_SIDE or height > MAX_SIDE) return error.InvalidSize;
         if (pixels.len != @as(usize, width) * height * 4) return error.InvalidSize;
         try self.map.ensureUnusedCapacity(self.allocator, 1);

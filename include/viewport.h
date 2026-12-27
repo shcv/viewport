@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define VP_ABI_VERSION 8u
+#define VP_ABI_VERSION 9u
 
 typedef struct VpUi VpUi;
 typedef struct VpText VpText;
@@ -310,7 +310,9 @@ enum VpModifiers { VP_SHIFT = 1, VP_CTRL = 2, VP_ALT = 4, VP_META = 8 };
 enum VpPointer { VP_MOUSE, VP_TOUCH, VP_PEN };
 /* kind is one of layout, down, move, up, click, cancel, focus, blur,
  * key, repeat, release, text, paste, preedit, ime, select, replace, cut,
- * adjust, blink, scroll, menu (a right click, with x and y), gesture, inactive, frame (time has passed) or action
+ * adjust, blink, scroll, menu (a right click, with x and y), button (another button than the first, with x and y: a is
+ * 2 for the middle and 3 for the right one, b is 1 if it went down; send menu if nobody handled a right one), gesture,
+ * active, inactive (the window is in use, or no longer), frame (time has passed) or action
  * (text is its name; only for vp_begin), close (the user wants to close the window; see vp_unsaved) or
  * file (the answer to a request in the state: target is its ID, a is 0 for a file, 1 if canceled and 2 if it failed,
  * b is 1 if more files follow, text is the place or the problem, and data the contents). Blur ends editing. Inactive
@@ -492,6 +494,17 @@ void vp_caret(VpUi *ui, VpRect at);
  * user pasted it. */
 void vp_copy(VpUi *ui, const char *text, size_t size);
 void vp_paste(VpUi *ui);
+/* What an input method is putting together for such an element. */
+VpBytes vp_composed(VpUi *ui, uint32_t id);
+/* The middle (2) or right (3) button was pressed or released here, or 0. `at`
+ * is x and y in the element. */
+int32_t vp_other_button(VpUi *ui, uint32_t id, float at[2], int32_t *down);
+/* Open an address in the user's browser. Others than https: and http: can
+ * start any program, so ask the user before those. */
+void vp_open_link(VpUi *ui, const char *address, size_t size);
+void vp_notify(VpUi *ui, const char *title, const char *text);
+void vp_window_title(VpUi *ui, const char *title);
+void vp_fullscreen(VpUi *ui); /* Begins or ends it. */
 /* Moving the pointer runs the app only for what the last frame asked here.
  * Otherwise vp_next returns 0 right away and the last frame is drawn again.
  * Colors for VP_LOOK_HOVER and effects need no question.

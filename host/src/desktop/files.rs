@@ -9,13 +9,13 @@ pub struct Kind { name: String, extensions: Vec<String> }
 
 #[derive(Deserialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-pub enum What { Open, Save, Close, Copy, Paste }
+pub enum What { Open, Save, Close, Copy, Paste, Select, Selected, Link, Notify, Title, Attention, Fullscreen }
 
 #[derive(Deserialize)]
 pub struct Request {
     pub id: u32,
     pub what: What,
-    title: String,
+    pub title: String,
     kinds: Vec<Kind>,
     many: bool,
     unread: bool,

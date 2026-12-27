@@ -758,3 +758,22 @@ answer to what an app elsewhere may read here.
    *Latency compensation*) are not.
 3. The older `controls.zig` builders. Zig apps no longer use them (2026-12-25), but `vp_ui_layout` in C still does,
    for trees that are given whole.
+
+### What a terminal needed (2026-12-27)
+
+General additions, all of them for any app:
+
+- **Letters in color.** Fonts with pictures for emoji (the PNG kind, as in Noto Color Emoji) are drawn in any text. They go
+  the way of the app's own pictures, in four sizes that the graphics layer scales, so the atlas for plain letters stays
+  small. Emoji and U+FE0F choose such a font if one is loaded. COLR fonts are not read.
+- **The other buttons.** `ui.otherButton` has the middle and right button going down and up. Whoever takes a right one gets no
+  menu. Otherwise the host asks for the menu as before.
+- **Text being composed.** An element with `keys` gets what an input method is putting together from `ui.composed` and draws
+  it at its caret. It is typed once, at the end, as before.
+- **What only the host can do:** `ui.openLink`, `notify`, `attention`, `windowTitle`, `fullscreen`, and `copySelected` and
+  `pasteSelected` for the selection of Linux desktops. They travel like file requests. A browser opens only web and mail
+  addresses. `ui.active` says whether the window is in use; browsers do not report it yet.
+- **Keys that Shift changes.** "ctrl+shift+[" now means the key with "[" on it, although the system calls it "{".
+- **PNG for C:** `vp_decode_png`.
+- **For hosts:** the C interface is version 9. New events are `button`, `active` and, for `keys` elements, `preedit`. An empty
+  `preedit` with nothing composed is no input: some desktops send one each time they hear where the caret is.
