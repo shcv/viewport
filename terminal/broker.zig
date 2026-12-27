@@ -10,6 +10,7 @@ const net = @import("net.zig");
 const folder = @import("folder.zig");
 const Folder = folder.Folder;
 const Camera = @import("camera.zig").Camera;
+const Talk = @import("talk.zig").Talk;
 const Mutex = @import("guests.zig").Mutex;
 const Provider = grants.Provider;
 const gpa = std.heap.c_allocator;
@@ -29,12 +30,15 @@ pub const Broker = struct {
     /// Where the app came from, and the folder that is its own.
     from: []const u8,
     own: []const u8,
+    /// To the program that offered it. The first want of that kind has it, and
+    /// it outlives this.
+    offered: ?*Talk,
 
     /// All of `wants`, `from` and `own` have to last.
-    pub fn create(wants: []const package.Want, from: []const u8, own: []const u8, poke: c.fd_t, ctx: *anyopaque, answer: *const fn (*anyopaque, u32, []const u8) void) !*Broker {
+    pub fn create(wants: []const package.Want, from: []const u8, own: []const u8, offered: ?*Talk, poke: c.fd_t, ctx: *anyopaque, answer: *const fn (*anyopaque, u32, []const u8) void) !*Broker {
         const b = try gpa.create(Broker);
         errdefer gpa.destroy(b);
-        b.* = .{ .workers = try gpa.alloc(*Worker, wants.len), .ctx = ctx, .answer = answer, .poke = poke, .from = from, .own = own };
+        b.* = .{ .workers = try gpa.alloc(*Worker, wants.len), .ctx = ctx, .answer = answer, .poke = poke, .from = from, .own = own, .offered = offered };
         var made: usize = 0;
         errdefer {
             for (b.workers[0..made]) |w| w.stop();
@@ -163,7 +167,7 @@ const Worker = struct {
         errdefer for (w.pipe) |fd| {
             _ = c.close(fd);
         };
-        w.thread = try .spawn(.{}, run, .{w});
+        w.thread = if (grants.interfaceOf(want) == .program) try .spawn(.{}, talks, .{w}) else try .spawn(.{}, run, .{w});
         return w;
     }
 
@@ -243,6 +247,7 @@ const Worker = struct {
                 },
                 .camera => w.onCamera(&camera, given, r),
                 .net => w.onNet(given, r),
+                .program => unreachable,
             };
             result catch |err| {
                 if (err == error.Interrupted) {
@@ -254,15 +259,86 @@ const Worker = struct {
                         continue;
                     } else |_| {};
                 }
-                if (err == error.Denied) {
-                    w.mutex.lock();
-                    const first = !w.refused;
-                    w.refused = true;
-                    w.mutex.unlock();
-                    if (first) _ = c.write(w.broker.poke, "x", 1);
-                }
+                if (err == error.Denied) w.refuse();
                 w.broker.fail(r.id, word(err));
             };
+        }
+    }
+
+    fn refuse(w: *Worker) void {
+        w.mutex.lock();
+        const first = !w.refused;
+        w.refused = true;
+        w.mutex.unlock();
+        if (first) _ = c.write(w.broker.poke, "x", 1);
+    }
+
+    /// For a program: it speaks when it likes, so this also waits for it. A
+    /// `hear` is answered with its next message.
+    fn talks(w: *Worker) void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const mine = for (w.broker.workers) |other| {
+            if (grants.interfaceOf(other.want) == .program) break other == w;
+        } else false;
+        var version: u32 = 0;
+        var given: Provider = .none;
+        var command: ?Talk = null;
+        defer if (command) |*k| k.close();
+        var hearing: ?u32 = null;
+        while (true) {
+            const talk: ?*Talk = if (command) |*k| k else if (given == .offered and mine) w.broker.offered else null;
+            var fds: [3]c.pollfd = undefined;
+            fds[0] = .{ .fd = w.pipe[0], .events = c.POLL.IN, .revents = 0 };
+            fds[1..].* = if (talk) |k| k.polls() else @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+            w.mutex.lock();
+            const waits = w.queue.items.len == 0 and !w.quit and w.version == version;
+            w.mutex.unlock();
+            if (waits) _ = c.poll(&fds, 3, -1);
+            var buffer: [64]u8 = undefined;
+            while (c.read(w.pipe[0], &buffer, buffer.len) > 0) {}
+            w.mutex.lock();
+            if (w.quit) return w.mutex.unlock();
+            const changed = w.version != version;
+            if (changed) {
+                version = w.version;
+                _ = arena.reset(.retain_capacity);
+                given = w.next.dupe(arena.allocator()) catch .none;
+            }
+            var request: ?Request = if (!changed and w.queue.items.len > 0) w.queue.orderedRemove(0) else null;
+            w.mutex.unlock();
+            if (changed) {
+                if (command) |*k| k.close();
+                command = null;
+                if (given == .command) command = Talk.start(given.command) catch null;
+                if (hearing) |id| w.broker.fail(id, "ended");
+                hearing = null;
+                continue;
+            }
+            defer if (request) |*r| r.arena.deinit();
+            const k = talk orelse {
+                const r = request orelse continue;
+                w.refuse();
+                w.broker.fail(r.id, "denied");
+                continue;
+            };
+            k.pump() catch {};
+            if (request) |*r| {
+                if (std.mem.eql(u8, r.op, "say")) {
+                    if (k.say(r.data)) |_| w.broker.say(r.id, Done{}, "") else |err| w.broker.fail(r.id, word(err));
+                    k.pump() catch {};
+                } else if (std.mem.eql(u8, r.op, "hear")) {
+                    // Only one can have the next message.
+                    if (hearing != null) w.broker.fail(r.id, "busy") else hearing = r.id;
+                } else w.broker.fail(r.id, "bad request");
+            }
+            const id = hearing orelse continue;
+            if (k.next()) |found| {
+                const message = found orelse continue;
+                w.broker.say(id, Done{}, message);
+                k.done(message);
+            } else |err| w.broker.fail(id, word(err));
+            hearing = null;
         }
     }
 
@@ -349,6 +425,8 @@ fn word(err: anyerror) []const u8 {
         error.NotAFolder => "not a folder",
         error.NotEmpty => "not empty",
         error.NoHost => "no such server",
+        error.Ended => "ended",
+        error.Busy => "busy",
         else => "failed",
     };
 }
@@ -412,6 +490,37 @@ fn question(b: *Broker, id: u32, json: []const u8, data: []const u8) !void {
     try b.ask(id, all.items);
 }
 
+test "an app talks to a program" {
+    var poke: [2]c.fd_t = undefined;
+    _ = c.pipe2(&poke, .{ .CLOEXEC = true, .NONBLOCK = true });
+    defer for (poke) |fd| {
+        _ = c.close(fd);
+    };
+    var l: Listener = .{};
+    const wants = [_]package.Want{.{ .name = "shop", .interface = "program" }};
+    const b: *Broker = try .create(&wants, "", "/none", null, poke[1], &l, Listener.hear);
+    defer b.destroy();
+    try question(b, 1, "{\"want\":\"shop\",\"op\":\"hear\"}", "");
+    try t.expectEqualStrings("{\"error\":\"denied\"}", try l.wait(1));
+    // One that repeats all it gets.
+    try b.set(0, .{ .command = "exec cat" });
+    try question(b, 2, "{\"want\":\"shop\",\"op\":\"hear\"}", "");
+    try question(b, 3, "{\"want\":\"shop\",\"op\":\"hear\"}", "");
+    try t.expectEqualStrings("{\"error\":\"busy\"}", try l.wait(3));
+    try question(b, 4, "{\"want\":\"shop\",\"op\":\"say\"}", "hello");
+    try t.expectEqualStrings("{}", try l.wait(4));
+    try t.expectEqualStrings("{}hello", try l.wait(2));
+    const long = try t.allocator.alloc(u8, 3 << 20);
+    defer t.allocator.free(long);
+    @memset(long, 'x');
+    try question(b, 5, "{\"want\":\"shop\",\"op\":\"say\"}", long);
+    try question(b, 6, "{\"want\":\"shop\",\"op\":\"hear\"}", "");
+    try t.expectEqual(2 + long.len, (try l.wait(6)).len);
+    try b.set(0, .{ .command = "exit 0" });
+    try question(b, 7, "{\"want\":\"shop\",\"op\":\"hear\"}", "");
+    try t.expectEqualStrings("{\"error\":\"ended\"}", try l.wait(7));
+}
+
 test "the user changes what is behind a name while the app runs" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -427,7 +536,7 @@ test "the user changes what is behind a name while the app runs" {
     };
     var l: Listener = .{};
     const wants = [_]package.Want{ .{ .name = "notes", .interface = "files" }, .{ .name = "me", .interface = "camera" }, .{ .name = "odd", .interface = "teleport" } };
-    const b: *Broker = try .create(&wants, "", own, poke[1], &l, Listener.hear);
+    const b: *Broker = try .create(&wants, "", own, null, poke[1], &l, Listener.hear);
     defer b.destroy();
     try question(b, 1, "{\"want\":\"notes\",\"op\":\"list\"}", "");
     try t.expectEqualStrings("{\"error\":\"denied\"}", try l.wait(1));

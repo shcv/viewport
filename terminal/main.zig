@@ -200,6 +200,7 @@ pub fn main(init: std.process.Init) !void {
     const a = arena.allocator();
     // A program with this name needs its path.
     if (picture == null and args.items.len > 0 and std.mem.eql(u8, args.items[0], "show")) std.process.exit(try @import("show.zig").run(gpa, init.io, args.items[1..]));
+    if (picture == null and args.items.len > 0 and std.mem.eql(u8, args.items[0], "offer")) std.process.exit(try @import("offer.zig").run(init.io, args.items[1..]));
     const modules = @import("run.zig");
     if (args.items.len > 0 and modules.takes(args.items[0])) {
         if (picture == null) if (try modules.main(init.io, args.items)) |code| std.process.exit(code);
@@ -388,6 +389,9 @@ const Bench = struct {
         std.debug.print("\nno \"{s}\" among:\n", .{text});
         var it = b.window.host.frame.?.tree.node_index.valueIterator();
         while (it.next()) |n| if (n.*.props.content) |own| std.debug.print("  {s}\n", .{own});
+        // Or else what the terminal says.
+        const app = &b.window.app;
+        if (app.tabs.items.len > 0) std.debug.print("{s}\n", .{app.active().screen.words(b.window.arena.allocator()) catch ""});
     }
 
     /// Until an element has a text that starts or ends so. The module may be
@@ -401,7 +405,7 @@ const Bench = struct {
     }
 
     fn part(b: *Bench, text: []const u8, comptime fits: fn (type, []const u8, []const u8) bool) !void {
-        for (0..2500) |_| {
+        for (0..1200) |_| {
             try b.send(.{ .kind = "layout" });
             var it = b.window.host.frame.?.tree.node_index.valueIterator();
             while (it.next()) |n| if (n.*.props.content) |own| if (fits(u8, own, text)) return;
@@ -831,6 +835,8 @@ test {
     _ = @import("grants.zig");
     _ = @import("broker.zig");
     _ = @import("show.zig");
+    _ = @import("sheet.zig");
+    _ = @import("offers.zig");
 }
 
 test "data that programs show" {
@@ -1254,4 +1260,84 @@ test "an app that does what it should not" {
         try b.click("Close");
         try r.end(&b, 1);
     }
+}
+
+test "an app that a program in the terminal offers" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const base = try a.dupeZ(u8, buffer[0..try tmp.dir.realPath(t.io, &buffer)]);
+    for ([_][*:0]const u8{ "XDG_DATA_HOME", "XDG_CACHE_HOME" }) |name| _ = setenv(name, base, 1);
+    const bin = try a.dupeZ(u8, buffer[0..try std.Io.Dir.cwd().realPathFile(t.io, "target/debug/vp", &buffer)]);
+    _ = setenv("VP", bin, 1);
+    // What looks like an offer, but comes from a file.
+    var fake: std.Io.Writer.Allocating = .init(a);
+    try vp.marks.writeApp(&fake.writer, .{ .op = .offer, .id = "a1", .hash = "00" ** 32, .size = 8 });
+    try vp.marks.writeApp(&fake.writer, .{ .op = .part, .key = "a1", .bytes = "\x00asm\x01\x00\x00\x00" });
+    try vp.marks.writeApp(&fake.writer, .{ .op = .start, .key = "a1" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "fake", .data = fake.written() });
+
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    b.view.width = 1000;
+    const app = &b.window.app;
+    try b.wait(">");
+    try b.say(try std.fmt.allocPrint(a, "cat {s}/fake; sleep 0.1; echo is$((1+1))\n", .{base}));
+    try b.wait("is2");
+    try t.expect(app.active().offer.tube == null and app.active().guests.items.len == 0);
+    // The answer to it lies on the line of the shell.
+    try b.key("U", "", vp.types.Modifiers.control);
+
+    for (0..2) |round| {
+        try b.say("target/debug/viewport-monitor\n");
+        // It only wants the program, so it runs at once.
+        try b.starting("Processors: ");
+        try b.starting("from the program viewport-monito");
+        try b.click("Four times a second");
+        try t.io.sleep(.fromMilliseconds(300), .awake);
+        try b.starting("Memory: ");
+        if (round == 0) {
+            try b.click("Close");
+        } else {
+            // The program is stopped, and the app goes with it.
+            _ = std.c.kill(app.active().pty.guest().?, .INT);
+        }
+        for (0..300) |_| {
+            try b.send(.{ .kind = "layout" });
+            if (app.active().guests.items.len == 0 and app.active().offer.state == .none) break;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.NeverLeft;
+        // The shell has the terminal again, as it was before.
+        try b.say(try std.fmt.allocPrint(a, "echo back$(({d}+1))\n", .{round}));
+        try b.wait(try std.fmt.allocPrint(a, "back{d}", .{round + 1}));
+    }
+    // It came once and was kept.
+    var dir = try tmp.dir.openDir(t.io, "viewport/offered", .{ .iterate = true });
+    defer dir.close(t.io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(t.io)) |_| n += 1;
+    try t.expectEqual(1, n);
+
+    // One that is gone without a word, while something else has the terminal.
+    // What the app says then must not be typed there.
+    try b.say("sh -c 'target/debug/viewport-monitor & sleep 2; kill -9 $!; echo $((2+2))gone; cat'\n");
+    try b.starting("Processors: ");
+    for (0..1200) |_| {
+        try b.send(.{ .kind = "layout" });
+        if (app.active().offer.state == .none and app.active().guests.items.len == 0) break;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.NeverLeft;
+    try b.wait("4gone");
+    const words = try app.active().screen.words(a);
+    try t.expect(std.mem.indexOf(u8, words[std.mem.indexOf(u8, words, "4gone").?..], "vp;") == null);
+    try b.key("C", "", vp.types.Modifiers.control);
+
+    // In a terminal that does not say it can show apps, it is text.
+    try b.say("VIEWPORT_TTY= target/debug/viewport-monitor\n");
+    try b.wait(" processors, ");
 }

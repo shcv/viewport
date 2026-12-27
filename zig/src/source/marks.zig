@@ -17,6 +17,10 @@
 //! room if there may be more later. A terminal skips keys that it does
 //! not know.
 //!
+//! A program can also offer an app that runs here (`offer.zig`):
+//!
+//!     ESC _ vp;app;OP;KEY=VALUE;...;BASE64 ESC \
+//!
 //! A program sends them only to a terminal that takes them. That is so if
 //! `VIEWPORT_TTY` names the terminal it writes to. A program in tmux, or in
 //! another terminal that was started from this one, inherits the variable but
@@ -40,6 +44,25 @@ pub const Mark = union(enum) {
     show: Show,
     add: Show,
     set: Show,
+    app: App,
+};
+
+/// A step of offering an app. All but the first have the key that the terminal
+/// answered it with, so ordinary output that looks like this does nothing.
+pub const App = struct {
+    op: Op,
+    /// Of an offer, made up by the program.
+    id: []const u8 = "",
+    key: []const u8 = "",
+    /// Of the package: BLAKE3 in hexadecimal, and how long it is.
+    hash: []const u8 = "",
+    size: u64 = 0,
+    bytes: []const u8 = "",
+
+    /// `part` has some of the package and `start` comes after the last one.
+    /// `say` is for the app, `beat` says that the program still runs, and `end`
+    /// that it is done.
+    pub const Op = enum { offer, part, start, say, beat, end };
 };
 
 pub const Show = struct { format: data.Format, name: []const u8 = "", more: u64 = 0, live: []const u8 = "", lines: u16 = 0, bytes: []const u8 };
@@ -157,6 +180,7 @@ pub const Finder = struct {
             return;
         }
         const last = std.mem.lastIndexOfScalar(u8, body, ';') orelse return;
+        if (std.mem.eql(u8, what, "app")) return f.doneApp(body[0..last], body[last + 1 ..], to);
         var show: Show = .{ .format = .json, .bytes = "" };
         var parts = std.mem.splitScalar(u8, body[0..last], ';');
         const kind = std.meta.stringToEnum(enum { show, add, set }, parts.first()) orelse return;
@@ -183,7 +207,39 @@ pub const Finder = struct {
             .set => _ = try to.mark(.{ .set = show }),
         }
     }
+
+    fn doneApp(f: *Finder, head: []const u8, text: []const u8, to: anytype) !void {
+        var parts = std.mem.splitScalar(u8, head, ';');
+        _ = parts.first();
+        var m: App = .{ .op = std.meta.stringToEnum(App.Op, parts.next() orelse return) orelse return };
+        while (parts.next()) |part| {
+            const cut = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+            const v = part[cut + 1 ..];
+            if (v.len > 64) return;
+            for (v) |b| if (!std.ascii.isAlphanumeric(b)) return;
+            inline for (.{ "id", "key", "hash" }) |name| if (std.mem.eql(u8, part[0..cut], name)) {
+                @field(m, name) = v;
+            };
+            if (std.mem.eql(u8, part[0..cut], "size")) m.size = std.fmt.parseInt(u64, v, 10) catch return;
+        }
+        const decoder = std.base64.standard.Decoder;
+        const bytes = try f.gpa.alloc(u8, decoder.calcSizeForSlice(text) catch return);
+        defer f.gpa.free(bytes);
+        decoder.decode(bytes, text) catch return;
+        m.bytes = bytes;
+        _ = try to.mark(.{ .app = m });
+    }
 };
+
+/// Print a step of offering an app.
+pub fn writeApp(w: *std.Io.Writer, m: App) !void {
+    try w.print(START ++ "app;{t}", .{m.op});
+    inline for (.{ "id", "key", "hash" }) |name| if (@field(m, name).len > 0) try w.print(";" ++ name ++ "={s}", .{@field(m, name)});
+    if (m.size > 0) try w.print(";size={d}", .{m.size});
+    try w.writeByte(';');
+    try std.base64.standard.Encoder.encodeWriter(w, m.bytes);
+    try w.writeAll(STOP);
+}
 
 /// Print a mark that shows this, and the text for when that fails.
 pub fn write(w: *std.Io.Writer, s: Show, spare: []const u8) !void {
@@ -278,6 +334,7 @@ const Log = struct {
         switch (m) {
             .show => |s| try l.out.print(t.allocator, "<{t} {s} {d} {s}>", .{ s.format, s.name, s.more, s.bytes }),
             .add, .set => |s| try l.out.print(t.allocator, "<{t} {s} {s}>", .{ m, s.live, s.bytes }),
+            .app => |a| try l.out.print(t.allocator, "<{t} {s}{s} {s} {d} {s}>", .{ a.op, a.id, a.key, a.hash, a.size, a.bytes }),
             else => try l.out.print(t.allocator, "<{t}>", .{m}),
         }
         return l.yes;
@@ -315,6 +372,17 @@ test "marks that change what was shown" {
     try out.writer.writeAll("text");
     try change(&out.writer, .set, .{ .format = .json, .live = "a1", .bytes = "[2]" });
     try expectFound(out.written(), true, "<add a1 [1]>text<set a1 [2]>");
+}
+
+test "marks that offer an app" {
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try writeApp(&out.writer, .{ .op = .offer, .id = "a1", .hash = "00ff", .size = 5 });
+    try out.writer.writeAll("text");
+    try writeApp(&out.writer, .{ .op = .part, .key = "b2", .bytes = "\x00asm" });
+    try writeApp(&out.writer, .{ .op = .beat, .key = "b2" });
+    try expectFound(out.written(), true, "<offer a1 00ff 5 >text<part b2  0 \x00asm><beat b2  0 >");
+    try expectFound("\x1b_vp;app;dance;\x1b\\\x1b_vp;app;offer;id=a b;\x1b\\\x1b_vp;app;say;key=b;!\x1b\\.", true, ".");
 }
 
 test "marks that are damaged or do not end" {

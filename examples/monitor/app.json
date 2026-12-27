@@ -1,0 +1,9 @@
+{
+  "name": "Monitor",
+  "version": "1.0",
+  "publisher": "The Viewport examples",
+  "about": "How busy a computer is",
+  "wants": [
+    { "name": "computer", "interface": "program", "why": "Says how busy it is" }
+  ]
+}

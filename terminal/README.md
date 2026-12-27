@@ -74,7 +74,15 @@ vp run --camera cat.png --yes app.wasm
 - For a camera it can get a color, a picture, a video, a real camera, or what a command writes. It cannot tell which.
 - *Permissions* in the bar above the app changes that at any time.
 - It only runs on Linux so far, and needs `vp-module` beside `vp`, ffmpeg for pictures and cameras, and curl for the network.
+- If your choices together let it send your files to someone, it says so beside *Run*.
 - `examples/journal` is such an app, and `specs/modules.md` says how it all works. `vp pack` and `vp sign` make the file.
+
+Programs can offer an app too, also over SSH. It runs here, beside you, and talks to the program there:
+
+```bash
+ssh -t server viewport-monitor               # examples/monitor, one file that has both parts
+ssh -t server vp-offer app.wasm -- ./server  # any app and command; terminal/build.sh --offer makes vp-offer
+```
 
 ## Tables and trees
 

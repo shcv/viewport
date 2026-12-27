@@ -1,6 +1,6 @@
 # App Modules and What They May Do
 
-Built 2026-12-27 on Linux (`vp run`). What an app is, and why grants belong to a publisher, a name and a server, is in
+Built 2026-12-27 on Linux (`vp run`, and `vp offer` over SSH). What an app is, and why grants belong to a publisher, a name and a server, is in
 [architecture.md](./architecture.md) §6.4. This is how it works.
 
 ## 1. The parts
@@ -44,10 +44,11 @@ An app says what it wants in its `app.json`: a name of its own, an interface, an
 | `files` | `own` (a folder only for this app, kept), `temporary`, `folder:PATH`, `folder:PATH,write`, `none` | `own` |
 | `camera` | `color:#rrggbb`, `file:PATH` (a picture, or a video again and again), `device:/dev/video0`, `command:LINE`, `none` | `none` |
 | `net` | `server` (only where the app came from), `hosts:a,b`, `internet`, `replies:FOLDER`, `none` | `server` if there is one |
+| `program` | `offered` (the program that offered the app, §7), `command:LINE`, `none` | `offered` if there is one |
 
 An interface that this version does not know gets nothing, and the question says so.
 
-**Flags:** `--grant NAME=PROVIDER`, or `--dir`, `--camera` and `--net` for the only want of that kind. A path, a color, an address
+**Flags:** `--grant NAME=PROVIDER`, or `--dir`, `--camera`, `--net` and `--program` for the only want of that kind. A path, a color, an address
 or `any` works without the word before the colon. `--yes` gives the usual without asking, and `--ask` always asks.
 
 ### The questions
@@ -57,6 +58,9 @@ addresses, and later links. It shows what the app is called, where it is from, w
 in quotes, and a list of everything that it could get. What the app says about itself is always marked as such.
 
 - The usual choice is filled in, so one press runs the app, and that press gives away nothing of the user's.
+- If the choices together let the app send something of the user's to someone else, it says so beside *Run*: "Together this lets it send
+  everything in ~/notes to words.example." That counts folders and real cameras on one side, and servers and the app's own program on
+  the other. It is said and not forbidden, since the user may want just that.
 - *Run* does nothing in the first half second, so that a key or click meant for something else is no answer.
 - *Permissions* in the bar opens the same sheet while the app runs. What is changed counts from the next request on.
 - If the app asks for something it did not get, the bar says so. No window comes up: an app must not be able to nag.
@@ -89,7 +93,7 @@ its answer, 2 the end and why, 3 a line of log, 4 a turn is over, 5 the module (
 
 A request is the length of its JSON (4 bytes), `{"want": NAME, "op": ..., "with": {...}}`, and then data. The answer has the same
 form, with `{"error": WORD}` if there is none. The words are `denied`, `missing`, `exists`, `full`, `too large`, `busy`,
-`bad request`, `not a file`, `not a folder`, `not empty`, `no such server`, `unknown`, `failed`. They never say more, since a longer
+`bad request`, `not a file`, `not a folder`, `not empty`, `no such server`, `ended`, `unknown`, `failed`. They never say more, since a longer
 message could tell something about the computer.
 
 | Interface | Op | With | Answer |
@@ -100,6 +104,8 @@ message could tell something about the computer.
 | | `make`, `remove` | `path` | |
 | `camera` | `frame` | `width`, `height` | the next picture as RGBA, when there is one |
 | `net` | `fetch` | `url`, `method`, `headers`; data | `status`, `type`, `location`; data |
+| `program` | `say` | data | |
+| | `hear` | | the program's next message, when there is one: data. One at a time |
 
 The module exports `memory`, `vp_start`, `vp_buffer(len)`, `vp_receive(kind, id, len)` and `vp_wake`, and imports `send`, `wake`, `now` and
 `date` from `viewport`. In Zig all of that is `vp.module` (`zig/src/source/module.zig`): the app has `init`, `build`, and `answered`.
@@ -122,8 +128,57 @@ is stopped, and the bar stays usable meanwhile.
 ## 6. Open
 
 - Only Linux has the lock. On other systems `vp run` refuses rather than run without it.
-- Modules offered over SSH, and links. The sheet is the same.
-- Files together with a server mean that the server can read them. The sheet does not say so yet.
+- Links. The sheet is the same.
+- Modules that open files (§8).
 - Clipboard, notices, location, microphone, GPU. A hidden app still gets its turns.
 - Arguments for apps, a list of known apps with their storage, and how to replace a lost key.
 - ffmpeg and curl run with the user's rights, on data that a stranger may have made.
+
+## 7. Apps offered by a program
+
+A program in a terminal can offer an app, also over SSH: `ssh server`, then `viewport-monitor`. The front runs beside the user,
+the program stays where it is, and the two send each other messages. Nothing but the terminal's own connection is needed: no port, no
+second login, no address. `vp.offer` is this in Zig, and `vp offer APP -- COMMAND` for all other languages, with messages on
+the command's standard input and output. In other terminals the program is told so and prints text (exit code 3).
+
+```
+program    ESC _ vp;app;offer;id=ID;hash=BLAKE3;size=N; ESC \
+terminal   ESC _ vp;for;ID;KEY;send ESC \                  or "have", or "ESC _ vp;for;ID;no"
+program    ESC _ vp;app;part;key=KEY;BASE64 ESC \          only after "send"
+program    ESC _ vp;app;start;key=KEY; ESC \
+program    ESC _ vp;app;say;key=KEY;BASE64 ESC \           a stream of messages, each with its length (4 bytes)
+terminal   ESC _ vp;to;KEY;BASE64 ESC \                    the same the other way
+program    ESC _ vp;app;beat;key=KEY; ESC \                every two seconds
+either     ESC _ vp;app;end;key=KEY; ESC \,  ESC _ vp;over;KEY ESC \
+```
+
+- **Output alone starts nothing** (architecture.md §6.6). KEY is random and comes from the terminal, and the program has to repeat it. So `cat` of a file
+  with an offer in it does nothing but leave an answer on the line of the shell.
+- **Then it is `vp run`**, with the same lock, sheet and grants. An app that wants nothing but its program runs at once: the user started
+  that program, and through the terminal it could already show anything and get what is typed.
+- **Who it is.** The server is where the terminal is connected to, not what the program says. The terminal looks for the `ssh` that runs
+  in the pane and lets `ssh -G`, with the same arguments, say user, host and port. SSH itself has checked the host's key. Behind a second
+  `ssh` on that server it still is the first one, since nothing more is known here. Without `ssh` it is the name of the program, such
+  as `docker`.
+- **It ends with its program**, as a full-screen program would, and closing the app ends the program. A program that was killed says nothing. So other
+  output, which may be the prompt of a shell, stops everything that goes to the program, until it says something. After six
+  seconds of silence it is over.
+- The package is kept (`~/.cache/viewport/offered`, 256 MB at most) under a name that depends on the server as well. So a server cannot find out
+  which apps the user has from others.
+- Limits: one offered app for each terminal, 16 MB for a message. Not inside tmux.
+
+*Rejected:* a second connection or a forwarded port, which needs a setting on the server or another touch of a key; the module's address in place of
+the module, since the server may have no web address, and it would be another party to trust.
+
+## 8. Opening files (owner's idea, 2026-12-27; not built)
+
+Instead of building in a player, a PDF reader and so on, the user chooses modules for kinds of data.
+
+- An app says in `app.json` what it opens: `"opens": ["image/*", "application/pdf"]`. The user's settings name one for each kind.
+- `vp open FILE` looks at the contents first and at the name second. The module gets a want for exactly this file, only to read, and nothing else
+  unless it is asked for. So a damaged file is decoded inside the lock, and not by a program with all rights of the user.
+- The same choice can serve `vp show`, a click on a path in the terminal, and an app that wants to show something that it cannot itself.
+- First pictures and PDF, which fit the present module. **Video does not yet:** an interpreter is very likely too slow for it, apps
+  have no sound, and frames would be copied several times. That needs a compiler for modules in another lock, or a native decoder in a locked process of
+  its own that serves an interface. The second would also replace ffmpeg with all rights for camera files (§6).
+- HTML as a document is possible. Pages of the web need a browser.

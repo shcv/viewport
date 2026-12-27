@@ -16,6 +16,7 @@ pub var unsaid: ?[]const u8 = null;
 
 /// More output than this waits in the program.
 const MOST = 1 << 20;
+const LOW = 256 << 10;
 
 pub const Pty = struct {
     shared: *Shared,
@@ -127,6 +128,13 @@ pub const Pty = struct {
         s.poke();
     }
 
+    /// How much of that the program has not taken yet.
+    pub fn backlog(p: Pty) usize {
+        p.shared.lock();
+        defer p.shared.unlock();
+        return p.shared.out.items.len;
+    }
+
     pub fn resize(p: Pty, size: Size) void {
         const w = winsize(size);
         _ = ioctl(p.shared.master, if (linux) 0x5414 else 0x80087467, &w);
@@ -139,7 +147,8 @@ pub const Pty = struct {
         return if (group != p.shared.pid) group else null;
     }
 
-    fn front(p: Pty) ?c.pid_t {
+    /// The process group that has the terminal.
+    pub fn front(p: Pty) ?c.pid_t {
         const s = p.shared;
         s.lock();
         defer s.unlock();
@@ -306,8 +315,12 @@ const Shared = struct {
             if (fds[0].revents & c.POLL.OUT != 0) {
                 s.lock();
                 const n = c.write(s.master, s.out.items.ptr, @min(s.out.items.len, 4096));
+                const before = s.out.items.len;
                 if (n > 0) s.out.replaceRangeAssumeCapacity(0, @intCast(n), "");
+                // There may be more for it that waits elsewhere.
+                const low = before > LOW and s.out.items.len <= LOW;
                 s.unlock();
+                if (low) s.tell();
             }
             if (!full and fds[0].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0) {
                 const n = c.read(s.master, &buffer, buffer.len);

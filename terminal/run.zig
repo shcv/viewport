@@ -15,6 +15,8 @@ const Broker = broker.Broker;
 const Engine = @import("engine.zig").Engine;
 const sheets = @import("sheet.zig");
 const Sheet = sheets.Sheet;
+const Talk = @import("talk.zig").Talk;
+const offers = @import("offers.zig");
 const Allocator = std.mem.Allocator;
 const Provider = grants.Provider;
 const Token = vp.slots.TokenSlot;
@@ -34,14 +36,18 @@ const HELP =
     \\
     \\What it gets. An app wants things by name, and `vp info APP` lists them:
     \\  --grant NAME=WHAT            for one of these names
-    \\  --dir, --camera, --net WHAT  for the only one of this kind
+    \\  --dir, --camera, --net, --program WHAT
+    \\                               for the only one of this kind
     \\    files:   PATH, PATH,write, own, temporary, none
     \\    camera:  a picture or video file, #rrggbb, /dev/video0, command:LINE, none
     \\             The command writes raw RGBA pictures of {width} by {height}
     \\    net:     server, HOST,HOST, internet, replies:FOLDER, none
+    \\    program: a command that reads and writes messages, none
     \\  --yes                        do not ask, and give what is remembered or else the usual:
     \\                               a folder of its own, its own server, and nothing more
     \\  --ask                        ask even if everything is known
+    \\
+    \\Programs can offer an app to the terminal they run in, also over SSH. See vp offer --help
     \\
     \\To make apps:
     \\  vp info APP                  what it says about itself, who signed it, and what it wants
@@ -57,6 +63,9 @@ const Options = struct {
     given: std.ArrayList(Given) = .empty,
     yes: bool = false,
     ask: bool = false,
+    /// The process group of a program that offers it. It is behind the standard
+    /// input and output. Only the terminal says so.
+    offered: ?c.pid_t = null,
 
     /// `want` is a name, or else `of` a kind.
     const Given = struct { want: []const u8 = "", of: ?grants.Interface = null, what: []const u8 };
@@ -95,6 +104,8 @@ const Loaded = struct {
     package: package.Package,
     /// The server, or empty for a file.
     from: []const u8,
+    /// Where the program is that offered it, or empty.
+    via: []const u8,
     /// What it is of an identity.
     origin: []const u8,
     /// Where its `grants.json` is, and in `data` what it keeps itself.
@@ -106,7 +117,7 @@ const Loaded = struct {
     warning: []const u8 = "",
 };
 
-fn load(a: Allocator, io: std.Io, app: []const u8) !Loaded {
+fn load(a: Allocator, io: std.Io, app: []const u8, offered: ?c.pid_t) !Loaded {
     const remote = std.mem.indexOf(u8, app, "://") != null;
     var from: []const u8 = "";
     var origin: []const u8 = "";
@@ -131,13 +142,20 @@ fn load(a: Allocator, io: std.Io, app: []const u8) !Loaded {
         error.BadAbout => complain("what {s} says about itself cannot be read", .{app}),
         else => complain("{s} is damaged", .{app}),
     };
+    var via: []const u8 = "";
+    if (offered) |group| {
+        const at = offers.origin(a, group) catch return complain("it is not clear where this app is from", .{});
+        const o = if (at.ssh) |pid| offers.through(a, pid) catch return complain("it is not clear which computer this app is from", .{}) else at;
+        origin = o.id;
+        via = o.words;
+    } else
     // Whoever can write the file is the publisher.
     if (!remote and p.key == null) origin = try std.fmt.allocPrint(a, "file:{s}", .{try grants.absolute(a, app)});
     const base: []const u8 = if (c.getenv("XDG_DATA_HOME")) |d| std.mem.span(d) else try grants.absolute(a, "~/.local/share");
     const all = try std.fmt.allocPrint(a, "{s}/viewport/apps", .{base});
     const id = package.identity(&p, origin);
     const home = try std.fmt.allocPrint(a, "{s}/{s}", .{ all, std.fmt.bytesToHex(id[0..16].*, .lower) });
-    var out: Loaded = .{ .package = p, .from = from, .origin = origin, .home = home, .data = try std.fmt.allocPrint(a, "{s}/data", .{home}), .record = recordAt(a, io, home) };
+    var out: Loaded = .{ .package = p, .from = from, .via = via, .origin = origin, .home = home, .data = try std.fmt.allocPrint(a, "{s}/data", .{home}), .record = recordAt(a, io, home) };
     if (out.record == null) out.warning = try imitates(a, io, all, &out);
     return out;
 }
@@ -183,8 +201,11 @@ fn parse(a: Allocator, args: []const []const u8) !Options {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--yes")) o.yes = true else if (std.mem.eql(u8, arg, "--ask")) o.ask = true else if (arg.len > 0 and arg[0] == '-') {
-            const names = [_]struct { []const u8, ?grants.Interface }{ .{ "--grant", null }, .{ "--dir", .files }, .{ "--files", .files }, .{ "--camera", .camera }, .{ "--net", .net } };
+        if (std.mem.eql(u8, arg, "--yes")) o.yes = true else if (std.mem.eql(u8, arg, "--ask")) o.ask = true else if (std.mem.eql(u8, arg, "--offered-by") and i + 1 < args.len) {
+            i += 1;
+            o.offered = std.fmt.parseInt(c.pid_t, args[i], 10) catch return complain("--offered-by is only for the terminal", .{});
+        } else if (arg.len > 0 and arg[0] == '-') {
+            const names = [_]struct { []const u8, ?grants.Interface }{ .{ "--grant", null }, .{ "--dir", .files }, .{ "--files", .files }, .{ "--camera", .camera }, .{ "--net", .net }, .{ "--program", .program } };
             const of = for (names) |n| {
                 if (std.mem.eql(u8, arg, n[0])) break n[1];
             } else return complain("there is no option {s}. See vp run --help", .{arg});
@@ -216,11 +237,15 @@ fn decide(a: Allocator, l: *const Loaded, o: *const Options) !Known {
     var all = true;
     for (out, wants) |*to, *want| {
         const of = grants.interfaceOf(want);
-        to.* = grants.usual(of, l.from);
-        var known = of == null;
+        to.* = grants.usual(of, l.from, l.via.len > 0);
+        // Whoever starts a program expects it to be part of what it shows.
+        var known = of == null or to.* == .offered;
         if (l.record) |*r| if (r.find(a, want)) |p| {
-            to.* = p;
-            known = same;
+            // The program may not be there this time.
+            if (p != .offered or l.via.len > 0) {
+                to.* = p;
+                known = same or p == .offered;
+            }
         };
         if (!known) all = false;
     }
@@ -236,6 +261,7 @@ fn decide(a: Allocator, l: *const Loaded, o: *const Options) !Known {
             .files => "files",
             .camera => "a camera",
             .net => "the network",
+            .program => "a program",
         }}) else complain("it has no want \"{s}\". See vp info", .{g.want});
         out[i] = grants.read(a, grants.interfaceOf(&wants[i]) orelse return complain("this version of vp has nothing for {s}", .{wants[i].name}), g.what) catch |err| return switch (err) {
             error.OtherKind => complain("{s} is for another kind of want than {s}", .{ g.what, wants[i].name }),
@@ -260,12 +286,16 @@ fn run(a: Allocator, io: std.Io, args: []const []const u8) !?u8 {
 pub fn runOn(a: Allocator, io: std.Io, args: []const []const u8, given: ?vp.transport.Conn) !?u8 {
     const o = try parse(a, args);
     // What is wrong is said here, before there is a window.
-    const l = try load(a, io, o.app);
+    const l = try load(a, io, o.app, o.offered);
     const known = try decide(a, &l, &o);
-    var conn = given orelse (vp.connected.connect() catch null) orelse return null;
+    var conn = given orelse (vp.connected.connect() catch null) orelse {
+        if (o.offered != null) return complain("the terminal is gone", .{});
+        return null;
+    };
     defer conn.close();
     const self = try Shell.create(io, &conn, &l, known.given);
     defer self.destroy();
+    if (o.offered != null) self.talk = .init(0, 1);
     if (o.ask or !(known.all or o.yes)) try self.ask() else try self.begin();
     try self.live();
     return self.code;
@@ -289,6 +319,8 @@ const Shell = struct {
     source: ?*vp.proxy.Source = null,
     engine: ?*Engine = null,
     broker: ?*Broker = null,
+    /// To the program that offered it, whatever becomes of the app.
+    talk: ?Talk = null,
     /// The questions, while they are open.
     sheet: ?Sheet = null,
     keep: bool = true,
@@ -331,6 +363,7 @@ const Shell = struct {
         self.halt();
         if (self.sheet) |*s| s.deinit();
         self.proxy.destroy();
+        if (self.talk) |*k| k.close();
         self.given_arena.deinit();
         if (self.ended) |text| gpa.free(text);
         signaled = -1;
@@ -352,7 +385,7 @@ const Shell = struct {
     fn ask(self: *Shell) !void {
         if (self.sheet) |*s| s.deinit();
         self.sheet = null;
-        self.sheet = try .init(gpa, self.io, self.app.package.about.wants, self.app.from, self.given);
+        self.sheet = try .init(gpa, self.io, self.app.package.about.wants, self.app.from, self.app.via, self.given);
         self.asked = null;
     }
 
@@ -374,7 +407,7 @@ const Shell = struct {
         };
         self.source = source;
         self.engine = try .start(self.program, l.package.module, self.pipe[1]);
-        self.broker = try .create(l.package.about.wants, l.from, l.data, self.pipe[1], self, answered);
+        self.broker = try .create(l.package.about.wants, l.from, l.data, if (self.talk) |*k| k else null, self.pipe[1], self, answered);
         for (self.given, 0..) |p, i| try self.broker.?.set(i, p);
     }
 
@@ -529,7 +562,7 @@ const Shell = struct {
     /// "from notes.example, signed with 12ab ..."
     fn origin(self: *Shell, a: Allocator) ![]const u8 {
         const l = self.app;
-        const from = if (l.from.len > 0) try std.fmt.allocPrint(a, "from {s}, ", .{l.from}) else "from a file, ";
+        const from = if (l.from.len > 0) try std.fmt.allocPrint(a, "from {s}, ", .{l.from}) else if (l.via.len > 0) try std.fmt.allocPrint(a, "from {s}, ", .{l.via}) else "from a file, ";
         return if (l.package.key) |k| std.fmt.allocPrint(a, "{s}signed with {s}", .{ from, &package.fingerprint(k) }) else std.fmt.allocPrint(a, "{s}not signed", .{from});
     }
 
@@ -545,11 +578,7 @@ const Shell = struct {
         _ = w.heading(ui, try std.fmt.allocPrint(ui.arena, "Run {s}?", .{about.name}));
         if (about.about.len > 0) sheets.quiet(ui, try std.fmt.allocPrint(ui.arena, "“{s}”", .{about.about}));
         try self.who(ui);
-        if (l.warning.len > 0) {
-            const node = w.text(ui, l.warning);
-            ui.look(node).color = .token(Token.error_token);
-            ui.look(node).weight = .semibold;
-        }
+        if (l.warning.len > 0) sheets.careful(ui, "warning", l.warning);
         var form = forms.begin(ui, "wants");
         try self.sheet.?.build(ui, &form);
         sheets.quiet(ui, "It gets nothing else of this computer. You can change this while it runs.");
@@ -567,8 +596,15 @@ const Shell = struct {
         area.end();
         // The buttons stay in view, below what scrolls.
         {
-            _ = ui.begin("buttons", .box, .{ .direction = .row, .justify = .center, .border = .{ .width = .{ .sides = .{ 1, 0, 0, 0 } }, .color = .token(Token.border) }, .background = .token(Token.surface_raised) });
+            _ = ui.begin("buttons", .box, .{ .direction = .column, .@"align" = .center, .border = .{ .width = .{ .sides = .{ 1, 0, 0, 0 } }, .color = .token(Token.border) }, .background = .token(Token.surface_raised) });
             defer ui.end();
+            // Beside the button that it is about, and never out of sight.
+            if (self.sheet.?.risk(ui.arena) catch null) |text| {
+                const said = ui.begin("said", .box, .{ .direction = .column, .padding = .{ .sides = .{ 10, 20, 0, 20 } } });
+                ui.look(said).width = .{ .number = wide };
+                sheets.careful(ui, "risk", text);
+                ui.end();
+            }
             const inner = ui.begin("inner", .box, .{ .direction = .row, .justify = .end, .gap = 8, .padding = .{ .sides = .{ 10, 20, 10, 20 } } });
             defer ui.end();
             ui.look(inner).width = .{ .number = wide };
@@ -599,7 +635,7 @@ const Shell = struct {
         const box = ui.begin("who", .box, .{ .direction = .column, .gap = 2 });
         _ = box;
         defer ui.end();
-        _ = w.text(ui, if (l.from.len > 0) try std.fmt.allocPrint(a, "From the server {s}", .{l.from}) else "From a file on this computer");
+        _ = w.text(ui, if (l.from.len > 0) try std.fmt.allocPrint(a, "From the server {s}", .{l.from}) else if (l.via.len > 0) try std.fmt.allocPrint(a, "From {s}", .{l.via}) else "From a file on this computer");
         _ = w.text(ui, if (l.package.key) |k| try std.fmt.allocPrint(a, "Signed with the key {s}, which {s}", .{ &package.fingerprint(k), if (l.record != null) "is the same as before" else "is new to you" }) else "Nobody signed it");
         if (l.package.about.publisher.len > 0) sheets.quiet(ui, try std.fmt.allocPrint(a, "It says that it is by “{s}”.", .{l.package.about.publisher}));
     }
@@ -619,6 +655,7 @@ const Shell = struct {
         wanted.* = false;
         const done = form.finish(go);
         area.end();
+        if (self.sheet.?.risk(ui.arena) catch null) |text| sheets.careful(ui, "risk", text);
         {
             _ = ui.begin(null, .box, .{ .direction = .row, .justify = .end, .gap = 8 });
             defer ui.end();
@@ -695,7 +732,7 @@ fn engineAt(io: std.Io) ![]const u8 {
 
 fn info(a: Allocator, io: std.Io, args: []const []const u8) !?u8 {
     if (args.len != 1) return complain("vp info APP", .{});
-    const l = try load(a, io, args[0]);
+    const l = try load(a, io, args[0], null);
     const about = &l.package.about;
     var out: std.Io.Writer.Allocating = .init(a);
     const o = &out.writer;
@@ -710,7 +747,7 @@ fn info(a: Allocator, io: std.Io, args: []const []const u8) !?u8 {
         try o.print("  wants {s} ({s}{s})", .{ want.name, want.interface, if (want.optional) ", works without" else "" });
         if (want.why.len > 0) try o.print(": \"{s}\"", .{want.why});
         const before = if (l.record) |*r| r.find(a, want) else null;
-        try o.print("\n      {s}: {s}\n", .{ if (before != null) "gets" else "would get", try (before orelse grants.usual(grants.interfaceOf(want), l.from)).words(a, l.from) });
+        try o.print("\n      {s}: {s}\n", .{ if (before != null) "gets" else "would get", try (before orelse grants.usual(grants.interfaceOf(want), l.from, false)).words(a, l.from) });
     }
     if (l.record != null) try o.print("  keeps its things in {s}\n", .{l.data});
     try std.Io.File.stdout().writeStreamingAll(io, out.written());

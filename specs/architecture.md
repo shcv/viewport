@@ -320,6 +320,7 @@ so its identity is always shown outside its area. Running strangers' code depend
 
 Viewport's main product is a terminal that goes further, and the framework is what it is built with. Order: a window that runs an
 ordinary shell; commands with rich results in the scrollback; local modules with grants; modules offered over SSH; links.
+The first four are built (2026-12-27).
 
 - **Full emulation, by a library.** libghostty-vt (MIT, stable C interface since 1.0). This replaces "imitating a terminal is no
   goal" in §9.1. Writing our own is still no goal.

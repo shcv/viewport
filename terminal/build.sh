@@ -1,20 +1,21 @@
 #!/bin/sh
 # Build the terminal on Linux or macOS. With --release it is optimized, and
 # with --test it is a program that tests it. A word after that picks tests by
-# their names. With --show it is only `vp show`,
-# in one file that also runs on other Linux computers.
+# their names. With --show or --offer it is only `vp show` or `vp offer`, in one
+# file that also runs on other Linux computers.
 # Needs libghostty-vt: tools/get-terminal-library.sh puts it in target/.
 set -eu
 cd "$(dirname "$0")/.."
 target=${CARGO_TARGET_DIR:-target}
-if [ "${1:-}" = --show ]; then
+if [ "${1:-}" = --show ] || [ "${1:-}" = --offer ]; then
+    one=${1#--}
     mkdir -p "$target/release"
     linker=
     if [ "$(uname)" = Linux ]; then linker="-target $(uname -m)-linux-musl -fllvm -flld"; fi
     # shellcheck disable=SC2086
-    "${ZIG:-zig}" build-exe -O ReleaseSmall -fstrip $linker -lc -femit-bin="$target/release/vp-show" --dep viewport \
-        -Mroot=terminal/show_main.zig -Mviewport=zig/src/main.zig
-    echo "$target/release/vp-show"
+    "${ZIG:-zig}" build-exe -O ReleaseSmall -fstrip $linker -lc -femit-bin="$target/release/vp-$one" --dep viewport \
+        -Mroot="terminal/${one}_main.zig" -Mviewport=zig/src/main.zig
+    echo "$target/release/vp-$one"
     exit
 fi
 vt=${GHOSTTY_VT:-target/ghostty-vt}
@@ -27,7 +28,10 @@ esac
 cargo rustc --locked -p viewport-runtime --lib --crate-type cdylib $([ $kind = release ] && echo --release)
 cargo build --locked -p viewport-module $([ $kind = release ] && echo --release)
 if [ "$name" = vp-test ]; then
-    # Apps for the tests: a good one, and one that is not.
+    # Apps for the tests: good ones, and one that is not. What a program offers
+    # runs in the real `vp`.
+    terminal/build.sh
+    examples/monitor/build.sh
     examples/journal/build.sh --plain
     "${ZIG:-zig}" build-exe -O ReleaseSmall -fstrip -target wasm32-freestanding -fno-entry -rdynamic -femit-bin=target/modules/bad.wasm terminal/bad_module.zig
 fi

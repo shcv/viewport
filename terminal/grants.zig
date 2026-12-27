@@ -5,7 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const package = @import("package.zig");
 
-pub const Interface = enum { files, camera, net };
+pub const Interface = enum { files, camera, net, program };
 
 pub const Provider = union(enum) {
     none,
@@ -21,7 +21,8 @@ pub const Provider = union(enum) {
     file: []const u8,
     /// Camera: a real one.
     device: []const u8,
-    /// Camera: what a command writes, as raw pictures.
+    /// Camera: what a command writes, as raw pictures. Program: a command here
+    /// that it talks to instead.
     command: []const u8,
     /// Net: only where the app came from.
     server,
@@ -31,20 +32,44 @@ pub const Provider = union(enum) {
     internet,
     /// Net: answers from files in a folder.
     replies: []const u8,
+    /// Program: the one that offered the app.
+    offered,
 
-    pub fn interface(p: Provider) ?Interface {
+    pub fn fits(p: Provider, of: Interface) bool {
         return switch (p) {
-            .none => null,
-            .own, .temporary, .folder => .files,
-            .color, .file, .device, .command => .camera,
-            .server, .hosts, .internet, .replies => .net,
+            .none => true,
+            .own, .temporary, .folder => of == .files,
+            .color, .file, .device => of == .camera,
+            .command => of == .camera or of == .program,
+            .server, .hosts, .internet, .replies => of == .net,
+            .offered => of == .program,
+        };
+    }
+
+    /// What of the user's an app can read or see with this.
+    pub fn reveals(p: Provider, a: Allocator) !?[]const u8 {
+        return switch (p) {
+            .folder => |f| try std.fmt.allocPrint(a, "everything in {s}", .{f.path}),
+            .device => "what the camera sees",
+            else => null,
+        };
+    }
+
+    /// Who else an app can tell with this. `via` is where its program is.
+    pub fn reaches(p: Provider, a: Allocator, from: []const u8, via: []const u8) !?[]const u8 {
+        return switch (p) {
+            .server => if (from.len > 0) from else null,
+            .hosts => |h| h,
+            .internet => "anyone on the internet",
+            .offered => if (via.len > 0) try std.fmt.allocPrint(a, "the program that offers it, on {s}", .{via}) else null,
+            else => null,
         };
     }
 
     pub fn eql(p: Provider, q: Provider) bool {
         if (std.meta.activeTag(p) != q) return false;
         return switch (p) {
-            inline .none, .own, .temporary, .server, .internet => true,
+            inline .none, .own, .temporary, .server, .internet, .offered => true,
             .color => |c| std.mem.eql(u8, &c, &q.color),
             .folder => |f| f.write == q.folder.write and std.mem.eql(u8, f.path, q.folder.path),
             inline .file, .device, .command, .hosts, .replies => |s, tag| std.mem.eql(u8, s, @field(q, @tagName(tag))),
@@ -79,11 +104,12 @@ pub const Provider = union(enum) {
             .color => |c| std.fmt.allocPrint(a, "the color #{x:0>2}{x:0>2}{x:0>2}", .{ c[0], c[1], c[2] }),
             .file => |f| std.fmt.allocPrint(a, "{s} instead of a camera", .{f}),
             .device => |d| std.fmt.allocPrint(a, "the camera {s}", .{d}),
-            .command => |s| std.fmt.allocPrint(a, "pictures from \"{s}\"", .{s}),
+            .command => |s| std.fmt.allocPrint(a, "what the command \"{s}\" writes", .{s}),
             .server => if (from.len > 0) std.fmt.allocPrint(a, "only {s}, where it is from", .{from}) else "nothing, since it is from no server",
             .hosts => |h| std.fmt.allocPrint(a, "only {s}", .{h}),
             .internet => "the internet, but nothing on this network",
             .replies => |d| std.fmt.allocPrint(a, "answers from {s}", .{d}),
+            .offered => "the program that offered it",
         };
     }
 };
@@ -115,13 +141,14 @@ pub fn read(a: Allocator, of: Interface, text: []const u8) !Provider {
             },
         };
         if (p == .command and rest.len == 0) return error.Unclear;
-        if (p.interface()) |i| if (i != of) return error.OtherKind;
+        if (!p.fits(of)) return error.OtherKind;
         return p;
     }
     return switch (of) {
         .files => read(a, of, try std.fmt.allocPrint(a, "folder:{s}", .{text})),
         .camera => if (text[0] == '#') .{ .color = try color(text) } else if (std.mem.startsWith(u8, text, "/dev/")) .{ .device = try a.dupe(u8, text) } else .{ .file = try absolute(a, text) },
         .net => .{ .hosts = try hosts(a, text) },
+        .program => .{ .command = try a.dupe(u8, text) },
     };
 }
 
@@ -156,11 +183,13 @@ pub fn absolute(a: Allocator, path: []const u8) ![]const u8 {
 
 /// The least that still lets the app do something, and that can be given with
 /// one press: nothing of the user's.
-pub fn usual(of: ?Interface, from: []const u8) Provider {
+pub fn usual(of: ?Interface, from: []const u8, offered: bool) Provider {
     return switch (of orelse return .none) {
         .files => .own,
         .camera => .none,
         .net => if (from.len > 0) .server else .none,
+        // The user ran it, and saw it offer this.
+        .program => if (offered) .offered else .none,
     };
 }
 
@@ -205,6 +234,8 @@ test "ways to say what an app gets" {
         .{ .net, "any", .internet },
         .{ .net, "A.example, b.example:8443", .{ .hosts = "a.example,b.example:8443" } },
         .{ .net, "none", .none },
+        .{ .program, "ssh box ./server", .{ .command = "ssh box ./server" } },
+        .{ .program, "offered", .offered },
     }) |case| {
         const p = try read(a, case[0], case[1]);
         try t.expect(p.eql(case[2]));
@@ -215,6 +246,6 @@ test "ways to say what an app gets" {
     try t.expectError(error.BadColor, read(a, .camera, "#fff"));
     try t.expectError(error.BadHost, read(a, .net, "a b/../c"));
     try t.expectError(error.Unclear, read(a, .files, "own:x"));
-    try t.expect(usual(.camera, "a.example") == .none);
-    try t.expect(usual(.net, "") == .none);
+    try t.expect(usual(.camera, "a.example", true) == .none);
+    try t.expect(usual(.net, "", true) == .none and usual(.program, "a.example", false) == .none);
 }

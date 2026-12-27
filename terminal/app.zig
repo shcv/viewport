@@ -98,6 +98,8 @@ pub const Pane = struct {
     door: ?guests.Door = null,
     /// Those that did. The last one shows.
     guests: std.ArrayList(*Guest) = .empty,
+    /// An app that its program offers.
+    offer: @import("offers.zig").Offer = .{},
     /// The user wants to see the lines and not the app.
     lines: bool = false,
 
@@ -436,6 +438,7 @@ pub const App = struct {
         while (pane.guests.items.len > 0) app.leave(pane, 0);
         pane.guests.deinit(app.gpa);
         if (pane.door) |d| d.close();
+        pane.offer.deinit();
         for (pane.pictures.items) |p| app.left.append(app.gpa, p.slot) catch {};
         pane.pictures.deinit(app.gpa);
         pane.unhint();
@@ -509,11 +512,40 @@ pub const App = struct {
             const data = pane.pty.take();
             defer pane.pty.free(data);
             pane.screen.feed(data);
+            app.offered(pane) catch |err| std.log.warn("an app was not offered: {t}", .{err});
             pane.send();
             app.visits(pane) catch |err| std.log.warn("an app could not connect: {t}", .{err});
             if (pane.pty.over()) app.close(pane) else i += 1;
         }
         return app.panes.items.len > 0;
+    }
+
+    /// Apps that programs offer with marks, and what is said between the two.
+    fn offered(app: *App, pane: *Pane) !void {
+        const heard = &pane.screen.heard;
+        const offer = &pane.offer;
+        if (heard.list.items.len == 0 and offer.state == .none) return;
+        const door = pane.door orelse return;
+        var arena: std.heap.ArenaAllocator = .init(app.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        offer.hear(heard.list.items, .{
+            .address = try door.address(a),
+            .vp = if (std.c.getenv("VP")) |path| std.mem.span(path) else try std.process.executablePathAlloc(app.io, a),
+            .group = pane.pty.front() orelse 0,
+            .out = &pane.screen.out,
+            .backlog = pane.pty.backlog(),
+            .wake = app.wake,
+            .io = app.io,
+        });
+        for (heard.list.items) |s| s.deinit();
+        heard.list.clearRetainingCapacity();
+        heard.all = offer.state == .running;
+        if (offer.problem) |why| {
+            pane.screen.write(try std.fmt.allocPrint(a, "\r\nvp: {s}\r\n", .{try @import("package.zig").clean(a, why, 400)}));
+            app.gpa.free(why);
+            offer.problem = null;
+        }
     }
 
     // ── The page ──────────────────────────────────────────────────────
@@ -722,6 +754,8 @@ pub const App = struct {
             if (tab.root.find(pane) == null) continue;
             const s = pane.screen;
             const asks = &s.asks;
+            // Then it is clear whether its program is still there.
+            if (pane.offer.doubt != null) ui.wake(1000);
             const watched = ui.active() and i == app.current and (tab.active == pane or !tab.zoomed);
             if (watched) tab.marked = false;
             var mark = asks.rang;
@@ -1277,7 +1311,7 @@ pub const App = struct {
             ui.dress(node, .tab);
             var end = @min(title.len, 40);
             while (end < title.len and title[end] & 0xC0 == 0x80) end -= 1;
-            const percent = if (tab.active.screen.progress) |p| (if (p.percent) |v| try std.fmt.allocPrint(ui.arena, "{d}%  ", .{v}) else "… ") else "";
+            const percent = if (tab.active.offer.percent()) |v| try std.fmt.allocPrint(ui.arena, "{d}%  ", .{v}) else if (tab.active.screen.progress) |p| (if (p.percent) |v| try std.fmt.allocPrint(ui.arena, "{d}%  ", .{v}) else "… ") else "";
             const label = w.text(ui, try std.fmt.allocPrint(ui.arena, "{s}{s}{s}{s}", .{ if (tab.marked) "● " else "", percent, title[0..end], if (end < title.len) "…" else "" }));
             label.props.states = on;
             ui.dress(label, .tab_label);

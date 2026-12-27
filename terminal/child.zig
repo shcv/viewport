@@ -17,6 +17,12 @@ pub const Child = struct {
         silent: bool = false,
         /// What it is called there, if not the first of `argv`.
         file: ?[]const u8 = null,
+        /// "NAME=value", besides the environment of this program.
+        env: []const []const u8 = &.{},
+        /// Where it starts, if not here.
+        folder: ?[]const u8 = null,
+        /// Gets a pipe with what it complains about.
+        err: ?*c.fd_t = null,
     };
 
     /// From a thread that lives as long as it should.
@@ -28,15 +34,20 @@ pub const Child = struct {
         const args = try a.allocSentinel(?[*:0]const u8, argv.len, null);
         for (args, argv) |*to, from| to.* = try a.dupeZ(u8, from);
         const nothing = [_:null]?[*:0]const u8{};
-        const env: [*:null]const ?[*:0]const u8 = if (o.bare) &nothing else @ptrCast(environ);
+        const env: [*:null]const ?[*:0]const u8 = if (o.bare) &nothing else if (o.env.len == 0) @ptrCast(environ) else try withThese(a, o.env);
+        const folder: ?[*:0]const u8 = if (o.folder) |f| try a.dupeZ(u8, f) else null;
         var to = try pipe();
         errdefer shut(&to);
         var from = try pipe();
         errdefer shut(&from);
+        var err: ?[2]c.fd_t = if (o.err != null) try pipe() else null;
+        errdefer if (err) |*e| shut(e);
         const pid = c.fork();
         if (pid < 0) return error.System;
         if (pid == 0) {
             if (c.dup2(to[0], 0) < 0 or c.dup2(from[1], 1) < 0) c._exit(127);
+            if (err) |e| _ = c.dup2(e[1], 2);
+            if (folder) |f| _ = c.chdir(f);
             if (o.silent) {
                 const null_fd = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
                 if (null_fd >= 0) _ = c.dup2(null_fd, 2);
@@ -52,6 +63,10 @@ pub const Child = struct {
         }
         _ = c.close(to[0]);
         _ = c.close(from[1]);
+        if (err) |e| {
+            _ = c.close(e[1]);
+            o.err.?.* = e[0];
+        }
         return .{ .pid = pid, .in = to[1], .out = from[0] };
     }
 
@@ -77,6 +92,19 @@ pub const Child = struct {
         return if (s & 0x7f == 0) @truncate(s >> 8) else null;
     }
 };
+
+fn withThese(a: Allocator, new: []const []const u8) ![*:null]const ?[*:0]const u8 {
+    var list: std.ArrayList(?[*:0]const u8) = .empty;
+    var i: usize = 0;
+    while (environ[i]) |old| : (i += 1) {
+        const replaced = for (new) |n| {
+            if (std.mem.startsWith(u8, std.mem.span(old), n[0 .. std.mem.indexOfScalar(u8, n, '=').? + 1])) break true;
+        } else false;
+        if (!replaced) try list.append(a, old);
+    }
+    for (new) |n| try list.append(a, try a.dupeZ(u8, n));
+    return try list.toOwnedSliceSentinel(a, null);
+}
 
 fn pipe() ![2]c.fd_t {
     var fds: [2]c.fd_t = undefined;

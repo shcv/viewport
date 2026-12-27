@@ -37,6 +37,11 @@ fn choicesOf(of: grants.Interface) []const Choice {
             .{ .tag = .internet, .label = "The whole internet" },
             .{ .tag = .replies, .label = "Recorded answers from a folder" },
         },
+        .program => &.{
+            .{ .tag = .offered, .label = "The program that offered it" },
+            .{ .tag = .command, .label = "A command of mine" },
+            .{ .tag = .none, .label = "Nothing" },
+        },
     };
 }
 
@@ -68,11 +73,13 @@ pub const Sheet = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
     from: []const u8,
+    /// Where the program is that offered it, if one did.
+    via: []const u8,
     rows: []Row,
     look: ?Look = null,
 
-    pub fn init(gpa: Allocator, io: std.Io, wants: []const package.Want, from: []const u8, now: []const Provider) !Sheet {
-        var s: Sheet = .{ .arena = .init(gpa), .io = io, .from = from, .rows = undefined };
+    pub fn init(gpa: Allocator, io: std.Io, wants: []const package.Want, from: []const u8, via: []const u8, now: []const Provider) !Sheet {
+        var s: Sheet = .{ .arena = .init(gpa), .io = io, .from = from, .via = via, .rows = undefined };
         errdefer s.arena.deinit();
         s.rows = try s.arena.allocator().alloc(Row, wants.len);
         for (s.rows, wants, now) |*r, *want, p| {
@@ -108,6 +115,7 @@ pub const Sheet = struct {
             .temporary => .temporary,
             .server => .server,
             .internet => .internet,
+            .offered => .offered,
         };
     }
 
@@ -123,6 +131,7 @@ pub const Sheet = struct {
                 .files => "Files",
                 .camera => "Camera",
                 .net => "Network",
+                .program => "Program",
             }, r.want.name }) else r.want.interface);
             ui.look(title).weight = .semibold;
             if (r.want.why.len > 0) quiet(ui, try std.fmt.allocPrint(a, "“{s}”", .{r.want.why}));
@@ -134,7 +143,7 @@ pub const Sheet = struct {
             const labels = try a.alloc([]const u8, all.len);
             var selected: usize = 0;
             for (all, labels, 0..) |c, *label, n| {
-                label.* = if (c.tag == .server) (if (s.from.len > 0) try std.fmt.allocPrint(a, "Only {s}, where it is from", .{s.from}) else "Only the server it is from (none)") else c.label;
+                label.* = if (c.tag == .server) (if (s.from.len > 0) try std.fmt.allocPrint(a, "Only {s}, where it is from", .{s.from}) else "Only the server it is from (none)") else if (c.tag == .offered and s.via.len == 0) "The program that offered it (none)" else c.label;
                 if (c.tag == r.tag and c.write == r.write) selected = n;
             }
             form.row("It gets", .{ .key = r.want.name });
@@ -158,7 +167,7 @@ pub const Sheet = struct {
                         },
                         .value = r.text.get(r.tag),
                         .placeholder = switch (r.tag) {
-                            .command => "Writes raw RGBA, {width} by {height}",
+                            .command => if (of == .program) "Reads and writes messages" else "Writes raw RGBA, {width} by {height}",
                             .hosts => "one.example, two.example",
                             else => "/path",
                         },
@@ -178,6 +187,20 @@ pub const Sheet = struct {
             }
             form.endRow();
         }
+    }
+
+    /// What the choices mean together: one of them may read what another can
+    /// send away. Null if there is nothing to say.
+    pub fn risk(s: *const Sheet, a: Allocator) !?[]const u8 {
+        var seen: std.ArrayList([]const u8) = .empty;
+        var told: std.ArrayList([]const u8) = .empty;
+        for (0..s.rows.len) |i| {
+            const p = s.provider(a, i) catch continue;
+            if (try p.reveals(a)) |v| try seen.append(a, v);
+            if (try p.reaches(a, s.from, s.via)) |v| try told.append(a, v);
+        }
+        if (seen.items.len == 0 or told.items.len == 0) return null;
+        return try std.fmt.allocPrint(a, "Together this lets it send {s} to {s}.", .{ try std.mem.join(a, " and ", seen.items), try std.mem.join(a, " and ", told.items) });
     }
 
     // ── Finding a path ────────────────────────────────────────────────
@@ -290,7 +313,30 @@ pub fn missing(a: Allocator, p: Provider) bool {
     return std.c.access(name, 0) != 0;
 }
 
+/// Said where nobody misses it, and read out when it comes up.
+pub fn careful(ui: *Ui, key: []const u8, content: []const u8) void {
+    const node = ui.add(key, .text, .{ .role = .status });
+    node.props.content = content;
+    ui.look(node).color = .token(vp.slots.TokenSlot.error_token);
+    ui.look(node).weight = .semibold;
+}
+
 pub fn quiet(ui: *Ui, content: []const u8) void {
     const node = w.text(ui, content);
     ui.look(node).color = .token(vp.slots.TokenSlot.text_secondary);
+}
+
+test "what the choices mean together" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const wants = [_]package.Want{ .{ .name = "notes", .interface = "files" }, .{ .name = "web", .interface = "net" } };
+    var s: Sheet = try .init(t.allocator, t.io, &wants, "a.example", "", &.{ .{ .folder = .{ .path = "/tmp/notes" } }, .server });
+    defer s.deinit();
+    try t.expectEqualStrings("Together this lets it send everything in /tmp/notes to a.example.", (try s.risk(arena.allocator())).?);
+    s.rows[1].tag = .none;
+    try t.expect(try s.risk(arena.allocator()) == null);
+    s.rows[1].tag = .internet;
+    s.rows[0].tag = .own;
+    try t.expect(try s.risk(arena.allocator()) == null);
 }

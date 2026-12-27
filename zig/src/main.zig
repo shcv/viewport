@@ -60,6 +60,7 @@ pub const marks = @import("source/marks.zig");
 pub const local_time = @import("source/local_time.zig");
 pub const module = @import("source/module.zig");
 pub const connected = @import("source/connected.zig");
+pub const offer = @import("source/offer.zig");
 /// An app and its viewer in two processes (specs/remote.md).
 pub const remote = @import("source/remote.zig");
 pub const remote_viewer = @import("viewer/remote.zig");
@@ -153,6 +154,7 @@ test {
     _ = editor;
     _ = field;
     _ = embedded;
+    _ = offer;
     _ = @import("viewer/place.zig");
     _ = @import("viewer/shape.zig");
     _ = @import("source/path.zig");

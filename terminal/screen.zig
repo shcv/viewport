@@ -128,6 +128,8 @@ pub const Screen = struct {
     turned: f32 = 0,
     finder: marks.Finder,
     results: Results,
+    /// Of apps that the program offers. The owner takes them.
+    heard: @import("offers.zig").Heard = .{},
     /// The height of a line, in the units of the page.
     line: f32 = 18,
 
@@ -196,6 +198,7 @@ pub const Screen = struct {
         s.out.deinit(s.gpa);
         s.finder.deinit();
         s.results.deinit();
+        s.heard.deinit();
         s.gpa.destroy(s);
     }
 
@@ -350,6 +353,7 @@ pub const Screen = struct {
         s: *Screen,
 
         pub fn print(p: Printed, text: []const u8) !void {
+            p.s.heard.text();
             p.s.write(text);
         }
 
@@ -359,6 +363,7 @@ pub const Screen = struct {
                 .ask => try p.s.out.appendSlice(p.s.gpa, marks.START ++ "1" ++ marks.STOP),
                 .show => |show| return p.s.results.add(p.s, show, p.s.line),
                 .add, .set => |show| return p.s.results.change(show, m == .add),
+                .app => |app| try p.s.heard.mark(app),
             }
             return true;
         }
