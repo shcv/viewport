@@ -81,9 +81,9 @@ row template from the app (more for every app to do, and the rows show it alread
 
 ### Size and text metrics travel in ENV
 
-The viewer sends its size in ENV and declares canonical text metrics. Both sides must measure text
-alike. Platform fonts would need both to have the same font files, which the protocol cannot name
-(open question). Theme is the viewer's. The app learns it from the preference cell.
+The viewer sends its size in ENV, and says there whether its text has the canonical metrics. If it has fonts of its own, it tells the
+app how wide their letters are (preference 203, protocol.md §6.4). The app lays out with those, which is right to about a letter.
+So a press is for the element that the viewer names, wherever the app has it in its own layout. Theme is the viewer's. The app learns it from the preference cell.
 
 ### The app sends the tree it declared
 
@@ -132,7 +132,7 @@ Nothing below was added.
    is not carried. There is no cell for a slider adjusted by assistive technology. Pointer position is
    a continuous cell, so rate limiting it could merge a press away. The app sets no limit.
 
-Also missing, by choice or not yet: pictures and app-drawn surfaces (designed separately), DATA and
+Pictures were added on 2026-12-27 (protocol.md §2.2). Also missing, by choice or not yet: app-drawn surfaces (designed separately), DATA and
 SCHEMA in this viewer (component apps send none), platform text shaping, and a window (the demo's
 viewer has no screen).
 
@@ -243,6 +243,11 @@ Two ways, and an app can use both:
 its length, and all input is dropped whatever the viewer sends. Everything else in the tree does reach that person. A
 `filter` on `mount` leaves elements out before they are sent, or changes them.
 
+### In the app's own window (built 2026-12-27)
+
+`Proxy.attach(gpa, host)` puts other apps inside a component app that is itself on the screen, with no viewer between. The terminal shows
+apps in its panes this way. Call `listen` before the host reads an event, `heard` after `begin`, and `settle` after `finish`.
+
 ### What it costs
 
 One machine, Unix sockets, ReleaseFast, two apps of the demo and two viewers: a click takes 0.9 ms until it shows, and 0.2 ms
@@ -251,7 +256,7 @@ with what is on screen. Nothing has been done about it, as it is well below a fr
 
 ### Not done
 
-- Pictures, app-drawn surfaces and DATA do not go through, as they do not go over a connection at all yet.
+- App-drawn surfaces and DATA do not go through, as they do not go over a connection at all yet.
 - An app cannot move the focus, as without a proxy.
 - A viewer that looks on with less room scrolls up and down, but not sideways.
 - `attach` in a subscription is ignored.
@@ -266,6 +271,6 @@ opening) still waits for the app.
 
 - Should the focus message (need 1) and unsetting (need 2) be added? Both are small, and both change
   what works today.
-- How is a platform font named so both sides measure with it?
+- How is a platform font named, so that text in named fonts has the right width on both sides?
 - `viewer/viewer.zig`, the other wire viewer, does not arrange layers or placed elements, and keeps
   every decoded message for its lifetime. Should it become `Screen` with a window?

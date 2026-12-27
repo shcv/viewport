@@ -13,6 +13,8 @@
 //! call `refresh` on every proxy.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Widths = @import("../viewer/widths.zig").Widths;
+const TextStack = @import("../viewer/text_stack.zig").TextStack;
 const types = @import("../core/types.zig");
 const encoding = @import("../core/encoding.zig");
 const slots = @import("../core/slots.zig");
@@ -20,6 +22,8 @@ const expr = @import("../core/expr.zig");
 const core_mod = @import("../viewer/viewer_core.zig");
 const Mirror = @import("../viewer/mirror.zig").Mirror;
 const Outbox = @import("../viewer/outbox.zig").Outbox;
+const Pictures = @import("../viewer/pictures.zig").Pictures;
+const limits = @import("../viewer/remote.zig").limits;
 const reached = @import("../viewer/remote.zig").Screen.reached;
 const ui_mod = @import("ui.zig");
 const remote = @import("remote.zig");
@@ -48,6 +52,13 @@ pub const Source = struct {
     /// Checks what the app defines, and delivers what it subscribed to.
     core: core_mod.ViewerCore,
     outbox: Outbox,
+    /// What its elements show, by its own numbers.
+    pictures: Pictures,
+    /// The last zone it was told.
+    zone: std.ArrayList(u8) = .empty,
+    /// The widths of letters that it was told, and what they were made from.
+    letters: [Widths.LONGEST]u8 = undefined,
+    measured: [4]f32 = @splat(0),
     /// Frames to send to the app. The caller empties it.
     out: std.ArrayList(u8) = .empty,
     /// The slots that the app defined, the latest last, and when.
@@ -71,7 +82,7 @@ pub const Source = struct {
         mirror.max_depth = MAX_DEPTH;
         mirror.max_nodes = MAX_NODES;
         mirror.decoder.max_elements = MAX_NODES;
-        return .{ .gpa = gpa, .id = count.fetchAdd(1, .monotonic), .mirror = mirror, .core = try .init(gpa, drop, null), .outbox = .init(gpa) };
+        return .{ .gpa = gpa, .id = count.fetchAdd(1, .monotonic), .mirror = mirror, .core = try .init(gpa, drop, null), .outbox = .init(gpa), .pictures = .{ .allocator = gpa } };
     }
 
     fn drop(_: ?*anyopaque, _: core_mod.OutMessage) void {}
@@ -81,6 +92,8 @@ pub const Source = struct {
         self.mirror.deinit();
         self.core.deinit();
         self.outbox.deinit();
+        self.pictures.deinit();
+        self.zone.deinit(self.gpa);
         self.out.deinit(self.gpa);
         self.defined.deinit(self.gpa);
     }
@@ -91,7 +104,7 @@ pub const Source = struct {
         if (self.lost) return error.Lost;
         errdefer self.close();
         switch (header.msg_type) {
-            .tree, .patch, .define, .subscribe, .schema, .data, .error_msg => {},
+            .tree, .patch, .define, .subscribe, .schema, .data, .error_msg, .picture => {},
             else => return error.Unexpected,
         }
         var message: std.heap.ArenaAllocator = .init(self.gpa);
@@ -111,6 +124,10 @@ pub const Source = struct {
                     try self.defined.put(self.gpa, m.slot, self.defines);
                     self.revision += 1;
                 }
+            },
+            .picture => |m| {
+                try self.pictures.receive(m);
+                self.revision += 1;
             },
             .subscribe => |m| {
                 if (m.subscriptions.len > 64) return error.TooLarge;
@@ -162,15 +179,35 @@ pub const Source = struct {
         self.width = width;
         self.height = height;
         self.revision += 1;
-        try self.outbox.send(.{ .env = .{ .env_info = .{ .size_unit = .px, .display_width = width, .display_height = height, .text_metrics = .canonical } } }, &self.out);
+        try self.outbox.send(.{ .env = .{ .env_info = .{ .size_unit = .px, .display_width = width, .display_height = height, .text_metrics = if (self.measured[0] == 0) .canonical else .platform } } }, &self.out);
     }
 
-    fn prefer(self: *Source, slot: u32, value: []const u8, now: ?f64) !void {
-        if (self.core.preferences.get(slot)) |old| if (old == .string and std.mem.eql(u8, old.string, value)) return;
+    /// How this viewer measures text, if the app has not heard of it.
+    fn measure(self: *Source, stack: ?*const TextStack, now: ?f64) !void {
+        const sign = Widths.sign(stack);
+        if (std.mem.eql(f32, &sign, &self.measured)) return;
+        self.measured = sign;
+        // The old value is in the same place.
+        try self.core.preferences.put(cells.letters, .{ .string = "" });
+        if (stack) |s| try self.prefer(cells.letters, .{ .string = Widths.of(s).write(&self.letters) }, now) else {
+            self.outbox.bind(&self.core);
+            self.outbox.listening = true;
+            defer self.outbox.listening = false;
+            try self.core.setPreference(cells.letters, .{ .string = "" }, milliseconds(now));
+        }
+    }
+
+    /// `value` has to last.
+    fn prefer(self: *Source, slot: u32, value: core_mod.PrefValue, now: ?f64) !void {
+        if (self.core.preferences.get(slot)) |old| if (std.meta.activeTag(old) == value) switch (value) {
+            .string => |v| if (std.mem.eql(u8, old.string, v)) return,
+            .number => |v| if (old.number == v) return,
+            .boolean => |v| if (old.boolean == v) return,
+        };
         self.outbox.bind(&self.core);
         self.outbox.listening = true;
         defer self.outbox.listening = false;
-        try self.core.setPreference(slot, .{ .string = value }, milliseconds(now));
+        try self.core.setPreference(slot, value, milliseconds(now));
     }
 };
 
@@ -189,17 +226,20 @@ pub const Mount = struct {
 
 pub const Proxy = struct {
     gpa: Allocator,
-    host: Host,
+    host: *Host,
     /// The connection to the viewer. Send what is in `session.out`, and set
-    /// `session.view.time` before anything else, if there is a clock.
+    /// `session.view.time` before anything else, if there is a clock. Not there
+    /// after `attach`.
     session: remote.Session,
+    /// The viewer is `host` itself. This has what it reports.
+    local: ?Outbox = null,
     ctx: *anyopaque,
     build: *const fn (ctx: *anyopaque, ui: *Ui) void,
     /// Where sources are in the frame that was built last.
     mounts: std.ArrayList(Mounted) = .empty,
     owners: std.AutoHashMapUnmanaged(u32, Owner) = .empty,
     /// Sources that this viewer knows the slots of.
-    known: std.ArrayList(struct { source: *Source, defines: u64 = 0, slots: std.AutoHashMapUnmanaged(u32, u32) = .empty }) = .empty,
+    known: std.ArrayList(struct { source: *Source, defines: u64 = 0, slots: std.AutoHashMapUnmanaged(u32, u32) = .empty, pictures: std.AutoHashMapUnmanaged(u32, Shown) = .empty }) = .empty,
     next_slot: u32 = FIRST_SLOT,
     free_slots: std.ArrayList(u32) = .empty,
     /// The viewer's messages that sources have not answered, oldest first.
@@ -221,20 +261,132 @@ pub const Proxy = struct {
 
     const Mounted = struct { source: ?*Source, node: u32, drives: bool, revision: u64, rect: Rect = .{} };
     const Owner = struct { mount: u32, id: u32 };
+    /// The viewer's number for a picture, and the version that it has.
+    const Shown = struct { slot: u32, revision: u32 = 0 };
 
     /// `build` is the shell. It gets this proxy only through its own `ctx`.
     pub fn create(gpa: Allocator, view: ui_mod.View, ctx: *anyopaque, build: *const fn (*anyopaque, *Ui) void) !*Proxy {
         const self = try gpa.create(Proxy);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .host = try .init(gpa), .session = undefined, .ctx = ctx, .build = build };
-        self.session = .init(gpa, &self.host, view, self, shell);
+        const host = try gpa.create(Host);
+        errdefer gpa.destroy(host);
+        host.* = try .init(gpa);
+        self.* = .{ .gpa = gpa, .host = host, .session = .init(gpa, host, view, self, shell), .ctx = ctx, .build = build };
         return self;
+    }
+
+    /// For an app with a window of its own that shows other apps in it. `host`
+    /// is its, and has to stay where it is. In each turn:
+    ///
+    ///     proxy.listen();
+    ///     try host.begin(view, event);
+    ///     try proxy.heard();
+    ///     while (try host.next()) |ui| { proxy.again(); ... }
+    ///     try host.finish();
+    ///     try proxy.settle();   // then send what is in `out` of each source
+    pub fn attach(gpa: Allocator, host: *Host) !*Proxy {
+        const self = try gpa.create(Proxy);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .host = host, .session = undefined, .local = .init(gpa), .ctx = undefined, .build = undefined };
+        self.local.?.bind(&host.viewer.core);
+        var subs: [cells.input.len]core_mod.Subscription = undefined;
+        for (&subs, cells.input) |*to, slot| to.* = .{ .slot = slot };
+        try host.viewer.core.handleSubscribe(&subs, &.{});
+        return self;
+    }
+
+    pub fn listen(self: *Proxy) void {
+        self.local.?.listening = true;
+    }
+
+    /// What the user did goes to the sources that it was for.
+    pub fn heard(self: *Proxy) !void {
+        const box = &self.local.?;
+        box.listening = false;
+        defer box.drop();
+        if (box.failed) |err| return err;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        _ = try self.route(arena.allocator(), box.writes.items, 0);
+        try self.wheel();
+    }
+
+    pub fn again(self: *Proxy) void {
+        self.mounts.clearRetainingCapacity();
+        self.owners.clearRetainingCapacity();
+    }
+
+    pub fn settle(self: *Proxy) !void {
+        if (self.key) |k| {
+            self.key = null;
+            if (!self.host.taken) try self.forward(k.source, k.update, &.{});
+        }
+        try self.sync(null);
+        // Something that an app wanted to hear later.
+        if (self.host.view.time) |now| if (self.wait()) |ms| {
+            self.host.due = @min(self.host.due orelse std.math.inf(f64), now + ms);
+        };
+    }
+
+    /// The innermost areas scroll first. What they do not use is for those
+    /// around them, and in the end for the shell.
+    fn wheel(self: *Proxy) !void {
+        const in = &self.host.ui.input;
+        if (in.scroll[0] == 0 and in.scroll[1] == 0) return;
+        const f = if (self.host.frame) |*f| f else return;
+        var i = in.under.len;
+        while (i > 0) {
+            i -= 1;
+            const node = f.tree.node_index.get(in.under[i]) orelse continue;
+            if (node.node_type != .scroll) continue;
+            const to = self.owner(node.id) orelse return;
+            const own = to.source.mirror.tree.node_index.get(to.id) orelse continue;
+            const most = limits(node);
+            var at = remote.offsets(own);
+            const before = at;
+            for (&at, &in.scroll, most) |*x, *by, end| {
+                const there = std.math.clamp(x.* + by.*, 0, end);
+                if (there != x.*) by.* = 0;
+                x.* = there;
+            }
+            if (at[0] == before[0] and at[1] == before[1]) continue;
+            const origin = own.extra.extent orelse types.Extent{};
+            own.props.scroll_left = at[0] - origin.x;
+            own.props.scroll_top = at[1] - origin.y;
+            to.source.revision += 1;
+            try to.source.write(cells.scroll, &.{
+                .{ .key = "target", .value = .{ .number = @floatFromInt(to.id) } },
+                .{ .key = "scrollTop", .value = .{ .number = at[1] } },
+                .{ .key = "scrollLeft", .value = .{ .number = at[0] } },
+            }, self.seen().time);
+        }
+    }
+
+    fn seen(self: *const Proxy) *const ui_mod.View {
+        return if (self.local != null) &self.host.view else &self.session.view;
+    }
+
+    /// Say something to the viewer.
+    fn tell(self: *Proxy, a: Allocator, message: encoding.WireMessage) !void {
+        if (self.local == null) return self.session.sender.write(a, message, &self.session.out);
+        switch (message) {
+            .define => |m| _ = try self.host.viewer.core.handleDefine(m.slot, m.value),
+            .picture => |m| if (m.width == 0) self.host.viewer.pictures.remove(m.slot) else try self.host.viewer.pictures.set(m.slot, m.width, m.height, m.pixels),
+            else => unreachable,
+        }
     }
 
     pub fn destroy(self: *Proxy) void {
         while (self.known.items.len > 0) self.drop(0);
-        self.session.deinit();
-        self.host.deinit();
+        if (self.local) |*box| {
+            box.deinit();
+            self.host.viewer.core.emit_ctx = null;
+            self.host.viewer.core.emit_fn = Source.drop;
+        } else {
+            self.session.deinit();
+            self.host.deinit();
+            self.gpa.destroy(self.host);
+        }
         self.mounts.deinit(self.gpa);
         self.owners.deinit(self.gpa);
         self.known.deinit(self.gpa);
@@ -246,8 +398,7 @@ pub const Proxy = struct {
     fn shell(ctx: *anyopaque, ui: *Ui) void {
         const self: *Proxy = @ptrCast(@alignCast(ctx));
         // This may run more than once for a frame.
-        self.mounts.clearRetainingCapacity();
-        self.owners.clearRetainingCapacity();
+        self.again();
         self.build(self.ctx, ui);
     }
 
@@ -256,6 +407,7 @@ pub const Proxy = struct {
         for (self.known.items) |*k| {
             k.defines = 0;
             k.slots.clearRetainingCapacity();
+            k.pictures.clearRetainingCapacity();
         }
         self.free_slots.clearRetainingCapacity();
         self.next_slot = FIRST_SLOT;
@@ -275,7 +427,7 @@ pub const Proxy = struct {
     /// scrolls if it has less room than the app was built for.
     pub fn mount(self: *Proxy, ui: *Ui, key: anytype, source: *Source, o: Mount) *Node {
         const box = ui.begin(key, .box, .{ .direction = .column, .@"align" = .stretch, .flex = 1, .layer = 1, .flags = .{ .window = true }, .role = .group });
-        var drives = !o.watch and !source.lost and !self.session.view_only and (source.driver == null or source.driver == self);
+        var drives = !o.watch and !source.lost and !self.viewOnly() and (source.driver == null or source.driver == self);
         for (self.mounts.items) |m| if (m.source == source) {
             drives = false;
         };
@@ -311,6 +463,10 @@ pub const Proxy = struct {
         return box;
     }
 
+    fn viewOnly(self: *const Proxy) bool {
+        return self.local == null and self.session.view_only;
+    }
+
     /// Whether this viewer has the source, and not another one.
     pub fn has(self: *const Proxy, source: *const Source) bool {
         return source.driver == self;
@@ -319,7 +475,7 @@ pub const Proxy = struct {
     /// Take the source over from the viewer that has it. That one looks on
     /// from its next `refresh`.
     pub fn take(self: *Proxy, source: *Source) void {
-        if (source.driver == self or self.session.view_only) return;
+        if (source.driver == self or self.viewOnly()) return;
         source.driver = self;
         source.revision += 1;
     }
@@ -332,9 +488,14 @@ pub const Proxy = struct {
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena.deinit();
             while (it.next()) |e| if (e.value_ptr.* >= FIRST_SLOT) {
-                try self.session.sender.write(arena.allocator(), .{ .define = .{ .slot = e.value_ptr.*, .value = .{ .cell = .{ .number = 0 } } } }, &self.session.out);
+                try self.tell(arena.allocator(), .{ .define = .{ .slot = e.value_ptr.*, .value = .{ .cell = .{ .number = 0 } } } });
                 try self.free_slots.append(self.gpa, e.value_ptr.*);
             };
+            var shown = k.pictures.valueIterator();
+            while (shown.next()) |p| {
+                if (p.revision > 0) try self.tell(arena.allocator(), .{ .picture = .{ .slot = p.slot, .width = 0, .height = 0 } });
+                try self.free_slots.append(self.gpa, p.slot);
+            }
             self.drop(i);
             break;
         };
@@ -344,6 +505,7 @@ pub const Proxy = struct {
     fn drop(self: *Proxy, at: usize) void {
         const source = self.known.items[at].source;
         self.known.items[at].slots.deinit(self.gpa);
+        self.known.items[at].pictures.deinit(self.gpa);
         _ = self.known.orderedRemove(at);
         if (source.driver == self) source.driver = null;
         for (self.mounts.items, 0..) |*m, i| if (m.source == source) {
@@ -387,6 +549,16 @@ pub const Proxy = struct {
         return mine;
     }
 
+    /// The same for a picture. Those have numbers of their own.
+    fn pictureOf(self: *Proxy, at: usize, slot: u32) Allocator.Error!u32 {
+        const k = &self.known.items[at];
+        if (k.pictures.get(slot)) |found| return found.slot;
+        if (k.pictures.count() >= 2 * MAX_SLOTS) return NOTHING;
+        const mine = try self.freshSlot();
+        try k.pictures.put(self.gpa, slot, .{ .slot = mine });
+        return mine;
+    }
+
     fn freshSlot(self: *Proxy) !u32 {
         if (self.free_slots.pop()) |slot| return slot;
         self.next_slot += 1;
@@ -405,6 +577,19 @@ pub const Proxy = struct {
     fn define(self: *Proxy, a: Allocator, at: usize) !void {
         const k = &self.known.items[at];
         const source = k.source;
+        for (source.pictures.map.values()) |p| {
+            const mine = try self.pictureOf(at, p.id);
+            if (mine == NOTHING) continue;
+            const shown = k.pictures.getPtr(p.id).?;
+            if (shown.revision == p.revision) continue;
+            shown.revision = p.revision;
+            try self.tell(a, .{ .picture = .{ .slot = mine, .width = p.width, .height = p.height, .pixels = p.pixels[0 .. @as(usize, p.width) * p.height * 4] } });
+        }
+        var shown = k.pictures.iterator();
+        while (shown.next()) |e| if (e.value_ptr.revision > 0 and !source.pictures.map.contains(e.key_ptr.*)) {
+            e.value_ptr.revision = 0;
+            try self.tell(a, .{ .picture = .{ .slot = e.value_ptr.slot, .width = 0, .height = 0 } });
+        };
         if (k.defines == source.defines) return;
         // One that was the same as the shell's may not be any more. Then what
         // refers to it has to be sent again.
@@ -418,7 +603,7 @@ pub const Proxy = struct {
             const mine = try self.slotOf(at, slot);
             if (mine == slot or mine == NOTHING) continue;
             const value = try carry(a, source.core.slots.get(slot).?.*, Slots{ .proxy = self, .known = at });
-            try self.session.sender.write(a, .{ .define = .{ .slot = mine, .value = value } }, &self.session.out);
+            try self.tell(a, .{ .define = .{ .slot = mine, .value = value } });
         };
         self.known.items[at].defines = source.defines;
     }
@@ -483,7 +668,7 @@ pub const Proxy = struct {
     /// How many milliseconds from now to call `step(.frame)`, or null.
     pub fn wait(self: *const Proxy) ?f64 {
         var out = self.host.wait();
-        const now = self.session.view.time orelse return out;
+        const now = self.seen().time orelse return out;
         for (self.mounts.items) |m| if (m.drives) {
             var it = m.source.?.core.subscriptions.valueIterator();
             while (it.next()) |s| if (s.deadline_ms) |ms| {
@@ -513,7 +698,7 @@ pub const Proxy = struct {
     /// because its own controls lose them to the sources.
     fn route(self: *Proxy, a: Allocator, updates: []const types.CellUpdateWire, seq: u32) ![]const types.CellUpdateWire {
         var own: std.ArrayList(types.CellUpdateWire) = .empty;
-        const now = self.session.view.time;
+        const now = self.seen().time;
         var pointer = false;
         var tab = false;
         for (updates) |u| {
@@ -526,19 +711,19 @@ pub const Proxy = struct {
         }
         for (updates) |u| {
             const v = u.value.raw;
-            const node = if (remote.whole(v, "target")) |id| self.session.sender.appId(id) else null;
+            const node = if (remote.whole(v, "target")) |id| (if (self.local != null) id else self.session.sender.appId(id)) else null;
             const to = self.owner(node);
             const theirs = if (node) |id| self.owners.contains(id) else false;
             switch (u.slot) {
                 cells.scroll => if (to) |t| {
                     try self.forward(t.source, u, &.{.{ .key = "target", .value = .{ .number = @floatFromInt(t.id) } }});
                     // Until it has answered, the viewer shows its own guess.
-                    if (t.source.answered != null) try self.expect(t.source, seq, 1);
+                    if (self.local == null and t.source.answered != null) try self.expect(t.source, seq, 1);
                 },
                 cells.text => if (to) |t| {
                     const value = remote.string(v, "text") orelse return error.BadValue;
                     // The viewer shows it, so only what differs is to be sent.
-                    try self.session.sender.note(remote.whole(v, "target").?, value);
+                    if (self.local == null) try self.session.sender.note(remote.whole(v, "target").?, value);
                     if (t.source.mirror.tree.node_index.get(t.id)) |n| try n.setEditedValue(value);
                     try self.forward(t.source, u, &.{.{ .key = "target", .value = .{ .number = @floatFromInt(t.id) } }});
                 },
@@ -598,7 +783,7 @@ pub const Proxy = struct {
         if (self.over != to) if (self.over) |old| try old.write(cells.pointer, &.{
             .{ .key = "x", .value = .{ .number = -1 } }, .{ .key = "y", .value = .{ .number = -1 } },
             .{ .key = "target", .value = .null_val },    .{ .key = "buttons", .value = .{ .number = 0 } },
-        }, self.session.view.time);
+        }, self.seen().time);
         self.over = to;
         if (!down) self.held = null;
         const s = to orelse return;
@@ -621,7 +806,7 @@ pub const Proxy = struct {
 
     /// Write a cell of the source, with some of its fields replaced.
     fn forward(self: *Proxy, source: *Source, u: types.CellUpdateWire, with: []const expr.RawField) !void {
-        const now = self.session.view.time;
+        const now = self.seen().time;
         if (u.slot == cells.pointer or u.slot == cells.key or u.slot == cells.click) if (source.core.modifiers != self.modifiers) {
             source.core.modifiers = self.modifiers;
             try source.write(cells.modifiers, &.{.{ .key = "modifiers", .value = .{ .number = @floatFromInt(self.modifiers) } }}, now);
@@ -671,7 +856,7 @@ pub const Proxy = struct {
     /// the answer to that should wait for them.
     fn sync(self: *Proxy, asked: ?u32) !void {
         const f = if (self.host.frame) |*f| f else return;
-        const now = self.session.view.time;
+        const now = self.seen().time;
         for (self.known.items) |k| if (k.source.driver == self) {
             for (self.mounts.items) |m| {
                 if (m.source == k.source and m.drives) break;
@@ -698,9 +883,26 @@ pub const Proxy = struct {
                 // Only those who look on need to hear of it.
                 m.revision = s.revision;
             }
-            try s.prefer(cells.scheme, if (self.host.viewer.core.theme_is_dark) "dark" else "light", now);
-            try s.prefer(cells.motion, if (self.session.view.still) "reduce" else "no-preference", now);
-            try s.prefer(cells.main, @tagName(self.session.view.main), now);
+            const v = self.seen();
+            try s.measure(v.stack, now);
+            try s.prefer(cells.scheme, .{ .string = if (self.host.viewer.core.theme_is_dark) "dark" else "light" }, now);
+            try s.prefer(cells.motion, .{ .string = if (v.still) "reduce" else "no-preference" }, now);
+            try s.prefer(cells.main, .{ .string = @tagName(v.main) }, now);
+            if (s.core.subscriptions.contains(cells.zone) or s.core.subscriptions.contains(cells.offset) or s.core.subscriptions.contains(cells.hours)) {
+                // Then this one has to know, too.
+                if (!self.host.clocked) {
+                    self.host.clocked = true;
+                    if (self.local == null) try self.session.supply();
+                }
+                if (!std.mem.eql(u8, s.zone.items, v.clock.zone)) {
+                    try s.prefer(cells.zone, .{ .string = "" }, null);
+                    s.zone.clearRetainingCapacity();
+                    try s.zone.appendSlice(self.gpa, v.clock.zone);
+                }
+                try s.prefer(cells.zone, .{ .string = s.zone.items }, now);
+                try s.prefer(cells.offset, .{ .number = @floatFromInt(v.clock.offset) }, now);
+                try s.prefer(cells.hours, .{ .number = if (v.clock.twelve) 12 else 24 }, now);
+            }
         }
         // The shell may have moved the focus, or a dialog in a source may have.
         const to = self.owner(self.host.viewer.core.focus_node);
@@ -787,7 +989,7 @@ const Slots = struct {
 fn carry(a: Allocator, v: anytype, map: Slots) Allocator.Error!@TypeOf(v) {
     const T = @TypeOf(v);
     if (T == types.ColorRef) return if (v == .slot) .{ .slot = try map.of(v.slot) } else .{ .literal = try a.dupe(u8, v.literal) };
-    if (T == types.Picture) return if (v == .slot) .{ .slot = try map.of(v.slot) } else v;
+    if (T == types.Picture) return if (v == .slot) .{ .slot = try map.proxy.pictureOf(map.known, v.slot) } else v;
     if (T == expr.Expr) if (reference(v)) |slot| {
         const args = try a.alloc(expr.CellValue, 1);
         args[0] = .{ .number = @floatFromInt(try map.of(slot)) };

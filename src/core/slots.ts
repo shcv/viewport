@@ -202,6 +202,14 @@ export enum PreferenceCell {
   TEXT_SCALE = 198,
   /** {value: 'control'|'command', seq} — what "mod" is in shortcuts. */
   MAIN_MODIFIER = 199,
+  /** {value: the name of a time zone, such as 'Europe/Berlin', seq} */
+  TIME_ZONE = 200,
+  /** {value: minutes ahead of UTC, now, seq} */
+  UTC_OFFSET = 201,
+  /** {value: 12 | 24, seq} */
+  HOUR_CYCLE = 202,
+  /** {value: how wide the viewer's letters are (protocol.md §6.4), or '', seq} */
+  LETTER_WIDTHS = 203,
 }
 
 export const PREFERENCE_CELL_NAMES: Record<number, string> = {
@@ -213,4 +221,8 @@ export const PREFERENCE_CELL_NAMES: Record<number, string> = {
   [PreferenceCell.BOLD_TEXT]: 'bold-text',
   [PreferenceCell.TEXT_SCALE]: 'text-scale',
   [PreferenceCell.MAIN_MODIFIER]: 'main-modifier',
+  [PreferenceCell.TIME_ZONE]: 'time-zone',
+  [PreferenceCell.UTC_OFFSET]: 'utc-offset',
+  [PreferenceCell.HOUR_CYCLE]: 'hour-cycle',
+  [PreferenceCell.LETTER_WIDTHS]: 'letter-widths',
 };

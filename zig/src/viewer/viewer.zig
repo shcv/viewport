@@ -458,6 +458,8 @@ pub const Viewer = struct {
                 self.metrics.tree_depth = tree_mod.treeDepth(self.tree.root);
             },
             .schema => |m| try self.tree.applySchema(m),
+            // This viewer draws a box where a picture would be.
+            .picture => {},
             .data => |m| self.metrics.data_row_count += try self.tree.applyData(m),
             .input_msg => |m| {
                 _ = try self.dispatch(.{ .input = m.event }, 0);

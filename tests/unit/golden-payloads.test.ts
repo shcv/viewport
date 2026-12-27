@@ -27,6 +27,7 @@ function loadVectors(): PayloadVector[] {
   const raw = JSON.parse(readFileSync(join(GOLDEN_DIR, 'payloads.json'), 'utf8'));
   for (const { message: m } of raw.vectors) {
     if (m.type === MessageType.SCHEMA) m.schema = fromHex(m.schema);
+    if (m.type === MessageType.PICTURE && m.pixels) m.pixels = fromHex(m.pixels);
     if (m.type === MessageType.DATA) m.records = m.records.map(fromHex);
   }
   return raw.vectors as PayloadVector[];

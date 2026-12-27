@@ -28,6 +28,7 @@ export enum MessageType {
   ERROR = 0x0b,
   UPDATE = 0x0c,
   SUBSCRIBE = 0x0d,
+  PICTURE = 0x0e,
 }
 
 export interface FrameHeader {
@@ -596,6 +597,16 @@ export interface SchemaMessage {
   schema: Uint8Array;
 }
 
+/** What elements with this slot show. A width of 0 takes it away. */
+export interface PictureMessage {
+  type: MessageType.PICTURE;
+  slot: number;
+  width: number;
+  height: number;
+  /** Red, green, blue and opacity, a byte each, row by row. */
+  pixels?: Uint8Array;
+}
+
 // ── ERROR / UPDATE / SUBSCRIBE (handshake completion + event model) ─
 
 /**
@@ -692,7 +703,8 @@ export type ProtocolMessage =
   | SchemaMessage
   | ErrorMessage
   | UpdateMessage
-  | SubscribeMessage;
+  | SubscribeMessage
+  | PictureMessage;
 
 // ── Render tree (materialized state in viewer) ─────────────────────
 

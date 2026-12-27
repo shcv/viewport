@@ -184,6 +184,14 @@ pub const PreferenceCell = enum(u32) {
     text_scale = 198,
     /// {value: 'control'|'command', seq} — what "mod" is in shortcuts.
     main_modifier = 199,
+    /// {value: the name of a time zone, such as 'Europe/Berlin', seq}
+    time_zone = 200,
+    /// {value: minutes ahead of UTC, now, seq}
+    utc_offset = 201,
+    /// {value: 12|24, seq}
+    hour_cycle = 202,
+    /// {value: how wide the viewer's letters are (protocol.md §6.4), or '', seq}
+    letter_widths = 203,
 };
 
 pub fn preferenceCellName(slot: u32) ?[]const u8 {
@@ -196,6 +204,10 @@ pub fn preferenceCellName(slot: u32) ?[]const u8 {
         @intFromEnum(PreferenceCell.bold_text) => "bold-text",
         @intFromEnum(PreferenceCell.text_scale) => "text-scale",
         @intFromEnum(PreferenceCell.main_modifier) => "main-modifier",
+        @intFromEnum(PreferenceCell.time_zone) => "time-zone",
+        @intFromEnum(PreferenceCell.utc_offset) => "utc-offset",
+        @intFromEnum(PreferenceCell.hour_cycle) => "hour-cycle",
+        @intFromEnum(PreferenceCell.letter_widths) => "letter-widths",
         else => null,
     };
 }

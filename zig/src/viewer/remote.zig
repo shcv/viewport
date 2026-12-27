@@ -10,6 +10,7 @@
 //! no more use.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Widths = @import("widths.zig").Widths;
 const types = @import("../core/types.zig");
 const encoding = @import("../core/encoding.zig");
 const RawObject = @import("../core/expr.zig").RawObject;
@@ -61,6 +62,9 @@ pub const Screen = struct {
     probe: ?struct { seq: u32, sent: f64 } = null,
     /// Cell writes waiting to be sent.
     outbox: Outbox,
+    zone: [64]u8 = undefined,
+    letters: [Widths.LONGEST]u8 = undefined,
+    measured: [4]f32 = @splat(0),
     /// Time spent so far, for profiling.
     layout_ns: u64 = 0,
 
@@ -112,7 +116,7 @@ pub const Screen = struct {
     /// `apply` without the layout, for profiling. True if one is due.
     pub fn update(self: *Screen, header: types.FrameHeader, payload: []const u8) !bool {
         switch (header.msg_type) {
-            .tree, .patch, .define, .subscribe, .schema, .data, .error_msg => {},
+            .tree, .patch, .define, .subscribe, .schema, .data, .error_msg, .picture => {},
             else => return error.Unexpected,
         }
         var message: std.heap.ArenaAllocator = .init(self.gpa);
@@ -137,6 +141,10 @@ pub const Screen = struct {
                 defer self.outbox.listening = false;
                 try self.viewer.core.handleSubscribe(subs[0..m.subscriptions.len], m.unsubscribe);
                 return false;
+            },
+            .picture => |m| {
+                try self.viewer.pictures.receive(m);
+                return true;
             },
             // Component apps send no data records. A full viewer keeps them.
             else => return false,
@@ -176,6 +184,7 @@ pub const Screen = struct {
             self.frame = null;
             return;
         };
+        try self.measure();
         const timer: Timer = .start();
         defer self.layout_ns += timer.read();
         self.bind();
@@ -400,8 +409,7 @@ pub const Screen = struct {
             .size_unit = .px,
             .display_width = self.width,
             .display_height = self.height,
-            // App and viewer must measure text the same way.
-            .text_metrics = .canonical,
+            .text_metrics = if (self.stack == null) .canonical else .platform,
         } } }, out);
         self.watch(@truncate(self.outbox.seq));
     }
@@ -422,12 +430,39 @@ pub const Screen = struct {
         if (self.outbox.failed) |err| return err;
     }
 
+    /// How this measures text, for the app to lay out in the same way.
+    fn measure(self: *Screen) !void {
+        const sign = Widths.sign(self.stack);
+        if (std.mem.eql(f32, &sign, &self.measured)) return;
+        self.measured = sign;
+        self.bind();
+        self.outbox.listening = true;
+        defer self.outbox.listening = false;
+        const text = if (self.stack) |s| Widths.of(s).write(&self.letters) else "";
+        try self.viewer.core.setPreference(remote.cells.letters, .{ .string = text }, 0);
+        if (self.outbox.failed) |err| return err;
+    }
+
     /// What "mod" is in the app's shortcuts. Hosts on a Mac say Command.
     pub fn setMain(self: *Screen, main: @import("../source/keys.zig").Main) !void {
         self.bind();
         self.outbox.listening = true;
         defer self.outbox.listening = false;
         try self.viewer.core.setPreference(remote.cells.main, .{ .string = @tagName(main) }, 0);
+        if (self.outbox.failed) |err| return err;
+    }
+
+    /// How the user reads times. An app is told if it asked.
+    pub fn setClock(self: *Screen, clock: @import("../source/ui.zig").Clock) !void {
+        self.bind();
+        const n = @min(clock.zone.len, self.zone.len);
+        @memcpy(self.zone[0..n], clock.zone[0..n]);
+        self.outbox.listening = true;
+        defer self.outbox.listening = false;
+        const core = &self.viewer.core;
+        try core.setPreference(remote.cells.zone, .{ .string = self.zone[0..n] }, 0);
+        try core.setPreference(remote.cells.offset, .{ .number = @floatFromInt(clock.offset) }, 0);
+        try core.setPreference(remote.cells.hours, .{ .number = if (clock.twelve) 12 else 24 }, 0);
         if (self.outbox.failed) |err| return err;
     }
 
@@ -630,7 +665,7 @@ const Stand = struct {
 };
 
 /// How far a scroll area can go, x then y.
-fn limits(node: *const Node) [2]f32 {
+pub fn limits(node: *const Node) [2]f32 {
     const r = node.computed_layout orelse return .{ 0, 0 };
     var size = [2]f32{ 0, 0 };
     if (node.extra.extent) |e| size = .{ e.width, e.height };

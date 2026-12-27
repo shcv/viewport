@@ -58,6 +58,8 @@ pub const present = @import("source/present.zig");
 pub const design = @import("source/design.zig");
 pub const marks = @import("source/marks.zig");
 pub const local_time = @import("source/local_time.zig");
+pub const module = @import("source/module.zig");
+pub const connected = @import("source/connected.zig");
 /// An app and its viewer in two processes (specs/remote.md).
 pub const remote = @import("source/remote.zig");
 pub const remote_viewer = @import("viewer/remote.zig");
@@ -69,6 +71,7 @@ pub const gpu_scene = @import("viewer/gpu/scene.zig");
 pub const gpu_atlas = @import("viewer/gpu/atlas.zig");
 pub const ft_hb = @import("viewer/ft_hb.zig");
 pub const text_stack = @import("viewer/text_stack.zig");
+pub const widths = @import("viewer/widths.zig");
 pub const faces = @import("viewer/faces.zig");
 pub const shared_text = @import("viewer/shared_text.zig");
 
@@ -179,6 +182,8 @@ test {
     _ = @import("source/present_test.zig");
     _ = @import("core/data.zig");
     _ = @import("source/marks.zig");
+    _ = local_time;
+    _ = widths;
     _ = @import("viewer/look_test.zig");
     _ = transport;
     _ = @import("source/remote_test.zig");

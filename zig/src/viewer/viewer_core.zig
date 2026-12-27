@@ -138,6 +138,10 @@ fn defaultPreferences(allocator: Allocator) !std.AutoHashMap(u32, PrefValue) {
     try map.put(@intFromEnum(slots_mod.PreferenceCell.contrast), .{ .string = "no-preference" });
     try map.put(@intFromEnum(slots_mod.PreferenceCell.forced_colors), .{ .string = "none" });
     try map.put(@intFromEnum(slots_mod.PreferenceCell.reduced_transparency), .{ .string = "no-preference" });
+    try map.put(@intFromEnum(slots_mod.PreferenceCell.time_zone), .{ .string = "UTC" });
+    try map.put(@intFromEnum(slots_mod.PreferenceCell.utc_offset), .{ .number = 0 });
+    try map.put(@intFromEnum(slots_mod.PreferenceCell.hour_cycle), .{ .number = 24 });
+    try map.put(@intFromEnum(slots_mod.PreferenceCell.letter_widths), .{ .string = "" });
     try map.put(@intFromEnum(slots_mod.PreferenceCell.bold_text), .{ .boolean = false });
     try map.put(@intFromEnum(slots_mod.PreferenceCell.text_scale), .{ .number = 0 });
     return map;

@@ -135,6 +135,7 @@ values in slots, construct a tree of nodes, then patch the tree incrementally.
 | 0x0B      | ERROR     | bidirectional  | Protocol-level failure report (see §2.1)   |
 | 0x0C      | UPDATE    | viewer → app   | Cell writes for subscribed slots (see §6)  |
 | 0x0D      | SUBSCRIBE | app → viewer   | Subscribe to viewer-owned cells (see §6)   |
+| 0x0E      | PICTURE   | app → viewer   | The pixels of a picture (see §2.2)         |
 
 ### 2.1 ERROR
 
@@ -155,6 +156,15 @@ ERROR {code: "define_cycle", message: "defining slot 300 would create a
 - The primary near-term use is **atomic DEFINE failure**: the slot keeps its
   previous value and the app is told why. Version-mismatch and malformed-frame
   behavior remain open (see design-decisions.md → *Handshake*).
+
+### 2.2 PICTURE (2026-12-27)
+
+`PICTURE {slot, width, height, pixels}` gives a picture to the elements that refer to its slot, or replaces it: straight RGBA, 4
+bytes for each pixel. A width of 0 removes it. It comes before the patch that needs it. Numbers of pictures are apart from those of
+the definition table. A viewer holds at most 4096 pictures and 128 MB of them, and more is an error.
+
+Pixels, and not PNG or a video format: every viewer can show them, and a decoder for data of a stranger is a risk of its own. For
+video over a slow network that is too much, and a format for it is open.
 
 ---
 
@@ -907,6 +917,16 @@ cells (192–255), value shapes `{value: …}`:
 | 197  | bold-text            | boolean                                  |
 | 198  | text-scale           | ordinal bucket −2…4 (0 = default; never a raw float — fingerprint surface) |
 | 199  | main-modifier        | control \| command: what "mod" is in an app's shortcuts. The viewer decides, by its system's conventions |
+| 200  | time-zone            | the name of the user's time zone, such as `Europe/Berlin` |
+| 201  | utc-offset           | minutes ahead of UTC, now. It is sent again when that changes |
+| 202  | hour-cycle           | 12 \| 24                                 |
+| 203  | letter-widths        | how the viewer measures text (below), or empty for the canonical metrics |
+
+**letter-widths** lets an app without fonts lay out its page as the viewer does. It is whole numbers with spaces between: the size
+of text without a size of its own (hundredths), then as thousandths of the size the height of a line, the width of a letter beyond
+ASCII, the width of one as wide as high, and the widths of ASCII 32 to 126, normal and then bold. Other weights lie between. The app
+is still off by what depends on pairs of letters and on named fonts, so what a press meant is what the viewer says was there, and
+never where the app thinks something is. It tells an app something about the user's fonts, as text sizes in a browser do.
 
 The viewer's answer policy is per-preference (answer truthfully from config /
 prompt / decline with a canonical default) — one global switch is not enough

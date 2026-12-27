@@ -726,3 +726,191 @@ test "an app gets what it subscribed to, as often as it asked" {
     try t.expectEqual(0, try pair.raw[1].heard(cells.pointer));
     try t.expectEqual(@as(?f64, null), pair.proxy.wait());
 }
+
+/// An app with a window of its own that shows another one beside its controls.
+const Home = struct {
+    host: Host,
+    proxy: *Proxy,
+    far: *Far,
+    count: u32 = 0,
+    show: bool = true,
+    view: ui_mod.View = .{ .width = 600, .height = 400 },
+
+    fn turn(self: *Home, event: ui_mod.Event) !void {
+        self.proxy.listen();
+        try self.host.begin(self.view, event);
+        try self.proxy.heard();
+        while (try self.host.next()) |ui| {
+            self.proxy.again();
+            const top = ui.begin("home", .box, .{ .direction = .column, .flex = 1, .@"align" = .stretch });
+            _ = top;
+            if (w.button(ui, "own", .{ .label = "Own" })) self.count += 1;
+            if (self.show) self.proxy.mount(ui, "app", &self.far.source, .{}).props.name = "app";
+            ui.end();
+        }
+        _ = try self.host.finish();
+        try self.proxy.settle();
+    }
+
+    fn act(self: *Home, event: ui_mod.Event) !void {
+        try self.turn(event);
+        for (0..10) |_| {
+            const before = self.far.source.revision;
+            const any = try self.far.carry();
+            if (!any and before == self.far.source.revision) return;
+            try self.turn(.none);
+        }
+        return error.NeverSettles;
+    }
+
+    fn where(self: *Home, role: types.Role, name: []const u8) ![2]f32 {
+        const f = &self.host.frame.?;
+        const all = try f.snapshot();
+        const it = semantics.find(all.nodes, role, name) orelse return error.NotFound;
+        return .{ it.bounds.x + it.bounds.width / 2, it.bounds.y + it.bounds.height / 2 };
+    }
+
+    fn click(self: *Home, role: types.Role, name: []const u8) !void {
+        const p = try self.where(role, name);
+        for ([_]types.InputKind{ .pointer_move, .pointer_down, .pointer_up }) |kind| try self.act(.{ .input = .{ .input = .{ .kind = kind, .x = p[0], .y = p[1], .buttons = if (kind == .pointer_down) 1 else 0 } } });
+    }
+};
+
+test "an app in the window of another one, without a viewer between" {
+    const far = try Far.create();
+    defer far.destroy();
+    var home: Home = .{ .host = try .init(t.allocator), .proxy = undefined, .far = far };
+    defer home.host.deinit();
+    home.proxy = try .attach(t.allocator, &home.host);
+    defer home.proxy.destroy();
+    try home.act(.none);
+    try t.expectEqual(600, far.host.frame.?.size.width);
+    try t.expect(far.host.frame.?.size.height < 400);
+
+    // Clicks go to whom they are for.
+    try home.click(.button, "Add");
+    try home.click(.button, "Add");
+    try home.click(.button, "Own");
+    try t.expectEqual(2, far.app.count);
+    try t.expectEqual(1, home.count);
+
+    // Text, and Tab goes on into the app.
+    try home.click(.textbox, "Name");
+    for ([_][]const u8{ "A", "d", "a" }) |c| try home.act(.{ .input = .{ .text = .{ .value = c } } });
+    try t.expectEqualStrings("Ada", far.app.name.get());
+    try home.act(.{ .input = .{ .input = .{ .kind = .key, .key_name = "Backspace" } } });
+    try t.expectEqualStrings("Ad", far.app.name.get());
+    try home.act(.{ .input = .{ .input = .{ .kind = .key, .key_name = "Tab" } } });
+    try home.act(.{ .input = .{ .input = .{ .kind = .key, .key_name = " " } } });
+    try home.act(.{ .input = .{ .input = .{ .kind = .key, .key_name = " ", .phase = .release } } });
+    try t.expect(far.app.verbose);
+
+    // The wheel moves its table at once, and the app hears of it.
+    const table = try home.where(.gridcell, "Part 3");
+    try home.act(.{ .input = .{ .input = .{ .kind = .pointer_move, .x = table[0], .y = table[1] } } });
+    try home.act(.{ .scroll = .{ 0, 3000 } });
+    try t.expectError(error.NotFound, home.where(.gridcell, "Part 3"));
+    try t.expect(std.math.isFinite((try home.where(.gridcell, "Part 105"))[1]));
+
+    // Its dialog stays in it.
+    try home.click(.button, "Settings");
+    try t.expect(far.app.dialog);
+    try home.click(.button, "Own");
+    try t.expectEqual(2, home.count);
+    try home.click(.button, "Close");
+    try t.expect(!far.app.dialog);
+
+    // It keeps its state while it is not shown.
+    home.show = false;
+    try home.act(.none);
+    try home.act(.{ .input = .{ .text = .{ .value = "x" } } });
+    home.show = true;
+    try home.act(.none);
+    try t.expectEqualStrings("Ad", far.app.name.get());
+    try home.click(.button, "Add");
+    try t.expectEqual(3, far.app.count);
+}
+
+/// Shows a picture, and how its reader writes times.
+const Painter = struct {
+    pixels: [4]u8 = .{ 1, 2, 3, 255 },
+    shown: bool = true,
+
+    fn build(ctx: *anyopaque, ui: *ui_mod.Ui) void {
+        const self: *Painter = @ptrCast(@alignCast(ctx));
+        if (self.shown) {
+            ui.picture(300, 1, 1, &self.pixels);
+            const image = ui.add("image", .image, .{ .role = .img, .name = "Picture" });
+            image.props.picture = .{ .slot = 300 };
+        } else ui.host.viewer.pictures.remove(300);
+        const at = ui.clock();
+        _ = w.text(ui, std.fmt.allocPrint(ui.arena, "{s} {d} {}", .{ at.zone, at.offset, at.twelve }) catch "");
+    }
+};
+
+test "pictures and the reader's clock, through a proxy" {
+    var app: Painter = .{};
+    var host: Host = try .init(t.allocator);
+    defer host.deinit();
+    var session: remote.Session = .init(t.allocator, &host, .{ .width = 300, .height = 200 }, &app, Painter.build);
+    defer session.deinit();
+    try session.start();
+    var source: Source = try .init(t.allocator);
+    defer source.deinit();
+    const Shell = struct {
+        source: *Source,
+        proxy: *Proxy = undefined,
+        fn build(ctx: *anyopaque, ui: *ui_mod.Ui) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.proxy.mount(ui, "app", self.source, .{});
+        }
+    };
+    var shell: Shell = .{ .source = &source };
+    var proxy: *Proxy = try .create(t.allocator, .{ .width = 300, .height = 200 }, &shell, Shell.build);
+    defer proxy.destroy();
+    shell.proxy = proxy;
+    var screen: Screen = try .init(t.allocator, 300, 200);
+    defer screen.deinit();
+    var up: std.ArrayList(u8) = .empty;
+    defer up.deinit(t.allocator);
+    const Carry = struct {
+        fn all(s: *remote.Session, from: *Source, p: *Proxy, to: *Screen, back: *std.ArrayList(u8)) !void {
+            for (0..8) |_| {
+                try frames(&s.out, from, Source.receive);
+                try p.refresh();
+                try frames(&p.session.out, to, Screen.apply);
+                try to.flush(back);
+                try frames(back, p, Proxy.receive);
+                try frames(&from.out, s, remote.Session.receive);
+            }
+        }
+        fn shows(to: *Screen, text: []const u8) bool {
+            var it = to.frame.?.tree.node_index.valueIterator();
+            while (it.next()) |n| if (n.*.props.content) |c| if (std.mem.eql(u8, c, text)) return true;
+            return false;
+        }
+        fn picture(to: *Screen) ?[]const u8 {
+            var it = to.frame.?.tree.node_index.valueIterator();
+            while (it.next()) |n| if (to.viewer.pictures.find(n.*.props.picture)) |p| return p.pixels[0..4];
+            return null;
+        }
+    };
+    try proxy.start();
+    try Carry.all(&session, &source, proxy, &screen, &up);
+    try screen.show();
+    try t.expectEqualSlices(u8, &app.pixels, Carry.picture(&screen).?);
+    try t.expect(Carry.shows(&screen, "UTC 0 false"));
+
+    try screen.setClock(.{ .zone = "Asia/Kolkata", .offset = 330, .twelve = true });
+    app.pixels[0] = 9;
+    try Carry.all(&session, &source, proxy, &screen, &up);
+    try screen.show();
+    try t.expect(Carry.shows(&screen, "Asia/Kolkata 330 true"));
+    try t.expectEqual(9, Carry.picture(&screen).?[0]);
+
+    app.shown = false;
+    try session.step(.none, null);
+    try Carry.all(&session, &source, proxy, &screen, &up);
+    try screen.show();
+    try t.expectEqual(0, screen.viewer.pictures.map.count());
+}

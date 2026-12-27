@@ -27,6 +27,9 @@ When an app starts, it reads `VIEWPORT` and enters one of three output modes:
 | **ansi** | Embedded ANSI renderer, app owns the terminal (a la Ink) |
 | **viewer** | Connected to an external Viewport viewer via a transport |
 
+Our terminal sets it for the programs in each pane, to a socket of that pane in `$XDG_RUNTIME_DIR/viewport`. In Zig, `vp.connected`
+connects to it.
+
 The output mode is queryable by the application, so it can adapt which UI elements
 to draw and how to draw them (e.g., skip canvas nodes in text mode, simplify layouts
 in ANSI mode, use full rich rendering with a viewer).

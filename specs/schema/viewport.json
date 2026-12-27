@@ -10,7 +10,8 @@
       {"id": 10, "name": "schema", "kind": {"type": "message", "message": "Schema", "length_encoding": "varint"}, "optional": true},
       {"id": 11, "name": "error", "kind": {"type": "message", "message": "Error", "length_encoding": "varint"}, "optional": true},
       {"id": 12, "name": "update", "kind": {"type": "message", "message": "Update", "length_encoding": "varint"}, "optional": true},
-      {"id": 13, "name": "subscribe", "kind": {"type": "message", "message": "Subscribe", "length_encoding": "varint"}, "optional": true}
+      {"id": 13, "name": "subscribe", "kind": {"type": "message", "message": "Subscribe", "length_encoding": "varint"}, "optional": true},
+      {"id": 14, "name": "picture", "kind": {"type": "message", "message": "Picture", "length_encoding": "varint"}, "optional": true}
     ]},
     {"name": "Value", "unknown_policy": "skip", "doc": "Data of any shape. Without a field: null. Whole numbers up to 2^53 are always integers, never numbers.", "fields": [
       {"id": 1, "name": "flag", "kind": {"type": "fixed", "width": 1}, "bind_type": 1, "optional": true},
@@ -38,6 +39,12 @@
     {"name": "Schema", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
       {"id": 2, "name": "schema", "kind": {"type": "bytes", "length_encoding": "varint"}, "optional": false, "doc": "An Isoform schema artifact. Its first message describes a row."}
+    ]},
+    {"name": "Picture", "unknown_policy": "skip", "doc": "What elements with this slot show.", "fields": [
+      {"id": 1, "name": "slot", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 2, "name": "width", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false, "doc": "0 takes the picture away."},
+      {"id": 3, "name": "height", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},
+      {"id": 4, "name": "pixels", "kind": {"type": "bytes", "length_encoding": "varint"}, "optional": true, "doc": "Red, green, blue and opacity, a byte each, row by row. Colors are not multiplied by the opacity."}
     ]},
     {"name": "Env", "unknown_policy": "skip", "fields": [
       {"id": 1, "name": "viewportVersion", "kind": {"type": "fixed", "width": 4}, "bind_type": 4, "optional": false},

@@ -46,9 +46,10 @@ pub const WireMessage = union(enum) {
     error_msg: types.ErrorMessage,
     update: types.UpdateMessage,
     subscribe: types.SubscribeMessage,
+    picture: types.PictureMessage,
 
     /// Convert to `types.ProtocolMessage` for `Viewer.processMessage`, for
-    /// the 8 variants it supports. Returns null for `.error_msg`/`.update`
+    /// the variants it supports. Returns null for `.error_msg`/`.update`
     /// (types.ProtocolMessage has no such variant).
     pub fn asProtocolMessage(self: WireMessage) ?types.ProtocolMessage {
         return switch (self) {
@@ -60,6 +61,7 @@ pub const WireMessage = union(enum) {
             .input_msg => |m| .{ .input_msg = m },
             .env => |m| .{ .env = m },
             .subscribe => |m| .{ .subscribe = m },
+            .picture => |m| .{ .picture = m },
             .error_msg, .update => null,
         };
     }
@@ -74,6 +76,7 @@ pub const WireMessage = union(enum) {
             .input_msg => |m| .{ .input_msg = m },
             .env => |m| .{ .env = m },
             .subscribe => |m| .{ .subscribe = m },
+            .picture => |m| .{ .picture = m },
         };
     }
 
@@ -89,6 +92,7 @@ pub const WireMessage = union(enum) {
             .error_msg => .error_msg,
             .update => .update,
             .subscribe => .subscribe,
+            .picture => .picture,
         };
     }
 };
@@ -333,6 +337,12 @@ fn fieldsOf(comptime T: type) []const Entry {
             .{ .id = 1, .prop = "subscriptions", .omit = true },
             .{ .id = 2, .prop = "unsubscribe", .omit = true },
         },
+        types.PictureMessage => &[_]Entry{
+            .{ .id = 1, .prop = "slot", .req = true },
+            .{ .id = 2, .prop = "width", .req = true },
+            .{ .id = 3, .prop = "height", .req = true },
+            .{ .id = 4, .prop = "pixels", .omit = true, .bytes = true },
+        },
         types.CellSubscription => &[_]Entry{
             .{ .id = 1, .prop = "slot", .req = true },
             .{ .id = 2, .prop = "max_rate_hz" },
@@ -574,7 +584,7 @@ pub const Encoder = struct {
             },
             .env => |m| try content(&w, m.env_info),
             .input_msg => return error.UnsupportedMessage,
-            inline .data, .schema, .error_msg, .update, .subscribe => |m| try content(&w, m),
+            inline .data, .schema, .error_msg, .update, .subscribe, .picture => |m| try content(&w, m),
         }
         return w.list.items;
     }
@@ -991,7 +1001,7 @@ pub const Decoder = struct {
                 return .{ .define = .{ .slot = slot orelse return error.Missing, .value = .{ .cell = value orelse return error.Missing } } };
             },
             .env => .{ .env = .{ .env_info = try read(types.EnvInfo, a, payload) } },
-            inline .data, .schema, .error_msg, .update, .subscribe => |tag| @unionInit(WireMessage, @tagName(tag), try read(@FieldType(WireMessage, @tagName(tag)), a, payload)),
+            inline .data, .schema, .error_msg, .update, .subscribe, .picture => |tag| @unionInit(WireMessage, @tagName(tag), try read(@FieldType(WireMessage, @tagName(tag)), a, payload)),
             else => error.UnsupportedMessage,
         };
     }

@@ -108,7 +108,14 @@ pub const Field = struct {
 
 /// How many seconds a place is ahead of UTC at a time in seconds since 1970.
 /// Without it, times are in UTC and say so with a Z.
-pub const Zone = ?*const fn (at: i64) i32;
+pub const Zone = ?*const Clock;
+
+pub const Clock = struct {
+    /// Seconds ahead of UTC at this time, in seconds since 1970.
+    ahead: *const fn (at: i64) i32,
+    /// Hours from 1 to 12, with AM and PM.
+    twelve: bool = false,
+};
 
 pub const Sort = struct { field: usize, down: bool = false };
 
@@ -781,14 +788,17 @@ fn writeWords(w: *std.Io.Writer, v: Value, show: Show, zone: Zone) std.Io.Writer
 
 fn writeTime(w: *std.Io.Writer, ms: i64, zone: Zone) !void {
     const utc = @divFloor(ms, 1000);
-    const there = utc + if (zone) |f| f(utc) else 0;
+    const there = utc + if (zone) |clock| clock.ahead(utc) else 0;
     // Before 1970 and after 9999 it is only a number.
     if (there < 0 or there > 253_402_300_799) return w.print("{d} ms", .{ms});
     const at: std.time.epoch.EpochSeconds = .{ .secs = @intCast(there) };
     const year = at.getEpochDay().calculateYearDay();
     const month = year.calculateMonthDay();
     const day = at.getDaySeconds();
-    try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}{s}", .{ year.year, month.month.numeric(), month.day_index + 1, day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(), if (zone == null) "Z" else "" });
+    const hour = day.getHoursIntoDay();
+    const half = if (zone) |clock| clock.twelve else false;
+    const end = if (zone == null) "Z" else if (!half) "" else if (hour < 12) " AM" else " PM";
+    try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}{s}", .{ year.year, month.month.numeric(), month.day_index + 1, if (half) (hour + 11) % 12 + 1 else hour, day.getMinutesIntoHour(), day.getSecondsIntoMinute(), end });
 }
 
 /// In milliseconds since 1970, if it is a time.
@@ -1550,11 +1560,12 @@ test "times in the zone of the reader" {
     try t.expectEqual(951782400123, parseTime("2000-02-29T00:00:00.123Z").?);
     for ([_][]const u8{ "2026-12-27T00:31:05", "2026-12-27", "2026-13-27T00:31:05Z", "2026-12-27T00:31:05Zz", "2026-12-27T00:31:05+1", "0800-555-0199 and so" }) |s| try t.expectEqual(null, parseTime(s));
     const zone = struct {
-        fn zone(_: i64) i32 {
+        fn ahead(_: i64) i32 {
             return 3600;
         }
-    }.zone;
-    for ([_]Value{ .{ .whole = at / 1000 }, .{ .whole = at }, .{ .whole = at * 1000 }, .{ .whole = at * 1000_000 }, .{ .number = at / 1000 }, .{ .text = "2026-12-27T00:31:05Z" } }) |v| try t.expectEqualStrings("2026-12-27 01:31:05", try words(a, v, .time, zone));
+    };
+    for ([_]Value{ .{ .whole = at / 1000 }, .{ .whole = at }, .{ .whole = at * 1000 }, .{ .whole = at * 1000_000 }, .{ .number = at / 1000 }, .{ .text = "2026-12-27T00:31:05Z" } }) |v| try t.expectEqualStrings("2026-12-27 01:31:05", try words(a, v, .time, &.{ .ahead = zone.ahead }));
+    for ([_][]const u8{ "12:31:05 AM", "01:31:05 AM", "12:31:05 PM", "01:31:05 PM" }, [_]i64{ -1, 0, 11, 12 }) |wanted, hours| try t.expectEqualStrings(wanted, (try words(a, .{ .time = at + hours * 3600_000 }, .auto, &.{ .ahead = zone.ahead, .twelve = true }))[11..]);
 
     // Found, sorted as times, and copied as they were.
     var d = try read(t.allocator, .json, "[{\"at\":\"2026-12-27T01:00:00+01:00\"},{\"at\":\"2026-12-27T00:30:00Z\"},{}]");

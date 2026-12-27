@@ -1034,3 +1034,53 @@ test "the viewer says what the main modifier is" {
     try Saver.press(link, M.meta);
     try t.expectEqual(2, app.saved);
 }
+
+test "a viewer with other fonts: the app lays out like it, and a press is for what the user saw" {
+    const Page = struct {
+        pressed: u32 = 0,
+
+        fn build(ctx: *anyopaque, ui: *ui_mod.Ui) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (0..20) |_| _ = widgets.text(ui, "Some words that are about as long as a line can be here");
+            for (0..5) |i| if (widgets.button(ui, i, .{ .label = std.fmt.allocPrint(ui.arena, "B{d}", .{i}) catch "" })) {
+                self.pressed = @intCast(i);
+            };
+        }
+
+        fn press(link: *Link) !void {
+            const at = semantics.find((try link.screen.snapshot()).nodes, .button, "B3").?.bounds;
+            for ([_]types.InputKind{ .pointer_move, .pointer_down, .pointer_up }) |kind| {
+                _ = try link.screen.input(.{ .input = .{ .kind = kind, .x = at.x + 2, .y = at.y + 2, .buttons = if (kind == .pointer_down) 1 else 0, .click_count = 1 } });
+                try link.answer();
+            }
+        }
+    };
+    const Widths = @import("../viewer/widths.zig").Widths;
+    var app: Page = .{};
+    const link = try Link.create(&app, Page.build);
+    defer link.destroy();
+    var canonical = @import("../viewer/text_stack.zig").canonical();
+    var wide = Widths.of(&canonical);
+    wide.line *= 1.5;
+    for (&wide.normal) |*n| n.* *= 1.25;
+    const stack = wide.asTextStack();
+    link.screen.stack = &stack;
+    try link.screen.show();
+    try link.answer();
+    const seen = semantics.find((try link.screen.snapshot()).nodes, .button, "B3").?.bounds;
+    const laid = semantics.find((try link.host.frame.?.snapshot()).nodes, .button, "B3").?.bounds;
+    try t.expectApproxEqAbs(seen.y, laid.y, 1);
+    try t.expectApproxEqAbs(seen.width, laid.width, 1);
+    try Page.press(link);
+    try t.expectEqual(3, app.pressed);
+
+    // One that does not say how it measures.
+    app.pressed = 0;
+    link.session.view.stack = null;
+    try link.session.step(.none, null);
+    try link.deliver();
+    const other = semantics.find((try link.host.frame.?.snapshot()).nodes, .button, "B3").?.bounds;
+    try t.expect(@abs(other.y - seen.y) > 32);
+    try Page.press(link);
+    try t.expectEqual(3, app.pressed);
+}

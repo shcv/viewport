@@ -67,6 +67,13 @@ pub const Outbox = struct {
         return any;
     }
 
+    /// Forget what was collected.
+    pub fn drop(self: *Outbox) void {
+        self.writes.clearRetainingCapacity();
+        self.errors.clearRetainingCapacity();
+        _ = self.waiting.reset(.retain_capacity);
+    }
+
     pub fn send(self: *Outbox, msg: encoding.WireMessage, out: *std.ArrayList(u8)) !void {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();

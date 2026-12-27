@@ -96,6 +96,20 @@ pub const Pictures = struct {
         self.map.putAssumeCapacity(id, .{ .pixels = own.ptr, .id = id, .width = width, .height = height, .revision = self.revision });
     }
 
+    /// From an app that is not trusted.
+    pub fn receive(self: *Pictures, m: types.PictureMessage) !void {
+        if (m.width == 0) return self.remove(m.slot);
+        const own = if (self.map.get(m.slot)) |p| bytes(p).len else 0;
+        if (self.map.count() >= MOST_SENT) return error.TooLarge;
+        var all: usize = m.pixels.len;
+        for (self.map.values()) |p| all += bytes(p).len;
+        if (all - own > MOST_BYTES) return error.TooLarge;
+        try self.set(m.slot, m.width, m.height, m.pixels);
+    }
+
+    const MOST_SENT = 4096;
+    const MOST_BYTES = 128 << 20;
+
     pub fn remove(self: *Pictures, id: u32) void {
         if (self.map.fetchSwapRemove(id)) |old| self.allocator.free(bytes(old.value));
     }

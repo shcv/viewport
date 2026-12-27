@@ -36,6 +36,7 @@ pub const MessageType = enum(u8) {
     error_msg = 0x0b,
     update = 0x0c,
     subscribe = 0x0d,
+    picture = 0x0e,
 };
 
 // ── Frame header ───────────────────────────────────────────────────
@@ -1219,6 +1220,7 @@ pub const ProtocolMessage = union(enum) {
     env: EnvMessage,
     schema: SchemaMessage,
     subscribe: SubscribeMessage,
+    picture: PictureMessage,
 
     pub fn messageType(self: ProtocolMessage) MessageType {
         return switch (self) {
@@ -1230,8 +1232,18 @@ pub const ProtocolMessage = union(enum) {
             .env => .env,
             .schema => .schema,
             .subscribe => .subscribe,
+            .picture => .picture,
         };
     }
+};
+
+/// What elements with this slot show, as red, green, blue and opacity. A width
+/// of 0 takes it away.
+pub const PictureMessage = struct {
+    slot: u32,
+    width: u32,
+    height: u32,
+    pixels: []const u8 = "",
 };
 
 // ── ERROR (§2.1) ────────────────────────────────────────────────────

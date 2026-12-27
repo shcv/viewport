@@ -5,6 +5,7 @@
 //! `Host` from the cell updates that come back.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Widths = @import("../viewer/widths.zig").Widths;
 const types = @import("../core/types.zig");
 const encoding = @import("../core/encoding.zig");
 const clone = @import("../core/props.zig").clone;
@@ -467,6 +468,12 @@ pub const cells = struct {
     pub const scheme = @intFromEnum(slots.PreferenceCell.color_scheme);
     pub const motion = @intFromEnum(slots.PreferenceCell.reduced_motion);
     pub const main = @intFromEnum(slots.PreferenceCell.main_modifier);
+    pub const zone = @intFromEnum(slots.PreferenceCell.time_zone);
+    pub const offset = @intFromEnum(slots.PreferenceCell.utc_offset);
+    pub const hours = @intFromEnum(slots.PreferenceCell.hour_cycle);
+    pub const letters = @intFromEnum(slots.PreferenceCell.letter_widths);
+    /// What a viewer reports of its user, wherever it happens.
+    pub const input = [_]u32{ focus, pointer, click, key, text, scroll, modifiers };
 };
 
 const MAX_WRITES = 64;
@@ -493,6 +500,14 @@ pub const Session = struct {
     view_only: bool = false,
     buttons: u32 = 0,
     modifiers: u32 = 0,
+    /// The pictures that the viewer has, and which version of each.
+    pictures: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// The viewer was asked how its user reads times.
+    clocked: bool = false,
+    zone: [64]u8 = undefined,
+    /// How wide the viewer's letters are, for `view.stack`.
+    widths: Widths = undefined,
+    stack: @import("../viewer/text_stack.zig").TextStack = undefined,
     /// Time spent building frames, for profiling.
     build_ns: u64 = 0,
 
@@ -504,6 +519,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         self.sender.deinit();
+        self.pictures.deinit(self.gpa);
         self.out.deinit(self.gpa);
     }
 
@@ -512,14 +528,16 @@ pub const Session = struct {
         self.sender.reset();
         self.sender.view_only = self.view_only;
         self.buttons = 0;
+        self.pictures.clearRetainingCapacity();
+        self.clocked = false;
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         // Every look of the standard controls, so that a viewer needs to know
         // nothing about them.
         for (try (controls.Controls{ .arena = a }).styles()) |d| try self.sender.write(a, .{ .define = .{ .slot = d.slot, .value = d.value } }, &self.out);
-        var subs: [10]types.CellSubscription = undefined;
-        const wanted = [_]u32{ cells.focus, cells.pointer, cells.click, cells.key, cells.text, cells.scroll, cells.modifiers, cells.scheme, cells.motion, cells.main };
+        var subs: [11]types.CellSubscription = undefined;
+        const wanted = cells.input ++ [_]u32{ cells.scheme, cells.motion, cells.main, cells.letters };
         for (&subs, wanted) |*s, slot| s.* = .{ .slot = slot };
         try self.sender.write(a, .{ .subscribe = .{ .subscriptions = &subs } }, &self.out);
         try self.step(.none, null);
@@ -533,7 +551,33 @@ pub const Session = struct {
         while (try self.host.next()) |ui| self.build(self.ctx, ui);
         const f = try self.host.finish();
         self.build_ns += timer.read();
+        try self.supply();
         try self.sender.frame(f, &self.out);
+    }
+
+    /// Send what elements refer to before them.
+    pub fn supply(self: *Session) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const all = &self.host.viewer.pictures.map;
+        for (all.values()) |p| if (p.id < @import("../viewer/pictures.zig").Pictures.LETTERS) {
+            const known = try self.pictures.getOrPut(self.gpa, p.id);
+            if (known.found_existing and known.value_ptr.* == p.revision) continue;
+            known.value_ptr.* = p.revision;
+            try self.sender.write(a, .{ .picture = .{ .slot = p.id, .width = p.width, .height = p.height, .pixels = p.pixels[0 .. @as(usize, p.width) * p.height * 4] } }, &self.out);
+        };
+        var gone: std.ArrayList(u32) = .empty;
+        var it = self.pictures.keyIterator();
+        while (it.next()) |id| if (!all.contains(id.*)) try gone.append(a, id.*);
+        for (gone.items) |id| {
+            _ = self.pictures.remove(id);
+            try self.sender.write(a, .{ .picture = .{ .slot = id, .width = 0, .height = 0 } }, &self.out);
+        }
+        if (self.host.clocked and !self.clocked) {
+            self.clocked = true;
+            try self.sender.write(a, .{ .subscribe = .{ .subscriptions = &.{ .{ .slot = cells.zone }, .{ .slot = cells.offset }, .{ .slot = cells.hours } } } }, &self.out);
+        }
     }
 
     /// Take a message from the viewer. Anything it may not send is an error.
@@ -600,7 +644,7 @@ pub const Session = struct {
         for (list, 1..) |u, next| {
             const v = u.value.raw;
             if (self.view_only) switch (u.slot) {
-                cells.pointer, cells.scroll, cells.scheme, cells.motion, cells.main => {},
+                cells.pointer, cells.scroll, cells.scheme, cells.motion, cells.main, cells.zone, cells.offset, cells.hours, cells.letters => {},
                 else => continue,
             };
             switch (u.slot) {
@@ -644,6 +688,28 @@ pub const Session = struct {
                     self.view.main = if (std.mem.eql(u8, s, "command")) .command else .control;
                     try self.step(.none, null);
                 },
+                cells.letters => if (string(v, "value")) |s| {
+                    self.widths = if (s.len > 0) try .read(s) else undefined;
+                    self.stack = self.widths.asTextStack();
+                    self.view.stack = if (s.len > 0) &self.stack else null;
+                    try self.step(.none, null);
+                },
+                cells.zone => if (string(v, "value")) |s| {
+                    if (s.len > self.zone.len) return error.BadValue;
+                    @memcpy(self.zone[0..s.len], s);
+                    self.view.clock.zone = self.zone[0..s.len];
+                    try self.step(.none, null);
+                },
+                cells.offset => {
+                    const minutes = number(v, "value") orelse return error.BadValue;
+                    if (@abs(minutes) > 24 * 60) return error.BadValue;
+                    self.view.clock.offset = @intFromFloat(minutes);
+                    try self.step(.none, null);
+                },
+                cells.hours => {
+                    self.view.clock.twelve = number(v, "value") == 12;
+                    try self.step(.none, null);
+                },
                 else => {},
             }
         }
@@ -664,14 +730,13 @@ pub const Session = struct {
         const was = self.buttons;
         self.buttons = buttons;
         var event: types.InputEvent = .{ .kind = .pointer_move, .x = x, .y = y, .buttons = buttons, .modifiers = self.modifiers };
-        if (buttons & 1 != 0 and was & 1 == 0) {
-            event.kind = .pointer_down;
-            // A press lands on what the user saw, or nowhere. If the app has
-            // moved on since that was drawn, something else may be there now.
-            const f = if (self.host.frame) |*f| f else return;
-            const here = if (f.router(0).hit(x, y)) |n| self.sender.wireId(n.id) else null;
-            if (here != whole(v, "target")) event.target = NOTHING;
-        } else if (buttons & 1 == 0 and was & 1 != 0) event.kind = .pointer_up;
+        if (buttons & 1 != 0 and was & 1 == 0) event.kind = .pointer_down else if (buttons & 1 == 0 and was & 1 != 0) event.kind = .pointer_up;
+        // What counts is what the user saw there. If the app has moved on since
+        // that was drawn, or measures text in another way, it may be elsewhere
+        // now. If it is gone, this is for nothing.
+        const f = if (self.host.frame) |*f| f else return;
+        const here = if (f.router(0).hit(x, y)) |n| self.sender.wireId(n.id) else null;
+        if (here != whole(v, "target")) event.target = self.targetOf(v) orelse NOTHING;
         try self.input(event, clicks);
     }
 

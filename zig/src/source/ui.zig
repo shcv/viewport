@@ -49,6 +49,17 @@ pub const View = struct {
     /// How far beyond what shows to build long lists. A viewer on a slow
     /// connection can then scroll before the app answers. See `Ui.ahead`.
     ahead: f32 = 0,
+    clock: Clock = .{},
+};
+
+/// How the user reads times. See `Ui.clock`.
+pub const Clock = struct {
+    /// Such as "Europe/Berlin". Borrowed.
+    zone: []const u8 = "UTC",
+    /// Minutes ahead of UTC, now. Other days may have another one.
+    offset: i32 = 0,
+    /// Hours from 1 to 12, with AM and PM.
+    twelve: bool = false,
 };
 
 pub const Event = union(enum) {
@@ -832,6 +843,15 @@ pub const Ui = struct {
         return ui.host.view.time;
     }
 
+    /// The user's zone and way to write hours. A viewer elsewhere is asked for
+    /// it when an app first calls this, and the page is built again once it
+    /// answers. Rows of data (`vp.data`) need none of this: the viewer writes
+    /// their times itself.
+    pub fn clock(ui: *Ui) Clock {
+        ui.host.clocked = true;
+        return ui.host.view.clock;
+    }
+
     /// Supply the picture that image elements with this slot show, or replace
     /// it. The pixels are copied: straight RGBA, 4 * width * height bytes.
     /// Call it when they change, not in every frame.
@@ -1215,6 +1235,8 @@ pub const Host = struct {
     phase: enum { idle, ready, first, again, settle } = .idle,
     rounds: u8 = 0,
     settled: u8 = 0,
+    /// Something asked how the user reads times.
+    clocked: bool = false,
     /// What had the focus when areas last scrolled to it.
     seen: ?u32 = null,
 

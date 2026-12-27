@@ -243,6 +243,7 @@ fn toMessage(a: Allocator, v: std.json.Value) !Message {
             return .{ .data = .{ .schema = @intCast(o.get("schema").?.integer), .records = records } };
         },
         .schema => return .{ .schema = .{ .slot = @intCast(o.get("slot").?.integer), .schema = try unhex(a, o.get("schema").?.string) } },
+        .picture => return .{ .picture = .{ .slot = @intCast(o.get("slot").?.integer), .width = @intCast(o.get("width").?.integer), .height = @intCast(o.get("height").?.integer), .pixels = if (o.get("pixels")) |p| try unhex(a, p.string) else "" } },
         .update => {
             const list = o.get("updates").?.array.items;
             const out = try a.alloc(types.CellUpdateWire, list.len);

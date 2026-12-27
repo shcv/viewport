@@ -359,6 +359,13 @@ const cases: Array<{ name: string; message: ProtocolMessage }> = [
     name: 'schema-rows',
     message: { type: MessageType.SCHEMA, slot: 20, schema: ROWS.artifact },
   },
+
+  // ── PICTURE ───────────────────────────────────────────────────────
+  {
+    name: 'picture',
+    message: { type: MessageType.PICTURE, slot: 300, width: 2, height: 1, pixels: new Uint8Array([255, 0, 0, 255, 0, 0, 0, 0]) },
+  },
+  { name: 'picture-gone', message: { type: MessageType.PICTURE, slot: 300, width: 0, height: 0 } },
 ];
 
 const vectors: PayloadVector[] = cases.map(({ name, message }) => ({
