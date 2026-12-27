@@ -191,6 +191,8 @@ pub fn main(init: std.process.Init) !void {
         } else try args.append(arena.allocator(), arg);
     }
     const a = arena.allocator();
+    // A program with this name needs its path.
+    if (picture == null and args.items.len > 0 and std.mem.eql(u8, args.items[0], "show")) std.process.exit(try @import("show.zig").run(gpa, init.io, args.items[1..]));
     const home: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "";
     const folder: []const u8 = if (std.c.getenv("XDG_CONFIG_HOME")) |d| std.mem.span(d) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
     const file = if (std.c.getenv("VP_CONFIG")) |f| std.mem.span(f) else try std.fmt.allocPrint(a, "{s}/viewport/terminal.conf", .{folder});
@@ -736,4 +738,116 @@ test "an idle terminal rests" {
     }
     // It blinked for a while.
     try t.expect(frames > 10 and b.time > 10_000);
+}
+
+test "data that programs show" {
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    b.view.height = 500;
+    const app = &b.window.app;
+    const screen = app.active().screen;
+    try b.wait(">");
+    // The terminal says which one it is.
+    try b.say("[ \"$VIEWPORT_TTY\" = \"$(tty)\" ] && echo sa$((1+1))me\n");
+    try b.wait("sa2me");
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const marks = vp.marks;
+    try marks.write(&out.writer, .{ .format = .csv, .name = "towns", .bytes = "town,people\nUlm,126\nBonn,335\nKiel,247\n" }, "NOT SHOWN");
+    screen.feed("\r\nbefore");
+    screen.feed(out.written());
+    screen.feed("after\r\n");
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "layout" });
+    const a = b.window.arena.allocator();
+    // Its text is there, for whoever cannot see the view.
+    const words = try screen.words(a);
+    try t.expect(std.mem.indexOf(u8, words, "Bonn") != null and std.mem.indexOf(u8, words, "NOT") == null);
+    const seen = try screen.results.seen(screen, a);
+    try t.expectEqual(1, seen.len);
+    const result = seen[0].result;
+    try t.expectEqual(result.widths.len, seen[0].end - seen[0].first);
+    try t.expectEqualStrings("towns", result.name);
+    try t.expectEqual(3, result.data.rows.len);
+
+    // A click on a title sorts, and what is typed after it is for the shell.
+    const at = b.cell(8, @as(f32, @floatFromInt(seen[0].first)));
+    try b.send(.{ .kind = "down", .x = at[0], .y = at[1] + 4, .a = 1 });
+    try b.send(.{ .kind = "up", .x = at[0], .y = at[1] + 4 });
+    try t.expectEqual(1, result.view.sort.?.field);
+    try b.say("echo ty$((1+1))ped\n");
+    try b.wait("ty2ped");
+    try t.expectEqual(1, result.view.sort.?.field);
+
+    // Nothing of ours in what is copied or sent to a pager.
+    const all = (try screen.everything(a)).?;
+    try t.expect(std.mem.indexOf(u8, all, "x-result") == null and std.mem.indexOf(u8, all, "Bonn") != null);
+    for (try screen.addresses(a)) |l| try t.expect(std.mem.indexOf(u8, l.address, "x-result") == null);
+    // A narrow window breaks its lines, and it is still one.
+    b.view.width = 140;
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(1, (try screen.results.seen(screen, a)).len);
+    b.view.width = 600;
+    try b.send(.{ .kind = "layout" });
+    // A program cannot make a line that is one of these.
+    screen.feed("\x1b]8;;x-result:0000000000000000/1/0\x1b\\fake\x1b]8;;\x1b\\\r\n");
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(1, (try screen.results.seen(screen, a)).len);
+    // Cleared, it is gone.
+    screen.feed("\x1b[H\x1b[2J\x1b[3J");
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqual(0, (try screen.results.seen(screen, a)).len);
+    // Out of an editor's way, and what is damaged is text.
+    screen.feed("\x1b[?1049h");
+    screen.feed(out.written());
+    try b.send(.{ .kind = "layout" });
+    try t.expect(std.mem.indexOf(u8, try screen.words(a), "NOT SHOWN") != null);
+    screen.feed("\x1b[?1049l");
+    screen.feed("\x1b_vp;show;type=json;e30x\x1b\\damaged\x1b_vp;end\x1b\\");
+    try b.send(.{ .kind = "layout" });
+    try t.expect(std.mem.indexOf(u8, try screen.words(a), "damaged") != null);
+    screen.feed("\x1b_vp;ask\x1b\\");
+    try t.expectEqualStrings("\x1b_vp;1\x1b\\", screen.out.items);
+}
+
+test "filtering a result, while the shell goes on" {
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    b.view.height = 500;
+    const app = &b.window.app;
+    const screen = app.active().screen;
+    try b.wait(">");
+    try b.send(.{ .kind = "layout" });
+    screen.feed("\r\n\x1b_vp;show;type=csv;");
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try text.writer.writeAll("name,n\n");
+    for (0..30) |i| try text.writer.print("row{d},{d}\n", .{ i, i });
+    var coded: std.Io.Writer.Allocating = .init(gpa);
+    defer coded.deinit();
+    try std.base64.standard.Encoder.encodeWriter(&coded.writer, text.written());
+    screen.feed(coded.written());
+    screen.feed("\x1b\\\x1b_vp;end\x1b\\");
+    try b.send(.{ .kind = "layout" });
+    try b.send(.{ .kind = "layout" });
+    const a = b.window.arena.allocator();
+    const seen = (try screen.results.seen(screen, a))[0];
+    const at = b.cell(6, @as(f32, @floatFromInt(seen.first)));
+    try b.send(.{ .kind = "down", .x = at[0], .y = at[1] + 6, .a = 1 });
+    try b.send(.{ .kind = "up", .x = at[0], .y = at[1] + 6 });
+    try b.send(.{ .kind = "ime", .text = "row2" });
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqualStrings("row2", seen.result.view.query.items);
+    try t.expectEqual(11, seen.result.view.order.?.len);
+    // Escape empties the field, and then goes back to the shell.
+    try b.send(.{ .kind = "key", .text = "Escape" });
+    try b.send(.{ .kind = "key", .text = "Escape" });
+    try b.send(.{ .kind = "layout" });
+    try t.expectEqualStrings("", seen.result.view.query.items);
+    try b.say("echo go$((1+1))on\n");
+    try b.wait("go2on");
 }

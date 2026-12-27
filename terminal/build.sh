@@ -1,10 +1,21 @@
 #!/bin/sh
 # Build the terminal on Linux or macOS. With --release it is optimized, and
-# with --test it is a program that tests it.
+# with --test it is a program that tests it. With --show it is only `vp show`,
+# in one file that also runs on other Linux computers.
 # Needs libghostty-vt: tools/get-terminal-library.sh puts it in target/.
 set -eu
 cd "$(dirname "$0")/.."
 target=${CARGO_TARGET_DIR:-target}
+if [ "${1:-}" = --show ]; then
+    mkdir -p "$target/release"
+    linker=
+    if [ "$(uname)" = Linux ]; then linker="-target $(uname -m)-linux-musl -fllvm -flld"; fi
+    # shellcheck disable=SC2086
+    "${ZIG:-zig}" build-exe -O ReleaseSmall -fstrip $linker -lc -femit-bin="$target/release/vp-show" --dep viewport \
+        -Mroot=terminal/show_main.zig -Mviewport=zig/src/main.zig
+    echo "$target/release/vp-show"
+    exit
+fi
 vt=${GHOSTTY_VT:-target/ghostty-vt}
 [ -f "$vt/lib/libghostty-vt.a" ] || { echo "First run tools/get-terminal-library.sh" >&2; exit 1; }
 kind=debug mode=Debug command=build-exe name=vp

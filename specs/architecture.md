@@ -348,6 +348,63 @@ The first step is built, in `terminal/`: tabs and splits, each with a program in
 
 `terminal/README.md` lists the keys, and what Ghostty and kitty have that this has not.
 
+### 6.6 Results in the Scrollback (owner, 2026-12-27)
+
+A command can show a table, a tree or a layout of its own among the lines of the terminal. How much of Viewport it uses is up to
+the program, and each level works without the one above it:
+
+| | The program sends | What is shown |
+|---|---|---|
+| 0 | text | text |
+| 1 | JSON or CSV | types are guessed, then the default view |
+| 2 | an Isoform snapshot: a schema and its records | the default view, with real types |
+| 3 | the same, with hints | sizes, bars, titles, hidden columns, what to sort by |
+| 4 | the same, with a layout | the program's own layout, once for each row |
+
+**Isoform describes the data, and Viewport how it looks.** An Isoform schema has names, nested messages and lists, and room for
+extras that do not change the format. The snapshot profile of Isoform already is "a schema and records", so there is no new
+container. Data without a shape are a field of bytes whose type says JSON (bind type 256). Hints and layout are metadata of the
+schema (`viewport.hints/1`, `viewport.view/1`), which others can ignore.
+
+**The mark.** Data travel in the ordinary output, in an escape sequence that starts with `ESC _ vp;`:
+
+```
+ESC _ vp;show;type=json;name=disks;more=0;BASE64 ESC \
+text for when that fails
+ESC _ vp;end ESC \
+```
+
+`type` is json, csv, tsv or isoform. `more` is how many rows were not sent. So a shell script can do it too. Everything stays
+in order and works over SSH. *Rejected:* a socket beside the terminal, which SSH does not carry and which has no place among the lines (it
+may come for live results), and guessing from the text of known commands.
+
+**When a program may send it.** Like the check for a pipe: only if standard output is a terminal that says so.
+
+- `VIEWPORT_TTY` names the terminal, as in `/dev/pts/5`, and has to be the one that the program writes to. So tmux, or another
+  terminal started from this one, which inherit the variable, get text.
+- Over SSH the variable is missing. Then the program asks with `ESC _ vp;ask ESC \` and right after it a question that all
+  terminals answer (`ESC [ c`). If the answer to the second comes first, it is no.
+- Everywhere else it writes text. `vp.marks` has both for programs in Zig.
+
+**A layout never comes without its data.** Sorting, filtering, copying, searching and agents use the data, and a layout that is
+broken or too new leaves the default view. The user can always see the table.
+
+**It can only show.** Of a layout, only what arranges and colors elements is taken: no actions, layers, input, shaders, or pictures
+other than the built-in icons, and at most 64 elements. Properties follow fields directly: the words, a size between
+two limits, or a choice of a color or icon for each word. There are no formulas. Whatever needs an answer from the program is
+an app, with grants (steps three and four of §6.5).
+
+**In the terminal** a result takes as many lines as its view needs, 18 at most, and has plain text in them. The lines are links to
+an address that only this screen knows. So the terminal library keeps track of them when the window changes size, what
+the program clears or overwrites stops being part of a result, and a program cannot claim lines of another result.
+
+- Text that comes with data loses its control characters before it is shown as text, copied or written by `vp show`.
+- Limits: 24 MB for a mark, 64 MB for all results of a screen. The oldest lose their data and stay as text.
+- Full-screen programs cannot show results. They get the text for when it fails.
+
+Not done: diffs, results that change while a command runs, a compact form for agents, times in the local time zone (they are in
+UTC), and replacing the protocol's own `SCHEMA` message with Isoform schemas, which should follow once this has proved itself.
+
 ---
 
 ## 7. Embeddable Viewer Architecture

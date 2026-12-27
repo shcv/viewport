@@ -31,6 +31,7 @@ pub fn pane(app: *App, host: *vp.ui.Host, p: *Pane, scale: f32) !void {
     app.scale = scale;
     // Whole pixels up and down, so that lines and blocks meet.
     app.cell = .{ metrics.width / 16, @max(1, @round(face.size * config.cell_height * scale)) / scale };
+    screen.line = app.cell[1];
     const cols = @max(2, (area.bounds.width - 2 * config.padding[0]) / app.cell[0]);
     const rows = @max(1, (area.bounds.height - 2 * config.padding[1]) / app.cell[1]);
     const size: Pty.Size = .{ .cols = @intFromFloat(@min(cols, 1000)), .rows = @intFromFloat(@min(rows, 1000)), .width = @intFromFloat(@min(area.bounds.width * scale, 65535)), .height = @intFromFloat(@min(area.bounds.height * scale, 65535)) };
@@ -50,6 +51,7 @@ pub fn pane(app: *App, host: *vp.ui.Host, p: *Pane, scale: f32) !void {
     const images = try screen.shown(a);
     try show(pen, host, p, images, .back);
     for (screen.rows.items, 0..) |*row, y| {
+        if (p.covers(y)) continue;
         for (row.backs.items) |s| try pen.fill(s, y, s.color);
         if (row.chosen) |r| try pen.fill(.{ .col = r[0], .cols = r[1] + 1 - r[0], .color = theme.selection }, y, theme.selection);
     }
@@ -57,6 +59,7 @@ pub fn pane(app: *App, host: *vp.ui.Host, p: *Pane, scale: f32) !void {
     for (matches) |m| try pen.fill(.{ .col = m.col, .cols = m.cols, .color = MATCH }, m.row, if (m.current) CURRENT else MATCH);
     try show(pen, host, p, images, .under);
     for (screen.rows.items, 0..) |*row, y| {
+        if (p.covers(y)) continue;
         for (row.runs.items) |*run| {
             if (app.fonts) |f| if (run.drawn == 0 and run.text[0] >= 0x80) f.need(f.context, firstOf(run.text));
             try pen.write(run, y, run.color);

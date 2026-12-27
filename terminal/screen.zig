@@ -12,6 +12,8 @@ pub const c = @cImport({
 });
 const Allocator = std.mem.Allocator;
 const links = @import("links.zig");
+const marks = @import("viewport").marks;
+const Results = @import("results.zig").Results;
 pub const Theme = @import("config.zig").Theme;
 
 pub const Color = [3]u8;
@@ -124,10 +126,14 @@ pub const Screen = struct {
     /// Where a drag began, counted from the first line that is kept.
     anchor: ?[2]u32 = null,
     turned: f32 = 0,
+    finder: marks.Finder,
+    results: Results,
+    /// The height of a line, in the units of the page.
+    line: f32 = 18,
 
     pub fn create(gpa: Allocator, cols: u16, rows: u16, theme: *const Theme, o: Options) !*Screen {
         const s = try gpa.create(Screen);
-        s.* = .{ .gpa = gpa, .cols = cols };
+        s.* = .{ .gpa = gpa, .cols = cols, .finder = .{ .gpa = gpa }, .results = .{ .gpa = gpa } };
         errdefer s.destroy();
         try ok(c.ghostty_terminal_new(null, &s.terminal, cols, rows));
         try ok(c.ghostty_render_state_new(null, &s.render));
@@ -188,6 +194,8 @@ pub const Screen = struct {
         for (s.rows.items) |*row| row.arena.deinit();
         s.rows.deinit(s.gpa);
         s.out.deinit(s.gpa);
+        s.finder.deinit();
+        s.results.deinit();
         s.gpa.destroy(s);
     }
 
@@ -334,8 +342,39 @@ pub const Screen = struct {
     /// What the program printed.
     pub fn feed(s: *Screen, data: []const u8) void {
         if (data.len == 0) return;
-        c.ghostty_terminal_vt_write(s.terminal, data.ptr, data.len);
+        s.finder.feed(data, Printed{ .s = s }) catch {};
         if (s.search != null) _ = c.ghostty_search_feed(s.search);
+    }
+
+    const Printed = struct {
+        s: *Screen,
+
+        pub fn print(p: Printed, text: []const u8) !void {
+            p.s.write(text);
+        }
+
+        pub fn mark(p: Printed, m: marks.Mark) !bool {
+            switch (m) {
+                .text => unreachable,
+                .ask => try p.s.out.appendSlice(p.s.gpa, marks.START ++ "1" ++ marks.STOP),
+                .show => |show| return p.s.results.add(p.s, show, p.s.line),
+            }
+            return true;
+        }
+    };
+
+    /// Text and sequences for the terminal alone, without marks.
+    pub fn write(s: *Screen, text: []const u8) void {
+        if (text.len > 0) c.ghostty_terminal_vt_write(s.terminal, text.ptr, text.len);
+    }
+
+    pub fn rowCount(s: *const Screen) u16 {
+        return s.get(u16, c.GHOSTTY_TERMINAL_DATA_ROWS) orelse 0;
+    }
+
+    /// Where the cursor is.
+    pub fn column(s: *const Screen) u16 {
+        return s.get(u16, c.GHOSTTY_TERMINAL_DATA_CURSOR_X) orelse 0;
     }
 
     pub fn resize(s: *Screen, cols: u16, rows: u16, cell: [2]u32) !void {
@@ -603,7 +642,8 @@ pub const Screen = struct {
                 var spans: Spans = .empty;
                 var open: []const u8 = "";
                 while (x <= s.cols) : (x += 1) {
-                    const address = if (x < s.cols) try s.linkAt(a, x, @intCast(y)) else "";
+                    const there = if (x < s.cols) try s.linkAt(a, x, @intCast(y)) else "";
+                    const address = if (s.results.owns(there)) "" else there;
                     if (open.len > 0 and !std.mem.eql(u8, open, address)) {
                         try out.append(a, .{ .address = open, .hidden = true, .spans = spans.items });
                         spans = .empty;
@@ -652,7 +692,7 @@ pub const Screen = struct {
         return out.items;
     }
 
-    fn linkAt(s: *Screen, a: Allocator, x: u16, y: u16) ![]const u8 {
+    pub fn linkAt(s: *Screen, a: Allocator, x: u16, y: u16) ![]const u8 {
         const r = s.refIn(c.GHOSTTY_POINT_TAG_VIEWPORT, .{ x, y }) orelse return "";
         var n: usize = 0;
         if (c.ghostty_grid_ref_hyperlink_uri(&r, null, 0, &n) != c.GHOSTTY_OUT_OF_SPACE) return "";
@@ -1009,7 +1049,26 @@ pub const Screen = struct {
         try ok(c.ghostty_formatter_format_alloc(f, null, &ptr, &len));
         if (len == 0) return null;
         defer c.ghostty_free(null, ptr, len);
-        return try a.dupe(u8, ptr[0..len]);
+        const all = try a.dupe(u8, ptr[0..len]);
+        return if (styled and s.results.all.items.len > 0) s.unlinked(all) else all;
+    }
+
+    /// Without the links that only mean something here.
+    fn unlinked(s: *const Screen, text: []u8) []u8 {
+        var to: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (std.mem.startsWith(u8, text[i..], "\x1b]8;")) if (std.mem.indexOfAnyPos(u8, text, i + 4, "\x1b\x07")) |end| {
+                if (std.mem.indexOf(u8, text[i..end], &s.results.secret) != null) {
+                    i = end + @as(usize, if (text[end] == 0x1b) 2 else 1);
+                    continue;
+                }
+            };
+            text[to] = text[i];
+            to += 1;
+            i += 1;
+        }
+        return text[0..to];
     }
 };
 

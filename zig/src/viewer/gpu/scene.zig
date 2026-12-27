@@ -549,8 +549,9 @@ const Builder = struct {
                     _ = try self.paintWith(node, .text, states);
                     defer self.scene.paint = 0;
                     try self.scene.pushGlyph(.{
-                        .x = rect.x + (rect.width - size) / 2,
-                        .y = rect.y + (rect.height - size) / 2,
+                        // On whole pixels, or its lines blur.
+                        .x = @round((rect.x + (rect.width - size) / 2) * self.scale) / self.scale,
+                        .y = @round((rect.y + (rect.height - size) / 2) * self.scale) / self.scale,
                         .w = size,
                         .h = size,
                         .uv = .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 },

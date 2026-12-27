@@ -53,6 +53,10 @@ pub const forms = @import("source/forms.zig");
 pub const keys = @import("source/keys.zig");
 pub const files = @import("source/files.zig");
 pub const table = @import("source/table.zig");
+pub const data = @import("source/data.zig");
+pub const present = @import("source/present.zig");
+pub const design = @import("source/design.zig");
+pub const marks = @import("source/marks.zig");
 /// An app and its viewer in two processes (specs/remote.md).
 pub const remote = @import("source/remote.zig");
 pub const remote_viewer = @import("viewer/remote.zig");
@@ -171,6 +175,9 @@ test {
     _ = ui;
     _ = widgets;
     _ = @import("source/ui_test.zig");
+    _ = @import("source/present_test.zig");
+    _ = @import("source/data.zig");
+    _ = @import("source/marks.zig");
     _ = @import("viewer/look_test.zig");
     _ = transport;
     _ = @import("source/remote_test.zig");

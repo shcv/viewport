@@ -86,6 +86,7 @@ include/                          Public C headers: viewport.h, viewport_runtime
 terminal/                         The terminal, `vp`: programs in tabs and splits (first run tools/get-terminal-library.sh)
 examples/c/                       One C app for desktop and browsers
 examples/painter/                 A C app with its own 3D view, drawn by its own Rust crate
+examples/report/                  A command that shows its results in its own layout, or as text
 examples/gallery/                 A Zig app with every control, a form, a table and an app-drawn area
 
 specs/                            Design documents

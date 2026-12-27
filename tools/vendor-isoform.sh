@@ -14,4 +14,4 @@ copy() { # directory in Isoform, directory here, files
     echo "Isoform, Apache-2.0. Copied from commit $revision by tools/vendor-isoform.sh. Do not edit." > "$to/README"
 }
 copy ts/src src/vendor/isoform tagged.ts varint.ts errors.ts
-copy zig/src zig/src/vendor/isoform reader.zig writer.zig varint.zig errors.zig budgets.zig
+copy zig/src zig/src/vendor/isoform reader.zig writer.zig varint.zig errors.zig budgets.zig schema.zig positioned.zig snapshot.zig

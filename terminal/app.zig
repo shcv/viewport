@@ -74,6 +74,10 @@ pub const Pane = struct {
     opening: ?[]const u8 = null,
     hints: ?Hints = null,
     searching: bool = false,
+    /// A result of it has the keys.
+    inside: bool = false,
+    /// Rows under results, from the first to before the last.
+    covered: std.ArrayList([2]u16) = .empty,
     query: std.ArrayList(u8) = .empty,
     /// Go to the first match once there is one.
     jump: bool = false,
@@ -87,6 +91,12 @@ pub const Pane = struct {
     slots: *u32,
 
     pub const Picture = struct { id: u32, source: [4]u32, slot: u32, generation: ?u64, seen: bool = true };
+
+    pub fn covers(p: *const Pane, y: usize) bool {
+        return for (p.covered.items) |r| {
+            if (y >= r[0] and y < r[1]) break true;
+        } else false;
+    }
 
     fn title(p: *const Pane) ?[]const u8 {
         const v = p.screen.title();
@@ -336,6 +346,10 @@ pub const App = struct {
         const size: Pty.Size = if (near != null and near.?.size.cols > 0) near.?.size else .{ .cols = 80, .rows = 24 };
         const screen = try Screen.create(app.gpa, size.cols, size.rows, app.theme(), app.options());
         errdefer screen.destroy();
+        var secret: [8]u8 = undefined;
+        app.io.random(&secret);
+        screen.results.secret = std.fmt.bytesToHex(secret, .lower);
+        screen.line = app.cell[1];
         // Until the first layout, about right.
         try screen.resize(size.cols, size.rows, .{ @intFromFloat(@max(1, @round(app.cell[0] * app.scale))), @intFromFloat(@max(1, app.cell[1] * app.scale)) });
         const split: ?*Split = if (where == .tab) null else try app.gpa.create(Split);
@@ -390,6 +404,7 @@ pub const App = struct {
         pane.screen.destroy();
         for ([_]?[]const u8{ pane.paste, pane.opening, pane.clip }) |text| if (text) |v| app.gpa.free(v);
         pane.query.deinit(app.gpa);
+        pane.covered.deinit(app.gpa);
         app.gpa.destroy(pane);
     }
 
@@ -704,10 +719,55 @@ pub const App = struct {
             if (screen.holding != null and pane.waits(0.15)) ui.wake(150);
         }
         try app.menu(ui, pane, area);
+        pane.covered.clearRetainingCapacity();
+        // While searching they are text, to show what was found.
+        if (screen.results.all.items.len > 0 and pane.query.items.len == 0) try app.results(ui, pane, area);
         ui.end();
         try app.scrollBar(ui, pane, area);
         if (pane.searching) try app.search(ui, pane, area);
         pane.send();
+    }
+
+    /// The data that programs showed, over the lines that belong to them.
+    fn results(app: *App, ui: *Ui, pane: *Pane, area: *Node) !void {
+        const screen = pane.screen;
+        // Where they are now, and not when the last frame was drawn.
+        if (pane.hints == null and !pane.waits(0.15)) try screen.update();
+        const line = app.cell[1];
+        var used = false;
+        for (try screen.results.seen(screen, ui.arena)) |s| {
+            try pane.covered.append(app.gpa, .{ s.first, s.end });
+            const rows: f32 = @floatFromInt(s.end - s.first);
+            const y = app.config.padding[1] + @as(f32, @floatFromInt(s.first)) * line;
+            // Cut off where its lines are out of sight, or no longer its own.
+            const frame = ui.begin(s.result.id, .scroll, .{ .role = .group, .place = .{ .side = .over } });
+            ui.extra(frame).place.?.x = app.config.padding[0];
+            ui.extra(frame).place.?.y = y;
+            const width = @max(100, pane.bounds.width - 2 * app.config.padding[0] - 6);
+            ui.look(frame).width = .{ .number = width };
+            ui.look(frame).height = .{ .number = rows * line };
+            frame.props.scroll_top = @as(f32, @floatFromInt(@as(i32, s.first) - s.top)) * line;
+            ui.extra(frame).extent = .{ .width = 1, .height = 1 };
+            frame.props.name = s.result.name;
+            const inside = ui.begin("inside", .box, .{ .direction = .column, .padding = .{ .sides = .{ 2, 0, 2, 0 } } });
+            ui.look(inside).height = .{ .number = @as(f32, @floatFromInt(s.rows)) * line };
+            ui.look(inside).width = .{ .number = width };
+            ui.look(inside).background = ui.look(area).background;
+            vp.present.show(ui, "view", &s.result.data, &s.result.view, s.result.options(line));
+            ui.end();
+            ui.end();
+            if (!ui.holdsFocus(frame)) continue;
+            used = true;
+            app.tabs.items[app.current].active = pane;
+            // What is typed is for the program, unless a field takes it.
+            if (ui.typed(frame)) |text| {
+                try screen.say(text);
+                app.focus = .pane;
+            } else if (ui.pressed(frame, "Escape")) app.focus = .pane;
+        }
+        // The one that had the keys is out of sight.
+        if (pane.inside and !used and ui.host.viewer.core.focus_node == null) app.focus = .pane;
+        pane.inside = used;
     }
 
     fn menu(app: *App, ui: *Ui, pane: *Pane, area: *const Node) !void {

@@ -8,6 +8,7 @@ const linux = @import("builtin").os.tag == .linux;
 extern "c" fn forkpty(master: *c.fd_t, name: ?[*:0]u8, termios: ?*const anyopaque, size: ?*const std.posix.winsize) c.pid_t;
 extern "c" fn close_range(first: c_uint, last: c_uint, flags: c_int) c_int;
 extern "c" fn ioctl(fd: c.fd_t, request: c_ulong, ...) c_int;
+extern "c" fn ttyname_r(fd: c_int, buffer: [*]u8, len: usize) c_int;
 extern "c" var environ: [*:null]?[*:0]u8;
 
 /// The start of a variable that is only for this program.
@@ -39,6 +40,12 @@ pub const Pty = struct {
         const file = try find(a, argv[0]);
         const begin: ?[*:0]const u8 = if (o.folder) |f| try a.dupeZ(u8, f) else null;
         const env = try environment(a, o);
+        // Which terminal this is, as programs that can show data want to know.
+        const signal = "VIEWPORT_TTY=";
+        const tty = try a.allocSentinel(u8, signal.len + 128, 0);
+        @memcpy(tty[0..signal.len], signal);
+        @memset(tty[signal.len..], 0);
+        env[env.len - 1] = tty.ptr;
 
         const s = try allocator.create(Shared);
         errdefer allocator.destroy(s);
@@ -58,6 +65,7 @@ pub const Pty = struct {
             }
             // It may be gone by now. Then this one has to do.
             if (begin) |f| _ = c.chdir(f);
+            _ = ttyname_r(0, tty.ptr + signal.len, 128);
             _ = c.execve(file, args, env);
             const problem = "vp: this program cannot be run\r\n";
             _ = c.write(2, problem, problem.len);
@@ -189,10 +197,10 @@ pub const Pty = struct {
         return error.ProgramNotFound;
     }
 
-    fn environment(a: std.mem.Allocator, o: Options) ![:null]const ?[*:0]const u8 {
+    fn environment(a: std.mem.Allocator, o: Options) ![:null]?[*:0]const u8 {
         var list: std.ArrayList(?[*:0]const u8) = .empty;
         var i: usize = 0;
-        const ours = [_][]const u8{ "TERM=", "COLORTERM=", "TERM_PROGRAM=", "TERM_PROGRAM_VERSION=", "WINDOWID=", "LINES=", "COLUMNS=" };
+        const ours = [_][]const u8{ "TERM=", "COLORTERM=", "TERM_PROGRAM=", "TERM_PROGRAM_VERSION=", "WINDOWID=", "VIEWPORT_TTY=", "LINES=", "COLUMNS=" };
         while (environ[i]) |entry| : (i += 1) {
             const text = std.mem.span(entry);
             if (unsaid) |start_of| if (std.mem.startsWith(u8, text, start_of)) continue;
@@ -208,6 +216,8 @@ pub const Pty = struct {
         try list.append(a, "TERM=xterm-256color");
         try list.append(a, "COLORTERM=truecolor");
         try list.append(a, "TERM_PROGRAM=viewport");
+        // Its value comes later.
+        try list.append(a, "VIEWPORT_TTY=");
         return list.toOwnedSliceSentinel(a, null);
     }
 };

@@ -56,6 +56,21 @@ keybind = ctrl+shift+w=unbind
 - A setting that is not known, or has a wrong value, is named at the top of the window. The others still count.
 - All names are in `config.zig`, and all commands for `keybind` in `actions.zig`.
 
+## Tables and trees
+
+`vp show` shows JSON, CSV or an Isoform snapshot as a table to sort and filter, or as a tree to open, among the other lines:
+
+```bash
+docker ps --format json | vp show
+vp show disks.csv --size used --bar percent --sort -used
+```
+
+- In another terminal, in tmux and into a file or pipe it writes plain text in columns, so it can stay in scripts.
+- The right button copies a row, as text or JSON, or all rows. Escape goes back to the shell, and so does typing.
+- Over SSH it needs `vp-show` on the other computer, one file without dependencies: `terminal/build.sh --show`.
+- At most 4 MB are sent. Of more, the first rows are shown, after sorting, and it says how many there are.
+- Other programs can do the same. `specs/architecture.md` §6.6 has the format, and `examples/report` its own layout.
+
 ## Shells
 
 zsh and bash get a few lines of ours when they start, without a change to your files, so that prompts can be found

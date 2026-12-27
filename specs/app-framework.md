@@ -777,3 +777,12 @@ General additions, all of them for any app:
 - **PNG for C:** `vp_decode_png`.
 - **For hosts:** the C interface is version 9. New events are `button`, `active` and, for `keys` elements, `preedit`. An empty
   `preedit` with nothing composed is no input: some desktops send one each time they hear where the caret is.
+
+### Data that the app does not know (2026-12-27)
+
+- `vp.data` reads JSON, CSV and Isoform snapshots into rows with typed fields, or a tree, and writes text, JSON and snapshots.
+- `vp.present` shows them: a table to sort and filter, or a tree to open, made with the public table component. The app
+  keeps its `State`, so a view that was out of sight comes back as it was.
+- `vp.design` is a layout as data, with properties that follow fields. `vp.marks` sends all of it to a terminal
+  (architecture.md §6.6).
+- Icons are drawn on whole pixels. Between two they were blurred, with stray dots above them.
