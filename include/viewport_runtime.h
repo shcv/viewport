@@ -61,6 +61,9 @@ typedef struct VpView {
 } VpView;
 typedef int32_t (*VpCallback)(void *user, const VpView *view, const VpEvent *event, VpFrame *out);
 int32_t vp_window_run(const VpWindow *, VpCallback, void *user);
+/* From any thread: send a layout event soon, such as after a program printed
+ * something. Does nothing while no window is open. */
+void vp_window_wake(void);
 
 /* Browser factory, supplied by the application. Build with runtime/build-web.sh.
  * Called once per mounted canvas. Fill in update, user and optionally destroy

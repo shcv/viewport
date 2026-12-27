@@ -57,6 +57,12 @@ export async function mount(stage, { backend = "", fail = console.error } = {}) 
       const bytes = data.subarray(from, from += r.size);
       if (r.id <= asked) continue;
       asked = r.id;
+      if (r.what === "copy") { navigator.clipboard?.writeText(new TextDecoder().decode(bytes)).catch(() => {}); continue; }
+      if (r.what === "paste") {
+        // Refused unless the user allows it. Then only the browser's own keys paste.
+        navigator.clipboard?.readText?.().then(text => { if (text && !closed) send("paste", { text }); }).catch(() => {});
+        continue;
+      }
       run(r, bytes, (status, more, text, contents) => {
         if (closed) return;
         try { app.file(r.id, status, more, text, contents); render(); } catch (e) { fail(e); }

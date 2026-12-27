@@ -1,8 +1,8 @@
 //! Own the native window and forward events synchronously to a C app.
 use super::{device::backends, callback::{CApp, Callback}, guard, painter::Handle, string};
-use std::ffi::{c_char, c_void};
+use std::{ffi::{c_char, c_void}, sync::Mutex};
 use viewport_gfx::Gfx;
-use viewport_host::{Event, desktop::{self, Application, Options, winit::window::Window}};
+use viewport_host::{Event, desktop::{self, Application, Options, Waker, winit::window::Window}};
 
 #[repr(C)]
 pub struct Settings {
@@ -25,6 +25,16 @@ impl Application for CApp {
     }
 
     fn draw(&mut self) -> Result<bool, String> { self.device.draw() }
+    fn woken(&mut self, _: &Window) -> Result<(), String> { self.event(Event::new("layout")).map(|_| ()) }
+}
+
+static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+
+/// Build the page again soon. From any thread, and without effect while no
+/// window is open.
+#[unsafe(no_mangle)]
+pub extern "C" fn vp_window_wake() {
+    if let Ok(waker) = WAKER.lock() && let Some(waker) = &*waker { waker.wake(); }
 }
 
 /// # Safety
@@ -44,13 +54,16 @@ pub unsafe extern "C" fn vp_window_run(settings: *const Settings, callback: Opti
         if s.height > 0 { opts.height = s.height; }
         opts.frames = (s.frame_limit != 0).then_some(s.frame_limit);
         let backend = backends(s.backend)?;
-        desktop::run(opts, move |window, _| {
+        let result = desktop::run(opts, move |window, waker| {
+            if let Ok(mut to) = WAKER.lock() { *to = Some(waker); }
             let size = window.inner_size();
             let scale = window.scale_factor() as f32;
             let gfx = pollster::block_on(Gfx::window(window, size.width, size.height, backend))?;
             // SAFETY: the caller keeps the callback and context alive.
             unsafe { CApp::start(gfx, scale, callback, user, painter) }
-        })?;
+        });
+        if let Ok(mut to) = WAKER.lock() { *to = None; }
+        result?;
         Ok(0)
     })
 }

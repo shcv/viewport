@@ -266,45 +266,77 @@ viewer→app, so it cannot carry an app advertisement, and there is no handshake
 design-decisions.md → Open Questions → *App-layer proxy surface*). The transport
 layer decides whether to fetch and run an advertised proxy based on its trust model.
 
-### 6.4 Shells and Companions (2026-12-26, not built)
+### 6.4 Apps, Modules and Grants (2026-12-26, not built)
 
-"Proxy" was used for two things with opposite trust:
+**An app has a front, a back, or both** (owner, 2026-12-26).
 
-| | Shell | Companion |
-|---|---|---|
-| Does | Joins several apps, serves several viewers | Runs one app's own code near the user |
-| Written by | Whoever makes the viewer or launcher | The app's author |
-| Trusted | Yes, the user installed it | No |
+- The *front* is one WebAssembly module that runs near the user. It can be a whole local app, or only make a remote one faster.
+- The *back* is a program elsewhere that speaks the protocol. Without a front, the viewer talks to it directly.
+- The *shell* is what the user installed: it starts apps, joins them in one view, asks the questions and holds the grants.
+  Only the shell joins apps. The viewer itself still runs no app code (design-decisions.md, *Viewer identity*).
 
-**Decided (owner, 2026-12-26):** a companion gets no data and no connections that its app does not have, and only the shell
-joins apps. So a companion can tell its author nothing that the app could not, and needs no question to the user. Code that
-sees two apps could carry data from one to the other, which is why companions never do.
+This replaces two earlier drafts of the same day: a table of trust levels, and "companions" that could never have more than
+their app. That is now the default and not the limit.
 
-**What it does have that a remote app has not,** and what limits each:
+**The server is where the app was received from,** and its identity matters (owner). The clearest case is the pattern for the
+others: a program that the user starts over SSH has that connection behind it, and the user named the host. Other cases, such as
+a link, a mirror, or a server that moved, must name their server as clearly. Details are open.
 
-| New power | Risk | Limit |
-|---|---|---|
-| Computing on the user's machine | Mining, heat, battery, slowness | Runs only when something arrives, with a budget. Memory cap |
-| A clock beside the user's data | Reading other programs through timing | A process of its own, a coarse clock, no threads or shared memory |
-| Storage | Recognizing the user later, stale data | A small quota for each app, which the user can see and clear |
+**Capabilities.** A module starts with messages to the viewer and to its server, a coarse clock and timers. Everything else is
+an import that exists only if granted: storage, files, network, GPU, and later others (owner). WebAssembly limits what the code
+can reach by itself, and not what the shell can offer it. A GPU interface is one of these, so heavy drawing needs no other kind
+of app. What it gives to the graphics driver has to be checked, as effects are now.
+
+**Decided:**
+
+1. *Who an app is:* its publisher's signing key, its name, and its server. Grants and storage belong to these three together.
+   So a hostile server that offers a well-known signed module does not get the files the user gave it elsewhere.
+2. *Signature and hash.* The hash names the exact code, for caching and to notice changes. The signature says that it is the same
+   publisher as before, not that the publisher is honest. A new key, or an update that asks for more, stops and asks.
+3. *Starting it explicitly* is like `npx`, but with nothing granted beyond the arguments, such as `--dir ~/notes`.
+4. *From a link, or offered while running:* the shell asks, outside the app's area, saying what it is, who made it, where it comes
+   from and what it wants. A program run over SSH offers its module in the same way.
+5. *Without a question* only if it asks for nothing, and the user opened that app or host. Then no lasting storage.
+6. *Storage* is given at launch, optional, separate for each app, and the user can see and clear it.
 
 **Proposed, to be tested:**
 
-- *Form:* a WebAssembly module, with a few imports: receive and send messages, time, a timer, storage. No network, files,
-  other apps, or loading of more code.
-- *Delivery:* over the app's own connection, named by its hash and kept. So it always fits the app's version. Native code
-  only if the user installs it like any program.
-- *Turns:* it gets one message, returns within a budget, and cannot run in between. Over budget it is stopped, and if that
-  goes on, dropped: the viewer then talks to the app itself. The viewer never waits for a companion.
-- *Not visible:* no turns. The app is told, so that it sends less, and one whole tree brings the companion up to date again.
-- *Optional:* the app must work without it. A test mode that turns it off belongs in the tools, as does a limit on its size.
-- *Programming it:* cells, rules between them, debouncing and memory, as a library that apps can use too. Where a rule runs
-  is then a choice and not a rewrite.
+- Files together with a server mean that the server can read them. A question names the result and not the parts.
+- Picking a file in the shell's dialog is a grant for that file. Launch arguments are for scripts and what is started often.
+- "Network" names hosts. This computer and the local network are never included and are granted separately.
+- A module runs in turns, in a process of its own, with a budget and a memory cap. Over budget it is stopped. Hidden, it gets no
+  turns, unless that was granted.
+- An app that has a back should work without its front, and the tools should make that easy to try.
 
-**Why this is not JavaScript in a browser.** There, scripts share the page's thread, memory, identity and network, and the
-page is whatever they make of it. Here code is on the far side of a connection, and what the viewer gets is the same
-checked tree of elements that it gets from any app. What does not go away by design: opaque code, and apps that in practice
-need their companion. The last two proposals above are for that.
+**What it does not solve.** Ordinary programs in a terminal have all of the user's access. An app can draw a false password field,
+so its identity is always shown outside its area. Running strangers' code depends on the sandbox having no holes.
+
+**Open:** recovery and change of signing keys, the package format, how a program offers a module over a terminal connection.
+
+### 6.5 The Terminal First (owner, 2026-12-26)
+
+Viewport's main product is a terminal that goes further, and the framework is what it is built with. Order: a window that runs an
+ordinary shell; commands with rich results in the scrollback; local modules with grants; modules offered over SSH; links.
+
+- **Full emulation, by a library.** libghostty-vt (MIT, stable C interface since 1.0). This replaces "imitating a terminal is no
+  goal" in §9.1. Writing our own is still no goal.
+- **What arrives as ordinary output only shows.** It never types into the shell and starts no action. Terminals had holes of
+  exactly this kind, and accepting frames on stdout (Tier 1) would invite them again.
+- **Both directions.** A Viewport app also runs in an old terminal, or few would risk writing one.
+- **No shell of our own.** zsh and others work as they are. Nushell has typed data already and could be connected.
+
+The first step is built, in `terminal/`: tabs and splits, each with a program in a pseudo-terminal.
+
+- It is an ordinary Viewport app. Each program is one drawn area that takes all keys (protocol.md, flag `keys`); the tabs,
+  dividers and dialogs are the usual components. A screen reader gets the visible text as the area's description.
+- Threads read the programs' output into at most 1 MB each and wake the window. The emulation runs in the window's thread,
+  so it needs no locks. A program that prints faster than that waits.
+- Programs cannot read or write the clipboard, ask for the title, or show files as pictures. Pasting several lines asks
+  first, unless the program marks pastes.
+- `TERM` is `xterm-256color`, which every system knows, also over SSH.
+- libghostty-vt needs a newer Zig than we use, so `tools/get-terminal-library.sh` builds a pinned version of it apart.
+
+Missing: colored emoji, pictures, a scroll bar, search, links, settings, and text of an input method while it is composed.
 
 ---
 
@@ -352,7 +384,7 @@ behavior. Anything that works in one viewer works in all of them.
 
 ### 9.1 Shell
 
-*Direction since 2026-12-24.* Commands are now mostly run by agents, and people read what happened. So the first user of
+*Direction since 2026-12-24, amended by §6.5: the terminal for people comes first again.* Commands are now mostly run by agents, and people read what happened. So the first user of
 these ideas is an agent harness, not a person at a prompt, and compatibility with a harness is enough to be useful. This
 replaces the earlier plan of a nushell-like shell with a fallback for dumb terminals.
 
@@ -362,7 +394,7 @@ replaces the earlier plan of a nushell-like shell with a fallback for dumb termi
 - **No new shell language at first.** A harness runs programs and existing shells. Ordinary output still works, as text.
 - **Typed data goes directly between programs**, not through the viewer. A viewer in the middle would add a copy, make
   every pipeline depend on a window, and has nothing to add.
-- **Full-screen programs** run in an existing terminal library inside an element. Imitating a terminal is no goal.
+- **Full-screen programs** run in an existing terminal library inside an element (§6.5).
 
 Open: how a program offers typed results to a harness that does not know Viewport, what the compact text leaves out and
 how an agent asks for the rest, and how a person steps in while a command runs.

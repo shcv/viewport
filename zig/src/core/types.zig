@@ -254,8 +254,12 @@ pub const Flags = packed struct(u16) {
     /// in it is cut off at its edges and placed inside it, and something modal
     /// in it holds up nothing else.
     window: bool = false,
+    /// While it has the focus it gets every key, also Tab, Enter and those that
+    /// type something. For a terminal or an editor of the app's own. Give the
+    /// user another way out of it. See `Ui.keystroke`.
+    keys: bool = false,
     /// From a newer version.
-    rest: u9 = 0,
+    rest: u8 = 0,
 };
 
 pub const Corner = enum(u2) {

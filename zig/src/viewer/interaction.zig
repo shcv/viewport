@@ -560,6 +560,7 @@ pub const Router = struct {
         const shift = flags & Mod.shift != 0;
         const ctrl = flags & (Mod.control | Mod.meta) != 0;
         const space = eq(name, " ") or eq(name, "Space");
+        if (self.lookup(self.core.focus_node)) |own| if (own.flags().keys) return .{};
         if (phase != .release and eq(name, "Tab") and !ctrl and flags & Mod.alt == 0) {
             try self.tab(shift);
             return handled;

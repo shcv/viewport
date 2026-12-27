@@ -261,7 +261,7 @@ export interface Shape {
 }
 
 /** In the order of their bits in a message, so only add to the end. */
-export const FLAGS = ['modal', 'pass-through', 'toggle', 'multiline', 'secret', 'preserve-focus', 'window'] as const;
+export const FLAGS = ['modal', 'pass-through', 'toggle', 'multiline', 'secret', 'preserve-focus', 'window', 'keys'] as const;
 /** A number is the bit of a flag from a newer version. */
 export type Flag = (typeof FLAGS)[number] | number;
 

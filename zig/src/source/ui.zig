@@ -98,7 +98,8 @@ pub const Message = struct {
     /// 1 if more files follow. `text` is the place, or what went wrong. A
     /// place without a "/" is only a name. For "move" while the state says
     /// "trail": the points since the last one, each as three 32-bit floats, x,
-    /// y and how many milliseconds ago.
+    /// y and how many milliseconds ago. For "key", "repeat" and "release": the
+    /// text that the key types, and `a` is its character without modifiers.
     data: []const u8 = "",
 
     pub const Kind = enum { layout, down, move, up, click, cancel, focus, blur, key, repeat, release, text, paste, ime, preedit, select, replace, cut, adjust, blink, scroll, menu, gesture, inactive, action, frame, file, close };
@@ -113,6 +114,26 @@ const Entry = struct {
     /// The state that keeps this one, while it is not built itself.
     keeper: ?u64 = null,
 };
+
+/// See `Ui.keystroke`.
+pub const Keystroke = struct {
+    /// Its name, such as "a" or "ArrowUp". Empty for text from an input method
+    /// or the clipboard.
+    key: []const u8 = "",
+    /// What it types, if anything. Borrowed until the end of the event.
+    text: []const u8 = "",
+    /// The character on the key without modifiers, or zero if unknown.
+    plain: u21 = 0,
+    modifiers: u32 = 0,
+    phase: types.KeyPhase = .press,
+    pasted: bool = false,
+};
+
+/// The only character of `name`, in lower case if that is known.
+fn lower(name: []const u8) u21 {
+    const c = std.unicode.utf8Decode(name) catch return 0;
+    return if (c < 128) std.ascii.toLower(@intCast(c)) else c;
+}
 
 /// See `Ui.flaw`.
 pub const Flaw = struct { id: u32, message: []const u8 };
@@ -158,6 +179,8 @@ const Input = struct {
     result: interaction.Result = .{},
     value: []const u8 = "",
     key: ?[]const u8 = null,
+    /// For the focused element, if it takes all keys.
+    typed: ?Keystroke = null,
     /// That key, after those that began a sequence. For `shortcut`.
     pressed: []const keys.Press = &.{},
     modifiers: u32 = 0,
@@ -399,6 +422,38 @@ pub const Ui = struct {
         ui.input.key = null;
         ui.input.pressed = &.{};
         return ui.take(true);
+    }
+
+    /// A key, or text from an input method or a paste, while this element with
+    /// the flag `keys` has the focus. Ask for the shortcuts of the app first,
+    /// since this takes whatever is left. Keys also come when released.
+    pub fn keystroke(ui: *Ui, node: *const Node) ?Keystroke {
+        const t = ui.input.typed orelse return null;
+        if (ui.host.viewer.core.focus_node != node.id) return null;
+        if (t.phase != .release and t.key.len > 0 and ui.input.key == null) return null;
+        ui.input.typed = null;
+        ui.input.key = null;
+        ui.input.pressed = &.{};
+        _ = ui.take(true);
+        return t;
+    }
+
+    /// Put this text on the clipboard. Only when the user asks for it.
+    pub fn copy(ui: *Ui, text: []const u8) void {
+        ui.host.files.ask("", .{ .what = .copy }, text) catch |err| ui.fail(err);
+    }
+
+    /// Ask for the text on the clipboard. It comes as if the user pasted it: to
+    /// the field with the focus, or through `keystroke`.
+    pub fn paste(ui: *Ui) void {
+        ui.host.files.ask("", .{ .what = .paste }, "") catch |err| ui.fail(err);
+    }
+
+    /// Where text goes in an element that takes all keys, from the top left of
+    /// the window. Input methods show their choices there. Only after layout
+    /// or with the place from the last frame.
+    pub fn caret(ui: *Ui, at: types.ComputedLayout) void {
+        ui.host.caret = at;
     }
 
     /// Keys that no control used, such as "mod+shift+z", "Delete" or
@@ -1060,6 +1115,10 @@ pub const Host = struct {
     files: files.Files,
     /// The frame on screen has something that closing the window would lose.
     unsaved: bool = false,
+    /// See `Ui.caret`.
+    caret: ?types.ComputedLayout = null,
+    /// What the key of this event types.
+    typing: Keystroke = .{},
     /// The frame on screen is drawn again as it is, so do not add to what is
     /// on its surfaces.
     replayed: bool = false,
@@ -1110,6 +1169,15 @@ pub const Host = struct {
         const core = &self.viewer.core;
         const target: ?u32 = if (m.target != 0) m.target else null;
         self.between.clearRetainingCapacity();
+        self.typing = switch (kind) {
+            .key, .repeat, .release => .{
+                // A browser names a key by what it types.
+                .text = if (m.data.len == 0 and m.modifiers & (types.Modifiers.control | types.Modifiers.meta) == 0 and keys.single(m.text)) m.text else m.data,
+                .plain = if (m.a != 0) std.math.cast(u21, m.a) orelse 0 else if (keys.single(m.text)) lower(m.text) else 0,
+            },
+            else => .{},
+        };
+        if (self.typing.text.len > 0 and !std.unicode.utf8ValidateSlice(self.typing.text)) return error.InvalidUtf8;
         if (kind == .move) {
             if (m.data.len % 12 != 0) return error.InvalidPoint;
             try self.between.resize(self.allocator, m.data.len / 12);
@@ -1171,7 +1239,8 @@ pub const Host = struct {
                 },
             } },
             .blink => {
-                if (core.editor) |*ed| ed.caret_visible = m.a != 0;
+                const ed = if (core.editor) |*ed| ed else return .frame;
+                ed.caret_visible = m.a != 0;
                 return .none;
             },
             .preedit => .{ .preedit = .{ .value = m.text, .caret = if (m.a == std.math.maxInt(u32)) null else m.a } },
@@ -1452,6 +1521,14 @@ pub const Host = struct {
                     },
                     else => {},
                 };
+                const all_keys = if (core.focus_node) |id| if (f.tree.node_index.get(id)) |n| n.flags().keys and router.reachable(router.layerOf(id) orelse 0) else false else false;
+                if (all_keys) switch (e) {
+                    .input => |key| if (key.kind == .key) {
+                        in.typed = .{ .key = key.key_name orelse "", .text = self.typing.text, .plain = self.typing.plain, .modifiers = core.modifiers, .phase = key.phase orelse .press };
+                    },
+                    .text => |text| in.typed = .{ .text = text.value, .pasted = text.source == .paste },
+                    else => {},
+                };
                 if (e == .input and e.input.kind == .key and e.input.phase != .release and !in.result.handled) {
                     in.key = e.input.key_name;
                     in.pressed = pressed;
@@ -1460,7 +1537,7 @@ pub const Host = struct {
                     if (core.focus_node) |id| try around(f.arena, f, id, &path);
                     in.path = path.items;
                     const shift = core.modifiers & types.Modifiers.shift != 0;
-                    if (std.ascii.eqlIgnoreCase(in.key.?, "ContextMenu") or (shift and std.ascii.eqlIgnoreCase(in.key.?, "F10"))) {
+                    if (!all_keys and (std.ascii.eqlIgnoreCase(in.key.?, "ContextMenu") or (shift and std.ascii.eqlIgnoreCase(in.key.?, "F10")))) {
                         if (core.focus_node) |id| if (f.bounds(id)) |r| {
                             in.menu = .{ .at = .{ r.x, r.y + r.height }, .path = in.path };
                         };
@@ -1530,7 +1607,9 @@ pub const Host = struct {
     /// `Frame.drawList`. What `files.data` holds goes with the requests.
     pub fn state(self: *Host, arena: Allocator, frame: *embedded.Frame) ![]u8 {
         // Drawing a frame again says nothing new about its elements.
+        const caret = if (frame.router(0).core.focus_node) |id| if (frame.tree.node_index.get(id)) |n| if (n.flags().keys) self.caret else null else null else null;
         var now = if (self.replayed and self.said.pass == self.shown) try frame.snapshotOf(&.{}, self.said.nodes.items) else try frame.snapshot();
+        if (caret) |at| now.caret = at;
         if (now.encoded == null) {
             now.encoded = try semantics.encode(arena, now.nodes);
             self.said.pass = 0;
@@ -1590,6 +1669,7 @@ pub const Host = struct {
         self.pass += 1;
         self.due = null;
         self.unsaved = false;
+        self.caret = null;
         self.commands = .empty;
         const ui = &self.ui;
         ui.* = .{ .arena = a, .host = self, .index = .init(a), .root = undefined, .input = ui.input };

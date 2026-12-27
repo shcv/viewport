@@ -47,7 +47,7 @@ impl Waker {
     }
 }
 
-enum Message { Access(AccessEvent), File(files::Answer), Wake }
+enum Message { Access(AccessEvent), File(files::Answer), Paste(String), Wake }
 
 impl From<AccessEvent> for Message {
     fn from(e: AccessEvent) -> Self { Self::Access(e) }
@@ -259,7 +259,18 @@ impl<A: Application> Surface<A> {
             from += request.size;
             if request.id <= self.asked { continue; }
             self.asked = request.id;
-            if request.what == files::What::Close { self.closing = true; continue; }
+            match request.what {
+                files::What::Close => { self.closing = true; continue; }
+                files::What::Copy => {
+                    if let (Some(to), Ok(text)) = (self.clipboard.as_mut(), std::str::from_utf8(data)) { let _ = to.set_text(text.to_owned()); }
+                    continue;
+                }
+                files::What::Paste => {
+                    if let Some(Ok(text)) = self.clipboard.as_mut().map(|c| c.get_text()) { let _ = self.proxy.send_event(Message::Paste(text)); }
+                    continue;
+                }
+                files::What::Open | files::What::Save => {}
+            }
             let proxy = self.proxy.clone();
             // The only error is that the window has closed.
             request.run(&self.window, data.to_vec(), move |answer| { let _ = proxy.send_event(Message::File(answer)); });
@@ -377,7 +388,13 @@ impl<A: Application> Surface<A> {
             return self.edit_clipboard(&key);
         }
         let kind = if !down { "release" } else if e.repeat { "repeat" } else { "key" };
-        let handled = self.send(Event { text: name, modifiers: self.modifiers, ..Event::new(kind) })?;
+        let plain = match plain(&e) {
+            Key::Character(s) => s.chars().next().map_or(0, u32::from),
+            Key::Named(NamedKey::Space) => 32,
+            _ => 0,
+        };
+        let typed = e.text.as_deref().filter(|t| !t.chars().any(char::is_control)).unwrap_or_default();
+        let handled = self.send(Event { text: name, modifiers: self.modifiers, a: plain, data: typed.as_bytes(), ..Event::new(kind) })?;
         if !handled && down && !primary && self.state.ui.selection.is_some() && !self.state.ui.composing
             && let Some(text) = e.text.as_deref()
             && !text.is_empty() && !text.chars().any(char::is_control) {
@@ -486,6 +503,12 @@ impl<A: Application> Surface<A> {
     }
 }
 
+/// The key as if no modifier was held.
+#[cfg(not(target_os = "android"))]
+fn plain(e: &KeyEvent) -> Key { winit::platform::modifier_supplement::KeyEventExtModifierSupplement::key_without_modifiers(e) }
+#[cfg(target_os = "android")]
+fn plain(e: &KeyEvent) -> Key { e.logical_key.clone() }
+
 struct Runner<A, F> {
     options: Options,
     open: Option<F>,
@@ -580,6 +603,10 @@ where
             Message::Access(e) => e,
             Message::File(answer) => {
                 let result = s.answer(answer);
+                return self.check(event_loop, result);
+            }
+            Message::Paste(text) => {
+                let result = s.send(Event { text: &text, ..Event::new("paste") }).map(|_| ());
                 return self.check(event_loop, result);
             }
             Message::Wake => {

@@ -1039,3 +1039,73 @@ test "a stroke has the points between frames, as many as asked for" {
     }
     try t.expectError(error.InvalidPoint, host.read(.{ .kind = "move", .data = "abc" }));
 }
+
+test "an element can take all keys, and what they type" {
+    const Terminal = struct {
+        got: std.ArrayList(u8) = .empty,
+        asked: u32 = 0,
+        taking: bool = true,
+        id: u32 = 0,
+
+        fn step(app: *@This(), host: *Host, event: ui_mod.Event) !void {
+            try host.begin(.{ .width = 300, .height = 200 }, event);
+            while (try host.next()) |ui| {
+                _ = w.button(ui, "before", .{ .label = "Before" });
+                const area = ui.add("area", .canvas, .{ .width = .{ .number = 100 }, .height = .{ .number = 50 }, .interactive = .focusable });
+                area.props.flags = .{ .keys = app.taking };
+                app.id = area.id;
+                if (ui.shortcut("ctrl+shift+c")) {
+                    app.asked += 1;
+                    ui.copy("chosen");
+                }
+                if (ui.keystroke(area)) |k| try app.got.print(t.allocator, "{s}:{s}:{d}:{s}{s} ", .{ k.key, k.text, k.plain, @tagName(k.phase), if (k.pasted) ":pasted" else "" });
+                ui.caret(.{ .x = 5, .y = 6, .width = 1, .height = 12 });
+                _ = w.button(ui, "after", .{ .label = "After" });
+            }
+            _ = try host.finish();
+        }
+
+        fn expect(app: *@This(), wanted: []const u8) !void {
+            try t.expectEqualStrings(wanted, app.got.items);
+            app.got.clearRetainingCapacity();
+        }
+    };
+    var host = try Host.init(t.allocator);
+    defer host.deinit();
+    var app: Terminal = .{};
+    defer app.got.deinit(t.allocator);
+    try app.step(&host, .none);
+    // Without the focus it gets nothing.
+    try app.step(&host, try host.read(.{ .kind = "key", .text = "a", .data = "a" }));
+    try app.expect("");
+    try app.step(&host, try host.read(.{ .kind = "focus", .target = app.id }));
+    const Mod = types.Modifiers;
+    try app.step(&host, try host.read(.{ .kind = "key", .text = "Tab" }));
+    try t.expectEqual(app.id, host.viewer.core.focus_node.?);
+    try app.step(&host, try host.read(.{ .kind = "repeat", .text = "Enter" }));
+    try app.step(&host, try host.read(.{ .kind = "key", .text = "C", .a = 'c', .modifiers = Mod.control }));
+    try app.step(&host, try host.read(.{ .kind = "release", .text = "c", .a = 'c' }));
+    try app.expect("Tab::0:press Enter::0:repeat C::99:press c:c:99:release ");
+    // A browser says only the name.
+    try app.step(&host, try host.read(.{ .kind = "key", .text = "Q", .modifiers = Mod.shift }));
+    try app.step(&host, try host.read(.{ .kind = "ime", .text = "\xe8\xaa\x9e" }));
+    try app.step(&host, try host.read(.{ .kind = "paste", .text = "two\nlines" }));
+    try app.expect("Q:Q:113:press :\xe8\xaa\x9e:0:press :two\nlines:0:press:pasted ");
+    // The app's own keys come first.
+    try app.step(&host, try host.read(.{ .kind = "key", .text = "C", .a = 'c', .modifiers = Mod.control | Mod.shift }));
+    try app.expect("");
+    try t.expectEqual(1, app.asked);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const state = try host.state(arena.allocator(), &host.frame.?);
+    try t.expect(std.mem.indexOf(u8, state, "\"what\":\"copy\"") != null);
+    try t.expect(std.mem.indexOf(u8, state, "\"caret\":{\"x\":5") != null);
+    try t.expectEqualStrings("chosen", host.files.data.items);
+    try t.expectEqual(0, host.files.waiting.items.len);
+    // Without the flag, Tab goes on as usual.
+    app.taking = false;
+    try app.step(&host, .none);
+    try app.step(&host, try host.read(.{ .kind = "key", .text = "Tab" }));
+    try app.expect("");
+    try t.expect(host.viewer.core.focus_node.? != app.id);
+}

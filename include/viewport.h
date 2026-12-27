@@ -123,7 +123,8 @@ enum VpFlags {
     VP_SECRET = 1u << 20,   /* VP_FIELD: a password, shown as dots */
     VP_BASELINE = 1u << 21, /* VP_ROW: align the children's first lines of text */
     VP_MODAL = 1u << 22,    /* With a layer: nothing below it takes input. */
-    VP_PASS_THROUGH = 1u << 23 /* The pointer goes through it, as with a tooltip. */
+    VP_PASS_THROUGH = 1u << 23, /* The pointer goes through it, as with a tooltip. */
+    VP_ALL_KEYS = 1u << 24 /* While it has the focus it gets every key. See vp_keystroke. */
 };
 /* Collection roles are independent of presentation. A VP_ROW container
  * can be a VP_ROLE_ROW and a VP_TEXT or VP_BUTTON can be its header.
@@ -474,6 +475,23 @@ int32_t vp_theme_color(VpUi *ui, const char *name, const char *light, const char
  * or the number of the line that is wrong, and then changes nothing. */
 int32_t vp_set_keys(VpUi *ui, const char *text);
 void vp_focus(VpUi *ui, uint32_t id);
+/* A key, or text from an input method or a paste, while an element with
+ * VP_ALL_KEYS has the focus. Ask vp_shortcut first, as this takes whatever is
+ * left. Give the user another way out of the element. */
+typedef struct VpKeystroke {
+    VpBytes key;  /* Such as "a" or "ArrowUp". Empty for text without a key. */
+    VpBytes text; /* What it types, if anything. Until the end of the event. */
+    uint32_t plain; /* The key's character without modifiers, or zero. */
+    uint32_t modifiers;
+    uint32_t released, repeated, pasted;
+} VpKeystroke;
+int32_t vp_keystroke(VpUi *ui, uint32_t id, VpKeystroke *out);
+/* Where text goes in such an element, from the top left of the window. */
+void vp_caret(VpUi *ui, VpRect at);
+/* Put text on the clipboard, or ask for what is there. That arrives as if the
+ * user pasted it. */
+void vp_copy(VpUi *ui, const char *text, size_t size);
+void vp_paste(VpUi *ui);
 /* Moving the pointer runs the app only for what the last frame asked here.
  * Otherwise vp_next returns 0 right away and the last frame is drawn again.
  * Colors for VP_LOOK_HOVER and effects need no question.

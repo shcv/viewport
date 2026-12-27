@@ -342,6 +342,7 @@ const App = struct {
             .multiline = n.flags & c.VP_MULTILINE != 0,
             .secret = n.flags & c.VP_SECRET != 0,
             .preserve_focus = n.flags & c.VP_KEEP_FOCUS != 0,
+            .keys = n.flags & c.VP_ALL_KEYS != 0,
         };
         if (n.flags & c.VP_KEEP_FOCUS != 0) p.tab_index = -1;
         if (n.flags & c.VP_ACTIVATABLE != 0) {
@@ -993,6 +994,35 @@ fn readKeys(a: std.mem.Allocator, text: []const u8, line: *usize) ![]const []con
 export fn vp_focus(app: *App, id: u32) void {
     const ui, const node = nodeOf(app, id) orelse return;
     ui.focus(node);
+}
+
+export fn vp_keystroke(app: *App, id: u32, out: *c.VpKeystroke) i32 {
+    const ui, const node = nodeOf(app, id) orelse return 0;
+    const typed = ui.keystroke(node) orelse return 0;
+    out.* = .{
+        .key = bytes(typed.key),
+        .text = bytes(typed.text),
+        .plain = typed.plain,
+        .modifiers = typed.modifiers,
+        .released = @intFromBool(typed.phase == .release),
+        .repeated = @intFromBool(typed.phase == .repeat),
+        .pasted = @intFromBool(typed.pasted),
+    };
+    return 1;
+}
+
+export fn vp_caret(app: *App, at: c.VpRect) void {
+    app.host.caret = .{ .x = at.x, .y = at.y, .width = at.width, .height = at.height };
+}
+
+export fn vp_copy(app: *App, text: [*c]const u8, size: usize) void {
+    const ui = build(app) orelse return;
+    if (text != null) ui.copy(text[0..size]);
+}
+
+export fn vp_paste(app: *App) void {
+    const ui = build(app) orelse return;
+    ui.paste();
 }
 
 export fn vp_hovered(app: *App, id: u32) i32 {

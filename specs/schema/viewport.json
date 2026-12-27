@@ -159,7 +159,7 @@
       {"id": 12, "name": "scrollTop", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
       {"id": 13, "name": "scrollLeft", "kind": {"type": "fixed", "width": 4}, "bind_type": 10, "optional": true},
       {"id": 14, "name": "runs", "kind": {"type": "list", "length_encoding": "varint", "element": {"type": "message", "message": "Run", "size_prefix": 4}}, "element_packing": "varint", "optional": true},
-      {"id": 15, "name": "flags", "kind": {"type": "fixed", "width": 2}, "bind_type": 3, "optional": true, "doc": "Bits, from the lowest: modal, pass-through, toggle, multiline, secret, preserve-focus, window."},
+      {"id": 15, "name": "flags", "kind": {"type": "fixed", "width": 2}, "bind_type": 3, "optional": true, "doc": "Bits, from the lowest: modal, pass-through, toggle, multiline, secret, preserve-focus, window, keys."},
       {"id": 16, "name": "placeholder", "kind": {"type": "bytes", "length_encoding": "varint"}, "bind_type": 12, "optional": true},
       {"id": 17, "name": "layer", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true, "doc": "Over everything in lower ones. Counts within the layer it is declared in."},
       {"id": 18, "name": "inputMode", "kind": {"type": "fixed", "width": 1}, "bind_type": 2, "optional": true},

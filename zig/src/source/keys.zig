@@ -226,6 +226,11 @@ pub fn label(arena: Allocator, keys: []const u8, main: Main) ![]const u8 {
     return out.items;
 }
 
+/// Whether the name of a key is one character, and so what it types.
+pub fn single(name: []const u8) bool {
+    return name.len > 0 and name.len == (std.unicode.utf8ByteSequenceLength(name[0]) catch return false);
+}
+
 test "keys as written, pressed and shown" {
     const t = std.testing;
     const M = Modifiers;

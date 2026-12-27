@@ -702,20 +702,17 @@ are now about half of the first line, and sending screen readers only the elemen
 Rejected: comparing each element with the one before to see what to draw again. What an element draws depends on much more
 than itself (states, colors, clips, transitions), and a dependency left out shows old content.
 
-### Open: numbers that follow a cell (raised 2026-12-26)
+### Numbers that follow a cell (owner, 2026-12-26; not built)
 
-A bar could follow a slider, or a header fade with scrolling, without a round trip to the app. The cells for this exist:
-a slot can hold an expression over other slots, without loops, time or side effects, and cycles are refused when it is
-defined (protocol.md §3.3). Subscriptions already have a rate, a debounce and a joining policy (§6.0). Missing are:
+A bar could follow a slider, or a header fade with scrolling, without a round trip to the app. The viewer gets only the
+simplest form: a number of an element, such as its offset or opacity, follows one input directly, from one range to another
+and at most debounced. Curves, buckets, conditions and combinations of inputs belong to the app, or to its module near the
+user (architecture.md §6.4), where our library can offer cells that depend on each other.
 
-1. *Numbers.* Only colors can name a slot. Width, height, offset, opacity and an effect's values cannot.
-2. *Inputs as numbers.* The pointer and scroll cells hold objects, which an expression cannot read.
-3. *Values of controls.* A slider's value is not in a cell.
+*Why:* every system that began with small mappings grew them into a formula language. That is scripting in the viewer by
+another name, and there is already a place for real code.
 
-Proposed limits, so that this does not become scripting in the viewer: cells still set only values and never what
-elements there are; the vocabulary stays closed; no cell remembers anything. A debounce needs a memory and a clock, so it
-belongs to a subscription, not to an expression. Changing a size this way needs layout, while offset, opacity and effect
-values do not, so start with those and one bar.
+*Rejected:* expressions over numbers in slots, and curves with buckets as data.
 
 It gains the most for remote apps. An app in the same process already answers within the frame.
 

@@ -622,6 +622,7 @@ the app, and no by default. A patch gives all of them again.
 | 4 | `secret` | A password (§4.2a) |
 | 5 | `preserve-focus` | Pressing it leaves the active input and its selection in place |
 | 6 | `window` | A window of its own, for another app in this one. Needs a layer (below) |
+| 7 | `keys` | While it has the focus, the app gets every key, also Tab and Enter. For a terminal or an editor of the app's own, which gives the user another way out |
 
 **`window`** (adopted 2026-12-26) keeps what an app opens inside the part that it has:
 

@@ -9,7 +9,7 @@ pub struct Kind { name: String, extensions: Vec<String> }
 
 #[derive(Deserialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-pub enum What { Open, Save, Close }
+pub enum What { Open, Save, Close, Copy, Paste }
 
 #[derive(Deserialize)]
 pub struct Request {

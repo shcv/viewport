@@ -50,7 +50,9 @@ pub const Answer = union(enum) {
 /// What the host is to do. It answers with `Message` "file" and this ID.
 pub const Request = struct {
     id: u32 = 0,
-    what: enum { open, save, close },
+    /// `copy` puts its data on the clipboard, as text. `paste` answers with
+    /// `Message` "paste", if there is text.
+    what: enum { open, save, close, copy, paste },
     title: []const u8 = "",
     kinds: []const Kind = &.{},
     many: bool = false,
@@ -110,7 +112,7 @@ pub const Files = struct {
         r.kinds = kinds;
         try self.data.appendSlice(a, data);
         try self.requests.append(a, r);
-        if (r.what != .close) {
+        if (r.what == .open or r.what == .save) {
             const known = try allocator.dupe(u8, name);
             errdefer allocator.free(known);
             try self.waiting.append(allocator, .{ .id = r.id, .name = known });
