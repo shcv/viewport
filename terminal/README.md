@@ -59,52 +59,79 @@ keybind = ctrl+shift+w=unbind
   system's.
 - All names are in `config.zig`, and all commands for `keybind` in `actions.zig`.
 
-## Apps
+## Showing things
 
-`vp run` runs an app that is a WebAssembly module, from a file or an https address. The app can do nothing by itself but show its page. For
-files, a camera or the network it has to ask, and you choose what it gets: the real thing, something else, or nothing.
+`vp THING` shows a file or runs an app, and `vp` alone is a terminal:
 
 ```bash
-vp info app.wasm                 # what it says about itself, who signed it, and what it wants
-vp run app.wasm                  # asks, with the most careful choices filled in
-vp run --dir ~/notes app.wasm    # it may read this folder; with ~/notes,write also change it
-vp run --camera cat.png --yes app.wasm
+vp photo.jpg                     # among the lines; with --full in place of them
+vp manual.pdf --page 12          # what comes after the thing is for its app
+docker ps --format json | vp     # what another program prints
+vp notes.wasm                    # an app that is a WebAssembly module
+vp https://apps.example/notes.wasm
+vp terminal htop                 # a terminal with this program in it
+```
+
+- What a file is decides which app shows it. Pictures, PDF and tables come with it. Even `cat photo.png` shows the picture.
+- Those apps get the one file and nothing else, and run locked in.
+- Outside of this terminal, data and text are printed, and the rest opens a window.
+- `~/.config/viewport/vp.conf` has names for apps and which one shows what:
+
+```
+app = notes ~/apps/notes.wasm
+open = image/* picture
+```
+
+- A module in `~/.local/share/viewport/modules` needs no setting. Its name is that of the file, and it says itself what it shows.
+- On a server, `vp-small` does the same, one file without dependencies: `terminal/build.sh --small`. Only the file is sent, and your side
+  decides what shows it.
+
+## Apps
+
+An app can do nothing by itself but show its page. For files, a camera or the network it has to ask, and you choose what it gets: the
+real thing, something else, or nothing.
+
+```bash
+vp --info app.wasm               # what it says about itself, who signed it, and what it wants
+vp app.wasm                      # asks, with the most careful choices filled in
+vp --dir ~/notes app.wasm        # it may read this folder; with ~/notes,write also change it
+vp --camera cat.png --yes app.wasm
 ```
 
 - For a camera it can get a color, a picture, a video, a real camera, or what a command writes. It cannot tell which.
 - *Permissions* in the bar above the app changes that at any time.
 - It only runs on Linux so far, and needs `vp-module` beside `vp`, ffmpeg for pictures and cameras, and curl for the network.
 - If your choices together let it send your files to someone, it says so beside *Run*.
-- `examples/journal` is such an app, and `specs/modules.md` says how it all works. `vp pack` and `vp sign` make the file.
+- `examples/journal` is such an app, and `specs/modules.md` says how it all works. `vp --pack` and `vp --sign` make the file.
 
 Programs can offer an app too, also over SSH. It runs here, beside you, and talks to the program there:
 
 ```bash
-ssh -t server viewport-monitor               # examples/monitor, one file that has both parts
-ssh -t server vp-offer app.wasm -- ./server  # any app and command; terminal/build.sh --offer makes vp-offer
+ssh -t server viewport-monitor                       # examples/monitor, one file that has both parts
+ssh -t server vp-small --program ./server app.wasm   # any app and command
 ```
 
 ## Tables and trees
 
-`vp show` shows JSON, CSV or an Isoform snapshot as a table to sort and filter, or as a tree to open, among the other lines:
+JSON, CSV and Isoform snapshots are shown as a table to sort and filter, or as a tree to open, and diffs with line numbers:
 
 ```bash
-docker ps --format json | vp show
-vp show disks.csv --size used --bar percent --sort -used
-git diff | vp show
-tail -f log.jsonl | vp show --live
-vp show --every 2 docker ps --format json
+vp disks.csv --size used --bar percent --sort -used
+docker ps --format json | vp table --sort Names
+git diff | vp
+tail -f log.jsonl | vp --live
+vp --every 2 docker ps --format json
 ```
 
 - In another terminal, in tmux and into a file or pipe it writes plain text in columns, so it can stay in scripts.
 - The right button copies a row, as text or JSON, or all rows. Escape goes back to the shell, and so does typing.
-- To see all diffs of git this way: `git config --global pager.diff 'vp show'`, and `pager.show` too. In other terminals they
+- To see all diffs of git this way: `git config --global pager.diff vp`, and `pager.show` too. In other terminals they
   stay plain text, all at once.
 - `--live` shows rows as they come, and `--every` runs a command again and again. End both with Ctrl+C. What they showed stays.
-- `--brief` is for agents and others who pay for every word: 20 rows and a summary.
+- `vp table --brief` is for agents and others who pay for every word: 20 rows and a summary.
 - Times are in your time zone. In files and pipes they are in UTC.
-- Over SSH it needs `vp-show` on the other computer, one file without dependencies: `terminal/build.sh --show`.
 - At most 4 MB are sent. Of more, the first rows are shown, after sorting, and it says how many there are.
+- `vp table --help` has all options.
 - Other programs can do the same. `specs/architecture.md` §6.6 has the format, and `examples/report` its own layout.
 
 ## Shells

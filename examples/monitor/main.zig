@@ -12,7 +12,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     var out_buffer: [512]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
-    const ch = (try vp.offer.offer(gpa, @embedFile("front"))) orelse {
+    const ch = (try vp.offer.offer(gpa, @embedFile("front"), &.{})) orelse {
         const r = try read(init.arena.allocator(), init.io);
         try out.interface.print("{s}: {d:.2} of {d} processors, {d:.1} of {d:.1} GB\n", .{ r.host, r.load, r.cores, r.used, r.memory });
         return out.interface.flush();

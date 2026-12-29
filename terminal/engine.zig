@@ -5,6 +5,7 @@ const std = @import("std");
 const c = std.c;
 const child = @import("child.zig");
 const Mutex = @import("guests.zig").Mutex;
+const Poke = @import("poke.zig").Poke;
 const gpa = std.heap.c_allocator;
 
 pub const Kind = enum(u8) { view = 0, ask = 1, end = 2, log = 3, idle = 4, module = 5, _ };
@@ -17,8 +18,8 @@ const HEAD = 9;
 
 pub const Engine = struct {
     process: child.Child,
-    /// Gets a byte when there is something to `take`.
-    poke: c.fd_t,
+    /// When there is something to `take`.
+    poke: Poke,
     threads: [2]std.Thread,
     mutex: Mutex = .{},
     changed: c.pthread_cond_t = c.PTHREAD_COND_INITIALIZER,
@@ -29,7 +30,7 @@ pub const Engine = struct {
     quit: bool = false,
 
     /// `program` is the path of `vp-module`.
-    pub fn start(program: []const u8, module: []const u8, poke: c.fd_t) !*Engine {
+    pub fn start(program: []const u8, module: []const u8, poke: Poke) !*Engine {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         e.* = .{ .process = try .start(gpa, &.{"vp-module"}, .{ .bare = true, .file = program }), .poke = poke, .threads = undefined };
@@ -107,7 +108,7 @@ pub const Engine = struct {
             };
             e.in_size += m.data.len;
             e.ended = e.ended or last;
-            _ = c.write(e.poke, "x", 1);
+            if (!e.quit) e.poke.hit();
             _ = c.pthread_cond_broadcast(&e.changed);
             if (last or e.quit) return;
         }

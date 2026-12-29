@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the module. `vp pack` says in the file what it is and what it wants, so
+# Build the module. `vp --pack` says in the file what it is and what it wants, so
 # build the terminal first (terminal/build.sh). With --plain it is left without.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -12,5 +12,5 @@ out=target/modules/journal.wasm
 [ "${1:-}" != --plain ] || exit 0
 vp=${VP:-target/debug/vp}
 [ -x "$vp" ] || vp=target/release/vp
-${LOADER:-} "$vp" pack target/modules/journal.wasm --about examples/journal/app.json
+${LOADER:-} "$vp" --pack target/modules/journal.wasm --about examples/journal/app.json
 echo target/modules/journal.wasm

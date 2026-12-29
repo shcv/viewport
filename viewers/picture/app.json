@@ -1,0 +1,8 @@
+{
+  "name": "Picture",
+  "version": "1.0",
+  "publisher": "Viewport",
+  "about": "Shows PNG, JPEG, GIF, WebP and BMP",
+  "opens": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"],
+  "wants": [{ "name": "file", "interface": "content", "why": "The picture" }]
+}

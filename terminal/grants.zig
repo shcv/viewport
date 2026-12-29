@@ -5,7 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const package = @import("package.zig");
 
-pub const Interface = enum { files, camera, net, program };
+pub const Interface = enum { files, camera, net, program, content };
 
 pub const Provider = union(enum) {
     none,
@@ -34,12 +34,17 @@ pub const Provider = union(enum) {
     replies: []const u8,
     /// Program: the one that offered the app.
     offered,
+    /// Content: the file that the user named after the app, or that something
+    /// has the app show.
+    given,
 
     pub fn fits(p: Provider, of: Interface) bool {
         return switch (p) {
             .none => true,
             .own, .temporary, .folder => of == .files,
-            .color, .file, .device => of == .camera,
+            .color, .device => of == .camera,
+            .file => of == .camera or of == .content,
+            .given => of == .content,
             .command => of == .camera or of == .program,
             .server, .hosts, .internet, .replies => of == .net,
             .offered => of == .program,
@@ -51,6 +56,7 @@ pub const Provider = union(enum) {
         return switch (p) {
             .folder => |f| try std.fmt.allocPrint(a, "everything in {s}", .{f.path}),
             .device => "what the camera sees",
+            .given => "the file that it shows",
             else => null,
         };
     }
@@ -69,7 +75,7 @@ pub const Provider = union(enum) {
     pub fn eql(p: Provider, q: Provider) bool {
         if (std.meta.activeTag(p) != q) return false;
         return switch (p) {
-            inline .none, .own, .temporary, .server, .internet, .offered => true,
+            inline .none, .own, .temporary, .server, .internet, .offered, .given => true,
             .color => |c| std.mem.eql(u8, &c, &q.color),
             .folder => |f| f.write == q.folder.write and std.mem.eql(u8, f.path, q.folder.path),
             inline .file, .device, .command, .hosts, .replies => |s, tag| std.mem.eql(u8, s, @field(q, @tagName(tag))),
@@ -102,7 +108,8 @@ pub const Provider = union(enum) {
             .temporary => "an empty folder, deleted afterwards",
             .folder => |f| std.fmt.allocPrint(a, "{s}, {s}", .{ f.path, if (f.write) "to read and change" else "only to read" }),
             .color => |c| std.fmt.allocPrint(a, "the color #{x:0>2}{x:0>2}{x:0>2}", .{ c[0], c[1], c[2] }),
-            .file => |f| std.fmt.allocPrint(a, "{s} instead of a camera", .{f}),
+            .file => |f| std.fmt.allocPrint(a, "the file {s}", .{f}),
+            .given => "the file that you name after it",
             .device => |d| std.fmt.allocPrint(a, "the camera {s}", .{d}),
             .command => |s| std.fmt.allocPrint(a, "what the command \"{s}\" writes", .{s}),
             .server => if (from.len > 0) std.fmt.allocPrint(a, "only {s}, where it is from", .{from}) else "nothing, since it is from no server",
@@ -149,6 +156,7 @@ pub fn read(a: Allocator, of: Interface, text: []const u8) !Provider {
         .camera => if (text[0] == '#') .{ .color = try color(text) } else if (std.mem.startsWith(u8, text, "/dev/")) .{ .device = try a.dupe(u8, text) } else .{ .file = try absolute(a, text) },
         .net => .{ .hosts = try hosts(a, text) },
         .program => .{ .command = try a.dupe(u8, text) },
+        .content => .{ .file = try absolute(a, text) },
     };
 }
 
@@ -183,13 +191,15 @@ pub fn absolute(a: Allocator, path: []const u8) ![]const u8 {
 
 /// The least that still lets the app do something, and that can be given with
 /// one press: nothing of the user's.
-pub fn usual(of: ?Interface, from: []const u8, offered: bool) Provider {
+pub fn usual(of: ?Interface, from: []const u8, offered: bool, given: bool) Provider {
     return switch (of orelse return .none) {
         .files => .own,
         .camera => .none,
         .net => if (from.len > 0) .server else .none,
         // The user ran it, and saw it offer this.
         .program => if (offered) .offered else .none,
+        // The same: that is what it was started for.
+        .content => if (given) .given else .none,
     };
 }
 
@@ -246,6 +256,6 @@ test "ways to say what an app gets" {
     try t.expectError(error.BadColor, read(a, .camera, "#fff"));
     try t.expectError(error.BadHost, read(a, .net, "a b/../c"));
     try t.expectError(error.Unclear, read(a, .files, "own:x"));
-    try t.expect(usual(.camera, "a.example", true) == .none);
-    try t.expect(usual(.net, "", true) == .none and usual(.program, "a.example", false) == .none);
+    try t.expect(usual(.camera, "a.example", true, true) == .none);
+    try t.expect(usual(.net, "", true, true) == .none and usual(.program, "a.example", false, false) == .none);
 }

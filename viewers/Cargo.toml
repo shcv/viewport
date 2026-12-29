@@ -1,0 +1,12 @@
+# Apps that show one kind of file each, as modules. They are a workspace of
+# their own, so that nothing of them is part of Viewport itself.
+[workspace]
+members = ["picture", "pdf"]
+resolver = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

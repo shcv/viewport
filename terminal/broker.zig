@@ -11,6 +11,8 @@ const folder = @import("folder.zig");
 const Folder = folder.Folder;
 const Camera = @import("camera.zig").Camera;
 const Talk = @import("talk.zig").Talk;
+const Content = @import("content.zig").Content;
+const Poke = @import("poke.zig").Poke;
 const Mutex = @import("guests.zig").Mutex;
 const Provider = grants.Provider;
 const gpa = std.heap.c_allocator;
@@ -19,32 +21,42 @@ const gpa = std.heap.c_allocator;
 const MANY = 64;
 /// A camera that nobody asks for pictures is switched off.
 const IDLE = 1500;
+/// Of a file, at once.
+const MOST_READ = 16 << 20;
 
 pub const Broker = struct {
     workers: []*Worker,
     /// A module's requests are answered with these. Called from any thread.
     ctx: *anyopaque,
     answer: *const fn (ctx: *anyopaque, id: u32, data: []const u8) void,
-    /// Gets a byte when a camera goes on or off.
-    poke: c.fd_t,
-    /// Where the app came from, and the folder that is its own.
-    from: []const u8,
-    own: []const u8,
-    /// To the program that offered it. The first want of that kind has it, and
-    /// it outlives this.
-    offered: ?*Talk,
+    /// When a camera goes on or off, or something is refused.
+    poke: Poke,
+    set_up: Setup,
 
-    /// All of `wants`, `from` and `own` have to last.
-    pub fn create(wants: []const package.Want, from: []const u8, own: []const u8, offered: ?*Talk, poke: c.fd_t, ctx: *anyopaque, answer: *const fn (*anyopaque, u32, []const u8) void) !*Broker {
+    /// All of it outlives the broker.
+    pub const Setup = struct {
+        wants: []const package.Want,
+        /// Where the app came from, and the folder that is its own.
+        from: []const u8 = "",
+        own: []const u8 = "",
+        /// What the user wrote after its name.
+        args: []const []const u8 = &.{},
+        /// The file that it is to show.
+        content: ?*const Content = null,
+        /// To the program that offered it. The first want of that kind has it.
+        offered: ?*Talk = null,
+    };
+
+    pub fn create(s: Setup, poke: Poke, ctx: *anyopaque, answer: *const fn (*anyopaque, u32, []const u8) void) !*Broker {
         const b = try gpa.create(Broker);
         errdefer gpa.destroy(b);
-        b.* = .{ .workers = try gpa.alloc(*Worker, wants.len), .ctx = ctx, .answer = answer, .poke = poke, .from = from, .own = own, .offered = offered };
+        b.* = .{ .workers = try gpa.alloc(*Worker, s.wants.len), .ctx = ctx, .answer = answer, .poke = poke, .set_up = s };
         var made: usize = 0;
         errdefer {
             for (b.workers[0..made]) |w| w.stop();
             gpa.free(b.workers);
         }
-        for (b.workers, wants) |*to, *want| {
+        for (b.workers, s.wants) |*to, *want| {
             to.* = try Worker.start(b, want);
             made += 1;
         }
@@ -96,6 +108,12 @@ pub const Broker = struct {
         const a = arena.allocator();
         const Head = struct { want: []const u8, op: []const u8, with: std.json.Value = .null };
         const head = std.json.parseFromSliceLeaky(Head, a, bytes[4..][0..len], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.BadRequest;
+        // What it was started with is no secret from it.
+        if (head.want.len == 0 and std.mem.eql(u8, head.op, "args")) {
+            b.say(id, .{ .args = b.set_up.args }, "");
+            arena.deinit();
+            return;
+        }
         const request: Request = .{ .id = id, .op = head.op, .with = head.with, .data = try a.dupe(u8, bytes[4 + len ..]), .arena = arena };
         const why = for (b.workers) |w| {
             if (!std.mem.eql(u8, w.want.name, head.want)) continue;
@@ -189,7 +207,7 @@ const Worker = struct {
     }
 
     fn shine(w: *Worker, on: bool) void {
-        if (w.live.swap(on, .acq_rel) != on) _ = c.write(w.broker.poke, "x", 1);
+        if (w.live.swap(on, .acq_rel) != on) w.broker.poke.hit();
     }
 
     fn run(w: *Worker) void {
@@ -247,6 +265,7 @@ const Worker = struct {
                 },
                 .camera => w.onCamera(&camera, given, r),
                 .net => w.onNet(given, r),
+                .content => w.onContent(given, r),
                 .program => unreachable,
             };
             result catch |err| {
@@ -270,7 +289,7 @@ const Worker = struct {
         const first = !w.refused;
         w.refused = true;
         w.mutex.unlock();
-        if (first) _ = c.write(w.broker.poke, "x", 1);
+        if (first) w.broker.poke.hit();
     }
 
     /// For a program: it speaks when it likes, so this also waits for it. A
@@ -287,7 +306,7 @@ const Worker = struct {
         defer if (command) |*k| k.close();
         var hearing: ?u32 = null;
         while (true) {
-            const talk: ?*Talk = if (command) |*k| k else if (given == .offered and mine) w.broker.offered else null;
+            const talk: ?*Talk = if (command) |*k| k else if (given == .offered and mine) w.broker.set_up.offered else null;
             var fds: [3]c.pollfd = undefined;
             fds[0] = .{ .fd = w.pipe[0], .events = c.POLL.IN, .revents = 0 };
             fds[1..].* = if (talk) |k| k.polls() else @splat(.{ .fd = -1, .events = 0, .revents = 0 });
@@ -346,9 +365,9 @@ const Worker = struct {
         switch (p) {
             .folder => |f| return .open(f.path, f.write),
             .own => {
-                try makeAll(w.broker.own);
+                try makeAll(w.broker.set_up.own);
                 // One for each want, so that they do not meet.
-                const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ w.broker.own, w.want.name });
+                const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ w.broker.set_up.own, w.want.name });
                 defer gpa.free(path);
                 try makeAll(path);
                 var f: Folder = try .open(path, true);
@@ -392,6 +411,26 @@ const Worker = struct {
         }
     }
 
+    fn onContent(w: *Worker, p: Provider, r: *Request) !void {
+        const a = r.arena.allocator();
+        var other: ?Content = null;
+        defer if (other) |*o| o.close();
+        const k: *const Content = switch (p) {
+            .given => w.broker.set_up.content orelse return error.Denied,
+            .file => |path| k: {
+                const name = try a.dupeZ(u8, path);
+                other = try .file(name, "");
+                other.?.kind = @import("kinds.zig").of(name, try other.?.read(a, 0, 64 << 10));
+                break :k &other.?;
+            },
+            else => return error.Denied,
+        };
+        if (std.mem.eql(u8, r.op, "about")) return w.broker.say(r.id, .{ .name = k.name, .type = k.kind, .size = k.size }, "");
+        if (!std.mem.eql(u8, r.op, "read")) return error.BadRequest;
+        const o = try r.as(struct { at: u64 = 0, length: u64 = MOST_READ });
+        w.broker.say(r.id, Done{}, try k.read(a, o.at, @min(o.length, MOST_READ)));
+    }
+
     fn onCamera(w: *Worker, k: *Camera, p: Provider, r: *Request) !void {
         if (!std.mem.eql(u8, r.op, "frame")) return error.BadRequest;
         const o = try r.as(struct { width: u32 = 640, height: u32 = 480 });
@@ -404,7 +443,7 @@ const Worker = struct {
     fn onNet(w: *Worker, p: Provider, r: *Request) !void {
         if (!std.mem.eql(u8, r.op, "fetch")) return error.BadRequest;
         const o = try r.as(net.Request);
-        const answer = try net.fetch(r.arena.allocator(), p, w.broker.from, o, r.data, w.pipe[0]);
+        const answer = try net.fetch(r.arena.allocator(), p, w.broker.set_up.from, o, r.data, w.pipe[0]);
         w.broker.say(r.id, .{ .status = answer.status, .type = answer.type, .location = answer.location }, answer.data);
     }
 };
@@ -498,7 +537,7 @@ test "an app talks to a program" {
     };
     var l: Listener = .{};
     const wants = [_]package.Want{.{ .name = "shop", .interface = "program" }};
-    const b: *Broker = try .create(&wants, "", "/none", null, poke[1], &l, Listener.hear);
+    const b: *Broker = try .create(.{ .wants = &wants }, .{ .pipe = poke[1] }, &l, Listener.hear);
     defer b.destroy();
     try question(b, 1, "{\"want\":\"shop\",\"op\":\"hear\"}", "");
     try t.expectEqualStrings("{\"error\":\"denied\"}", try l.wait(1));
@@ -536,7 +575,7 @@ test "the user changes what is behind a name while the app runs" {
     };
     var l: Listener = .{};
     const wants = [_]package.Want{ .{ .name = "notes", .interface = "files" }, .{ .name = "me", .interface = "camera" }, .{ .name = "odd", .interface = "teleport" } };
-    const b: *Broker = try .create(&wants, "", own, null, poke[1], &l, Listener.hear);
+    const b: *Broker = try .create(.{ .wants = &wants, .own = own }, .{ .pipe = poke[1] }, &l, Listener.hear);
     defer b.destroy();
     try question(b, 1, "{\"want\":\"notes\",\"op\":\"list\"}", "");
     try t.expectEqualStrings("{\"error\":\"denied\"}", try l.wait(1));

@@ -9,7 +9,8 @@ const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
 
 /// The largest payload taken from the other side.
-pub const MAX_PAYLOAD = 8 << 20;
+/// A picture of 4000 by 4000 fits, and modules have the same limit.
+pub const MAX_PAYLOAD = 64 << 20;
 
 pub const Error = error{ BadFrame, BadVersion, TooLarge, Truncated, Disconnected, System, OutOfMemory };
 

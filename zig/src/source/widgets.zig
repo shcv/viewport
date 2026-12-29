@@ -1099,6 +1099,12 @@ pub const Rows = struct {
         return node;
     }
 
+    /// Scroll no further than it takes to have this row in sight.
+    pub fn reveal(self: Rows, index: usize) void {
+        self.state.window.reveal(@intCast(index));
+        self.ui.refresh();
+    }
+
     /// Close the list and handle scrolling. The wheel, touch, Page Up and
     /// Page Down move it, and it follows the keyboard focus.
     pub fn close(self: Rows) void {

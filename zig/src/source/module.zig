@@ -62,6 +62,57 @@ pub const Context = struct {
     }
 };
 
+/// Gets a whole file from a want with the interface "content", piece by piece.
+pub const File = struct {
+    ctx: *Context,
+    want: []const u8,
+    /// Of the question that is not answered yet.
+    id: u32,
+    /// Known once `state` is no longer `asked`.
+    name: []const u8 = "",
+    kind: []const u8 = "",
+    size: u64 = 0,
+    bytes: std.ArrayList(u8) = .empty,
+    state: enum { asked, reading, done, failed } = .asked,
+
+    /// More does not fit into a module.
+    pub const MOST = 200 << 20;
+
+    pub fn open(ctx: *Context, want: []const u8) !File {
+        return .{ .ctx = ctx, .want = want, .id = try ctx.ask(want, "about", .{}, "") };
+    }
+
+    /// Give it every reply. Whether it was for this one.
+    pub fn answered(f: *File, r: Reply) bool {
+        if (r.id != f.id) return false;
+        f.go(r) catch {
+            f.state = .failed;
+        };
+        return true;
+    }
+
+    fn go(f: *File, r: Reply) !void {
+        const gpa = f.ctx.gpa;
+        if (r.failed != null) return error.Refused;
+        if (f.state == .asked) {
+            const got = try r.as(gpa, struct { name: []const u8, type: []const u8, size: u64 });
+            f.name = try gpa.dupe(u8, got.name);
+            f.kind = try gpa.dupe(u8, got.type);
+            f.size = got.size;
+            if (f.size > MOST) return error.TooLarge;
+            try f.bytes.ensureTotalCapacityPrecise(gpa, @intCast(f.size));
+            f.state = .reading;
+        } else {
+            try f.bytes.appendSlice(gpa, r.data);
+            if (r.data.len == 0 or f.bytes.items.len >= f.size) {
+                f.state = .done;
+                return;
+            }
+        }
+        f.id = try f.ctx.ask(f.want, "read", .{ .at = f.bytes.items.len, .length = 4 << 20 }, "");
+    }
+};
+
 pub const Reply = struct {
     id: u32,
     /// Why there is none, in a word: "denied", "missing", "full", ...

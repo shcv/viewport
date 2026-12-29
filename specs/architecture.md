@@ -407,7 +407,8 @@ an app, with grants (steps three and four of §6.5).
 an address that only this screen knows. So the terminal library keeps track of them when the window changes size, what
 the program clears or overwrites stops being part of a result, and a program cannot claim lines of another result.
 
-- Text that comes with data loses its control characters before it is shown as text, copied or written by `vp show`.
+- Text that comes with data loses its control characters before it is shown as text, copied or written by `vp table`.
+- `type` can also be a media type such as `image/png`. Then an app that the user has for it shows the file ([modules.md](./modules.md) §8).
 - Limits: 24 MB for a mark, 64 MB for all results of a screen. The oldest lose their data and stay as text.
 - Full-screen programs cannot show results. They get the text for when it fails.
 
@@ -425,17 +426,17 @@ ESC _ vp;set;live=ID;type=json;BASE64 ESC \     all of it is new
 - *Rejected:* printing the table again and again, which fills the scrollback and loses what the user sorted.
 
 **A diff is data with a layout**: rows of file, old line, new line, change and text (`terminal/diff.zig`). The terminal knows
-nothing about diffs, so any program could have done this. Outside this terminal `vp show` passes a diff on unchanged, so that it can be a
+nothing about diffs, so any program could have done this. Outside this terminal `vp` passes a diff on unchanged, so that it can be a
 pager for git.
 
 **Times** are shown in the zone of whoever looks, also for a program on another computer. Text in a terminal is in the
 local zone, and text for a file or another program in UTC, with a Z.
 
-**For agents** `vp show --brief` prints some rows as CSV and a summary of each column, or the upper parts of a tree, and says what is
+**For agents** `vp table --brief` prints some rows as CSV and a summary of each column, or the upper parts of a tree, and says what is
 missing. Options choose more of it (`--rows`, `--columns`, `--filter`, `--at`).
 
 - It cannot be automatic from a variable that says "an agent runs this" (`AI_AGENT` and others). An agent's output is an ordinary
-  file or pipe, just like that of `vp show data.csv > saved.csv`, and every program inside inherits the variable. Shortening would silently
+  file or pipe, just like that of `vp data.csv > saved.csv`, and every program inside inherits the variable. Shortening would silently
   lose data in files.
 - So `VIEWPORT_BRIEF=DEVICE:INODE` names the one output that it is for, as `VIEWPORT_TTY` names the terminal. An agent's harness
   can set it for each command: `VIEWPORT_BRIEF=$(stat -Lc %d:%i /proc/$$/fd/1)`.

@@ -1,17 +1,17 @@
 # App Modules and What They May Do
 
-Built 2026-12-27 on Linux (`vp run`, and `vp offer` over SSH). What an app is, and why grants belong to a publisher, a name and a server, is in
+Built 2026-12-27 and 28, on Linux. What an app is, and why grants belong to a publisher, a name and a server, is in
 [architecture.md](./architecture.md) §6.4. This is how it works.
 
 ## 1. The parts
 
 ```
-terminal pane ←socket→ vp run ←two pipes→ vp-module (one app)
-                       bar, questions,       the module, locked in
+terminal pane ←socket→ vp APP ←two pipes→ vp-module (one app)
+                       bar, questions,      the module, locked in
                        grants, providers
 ```
 
-- **`vp run APP`** is the shell of that one app, and an ordinary Viewport app itself. It loads the module, asks the user, draws
+- **`vp APP`** is the shell of that one app, and an ordinary Viewport app itself. It loads the module, asks the user, draws
   a bar above the app, and shows the app's page inside its own (`Proxy.mount`, [remote.md](./remote.md)). So the app cannot draw over the bar
   or the questions, whatever it sends.
 - **`vp-module`** runs the module: an interpreter (wasmi) in a process of its own. After it has read the module it locks itself
@@ -20,7 +20,7 @@ terminal pane ←socket→ vp run ←two pipes→ vp-module (one app)
 - **The module** can send messages, ask for its next turn, and read a clock of whole milliseconds and the date. Nothing else.
 
 **Decision: a grant is an answer, not an import.** The earlier text said that a capability is an import that exists only if it
-was granted. Now the module *asks by name*, in a message, and `vp run` answers. So:
+was granted. Now the module *asks by name*, in a message, and `vp` answers. So:
 
 - what is behind a name can be changed while the app runs;
 - a refusal is an ordinary answer that every app has to deal with, and not a module that does not load;
@@ -46,9 +46,11 @@ An app says what it wants in its `app.json`: a name of its own, an interface, an
 | `net` | `server` (only where the app came from), `hosts:a,b`, `internet`, `replies:FOLDER`, `none` | `server` if there is one |
 | `program` | `offered` (the program that offered the app, §7), `command:LINE`, `none` | `offered` if there is one |
 
+| `content` | `given` (the file that the user named after the app, or that a host has it show, §8), `file:PATH`, `none` | `given` if there is one |
+
 An interface that this version does not know gets nothing, and the question says so.
 
-**Flags:** `--grant NAME=PROVIDER`, or `--dir`, `--camera`, `--net` and `--program` for the only want of that kind. A path, a color, an address
+**Flags:** `--grant NAME=PROVIDER`, or `--dir`, `--camera`, `--net`, `--program` and `--file` for the only want of that kind. A path, a color, an address
 or `any` works without the word before the colon. `--yes` gives the usual without asking, and `--ask` always asks.
 
 ### The questions
@@ -81,7 +83,7 @@ name, and the server. For an unsigned file it is the path in place of the server
 
 One WebAssembly file, with `app.json` in the custom section `viewport.app`. The section `viewport.signature` comes last: an Ed25519 key and its
 signature of `"viewport app 1\n"` and the BLAKE3 hash of all bytes before the section. A wrong signature is an error and not the
-same as none. `vp pack`, `vp sign` and `vp info` make and read them.
+same as none. `vp --pack`, `vp --sign` and `vp --info` make and read them.
 
 Addresses must be https, or http to `localhost` for trying things. A redirect is not followed, since the server is part of
 who the app is: the error names the new address.
@@ -106,6 +108,9 @@ message could tell something about the computer.
 | `net` | `fetch` | `url`, `method`, `headers`; data | `status`, `type`, `location`; data |
 | `program` | `say` | data | |
 | | `hear` | | the program's next message, when there is one: data. One at a time |
+| `content` | `about` | | `name` (without folders), `type`, `size` |
+| | `read` | `at`, `length` | data, at most 16 MB at once |
+| (empty) | `args` | | `args`: what stood after the app's name. Not a grant, so anyone may ask |
 
 The module exports `memory`, `vp_start`, `vp_buffer(len)`, `vp_receive(kind, id, len)` and `vp_wake`, and imports `send`, `wake`, `now` and
 `date` from `viewport`. In Zig all of that is `vp.module` (`zig/src/source/module.zig`): the app has `init`, `build`, and `answered`.
@@ -122,30 +127,29 @@ The module exports `memory`, `vp_start`, `vp_buffer(len)`, `vp_receive(kind, id,
   excepted. No redirects, no cookies, no proxy of the environment, https only.
 - Each want has a thread, so a slow server does not hold up a file. 64 requests can wait, and more are `busy`.
 
-**Limits of the module:** 64 MB of file, 512 MB of memory, and about 4 billion steps for each turn, which is a few seconds. Then it
+**Limits of the module:** 64 MB of file, 512 MB of memory, and 10 billion steps for each turn, which is several seconds. Then it
 is stopped, and the bar stays usable meanwhile.
 
 ## 6. Open
 
-- Only Linux has the lock. On other systems `vp run` refuses rather than run without it.
+- Only Linux has the lock. On other systems `vp` refuses rather than run without it.
 - Links. The sheet is the same.
-- Modules that open files (§8).
 - Clipboard, notices, location, microphone, GPU. A hidden app still gets its turns.
-- Arguments for apps, a list of known apps with their storage, and how to replace a lost key.
+- A list of known apps with their storage, and how to replace a lost key.
 - ffmpeg and curl run with the user's rights, on data that a stranger may have made.
 
 ## 7. Apps offered by a program
 
 A program in a terminal can offer an app, also over SSH: `ssh server`, then `viewport-monitor`. The front runs beside the user,
 the program stays where it is, and the two send each other messages. Nothing but the terminal's own connection is needed: no port, no
-second login, no address. `vp.offer` is this in Zig, and `vp offer APP -- COMMAND` for all other languages, with messages on
+second login, no address. `vp.offer` is this in Zig, and `vp --program COMMAND APP` for all other languages, with messages on
 the command's standard input and output. In other terminals the program is told so and prints text (exit code 3).
 
 ```
 program    ESC _ vp;app;offer;id=ID;hash=BLAKE3;size=N; ESC \
 terminal   ESC _ vp;for;ID;KEY;send ESC \                  or "have", or "ESC _ vp;for;ID;no"
 program    ESC _ vp;app;part;key=KEY;BASE64 ESC \          only after "send"
-program    ESC _ vp;app;start;key=KEY; ESC \
+program    ESC _ vp;app;start;key=KEY;BASE64 ESC \         the app's arguments, with a zero byte between them
 program    ESC _ vp;app;say;key=KEY;BASE64 ESC \           a stream of messages, each with its length (4 bytes)
 terminal   ESC _ vp;to;KEY;BASE64 ESC \                    the same the other way
 program    ESC _ vp;app;beat;key=KEY; ESC \                every two seconds
@@ -154,7 +158,7 @@ either     ESC _ vp;app;end;key=KEY; ESC \,  ESC _ vp;over;KEY ESC \
 
 - **Output alone starts nothing** (architecture.md §6.6). KEY is random and comes from the terminal, and the program has to repeat it. So `cat` of a file
   with an offer in it does nothing but leave an answer on the line of the shell.
-- **Then it is `vp run`**, with the same lock, sheet and grants. An app that wants nothing but its program runs at once: the user started
+- **Then it is `vp APP`**, with the same lock, sheet and grants. An app that wants nothing but its program runs at once: the user started
   that program, and through the terminal it could already show anything and get what is typed.
 - **Who it is.** The server is where the terminal is connected to, not what the program says. The terminal looks for the `ssh` that runs
   in the pane and lets `ssh -G`, with the same arguments, say user, host and port. SSH itself has checked the host's key. Behind a second
@@ -170,15 +174,50 @@ either     ESC _ vp;app;end;key=KEY; ESC \,  ESC _ vp;over;KEY ESC \
 *Rejected:* a second connection or a forwarded port, which needs a setting on the server or another touch of a key; the module's address in place of
 the module, since the server may have no web address, and it would be another party to trust.
 
-## 8. Opening files (owner's idea, 2026-12-27; not built)
+## 8. One command, and apps that show files
 
-Instead of building in a player, a PDF reader and so on, the user chooses modules for kinds of data.
+**Decision (owner, 2026-12-28): `vp [OPTIONS] THING [ARGUMENTS]`, like npx.** There is no `run`, `show`, `open` or `offer`. What a thing is decides
+what happens, and the terminal is only the app that comes up when nothing is named.
 
-- An app says in `app.json` what it opens: `"opens": ["image/*", "application/pdf"]`. The user's settings name one for each kind.
-- `vp open FILE` looks at the contents first and at the name second. The module gets a want for exactly this file, only to read, and nothing else
-  unless it is asked for. So a damaged file is decoded inside the lock, and not by a program with all rights of the user.
-- The same choice can serve `vp show`, a click on a path in the terminal, and an app that wants to show something that it cannot itself.
-- First pictures and PDF, which fit the present module. **Video does not yet:** an interpreter is very likely too slow for it, apps
-  have no sound, and frames would be copied several times. That needs a compiler for modules in another lock, or a native decoder in a locked process of
-  its own that serves an interface. The second would also replace ffmpeg with all rights for camera files (§6).
-- HTML as a document is possible. Pages of the web need a browser.
+1. A known name: `terminal`, `table`, one from the settings (`app = notes ~/apps/notes.wasm`), or a module of that name in
+   `~/.local/share/viewport/modules` or in `modules/` beside `vp`.
+2. Otherwise a file, an https address, or `-` for the standard input, which is also taken if nothing is named and something is piped in.
+   WebAssembly is an app. Anything else goes to the app for its kind.
+
+Options before the thing are for `vp`, and all after it are for the app. An app that wants `content` gets the first argument as that file,
+unless it begins with `-`.
+
+**What a file is** (`terminal/kinds.zig`) is said by its first bytes, and by its name only if those say nothing. The user's settings name an app
+for a kind (`open = image/* picture`). Otherwise it is the first module that has the kind among its `opens` in `app.json`. Data and diffs go to
+`table`, and other text is printed.
+
+**Where it shows** depends on what is there:
+
+| | in our terminal | over SSH in it | elsewhere |
+|---|---|---|---|
+| an app | in place of the lines | offered to the terminal (§7) | a window |
+| a file | among the lines, or with `--full` in place of them | among the lines | a window; data and text are printed |
+
+A program that reads the output gets words: "photo.png: image/png, 1200 by 800, 48213 bytes".
+
+**Hosts pick the viewer.** The terminal gets the file and its kind in a mark (`type=image/png`), looks for the app on the user's side,
+and gives it a part of its own page (`terminal/hosted.zig`). So a server sends only data, and never which code shows them. The next host can be a simple
+browser: a page for each address, over any protocol that brings files, with the app for each kind in the place where the file belongs. That
+is where links belong too. It is not built.
+
+- **A viewer gets the file and nothing else.** So nobody is asked, and a damaged file meets a decoder that is locked in.
+- `cat photo.png` shows the picture too (`terminal/raw.zig`). No text begins as PNG or JPEG do. The terminal of the program puts a carriage
+  return before each line feed, which can be undone, and both formats say themselves where they end. One that stops in the middle for two
+  seconds is printed after all, but only its last 4 KB.
+- Four viewers keep running out of sight. The others stop, and begin again when their lines are back, without the place that the user had scrolled to.
+- A mark holds at most 18 MB of a file. Larger ones need `--full`.
+
+**The viewers** are in `viewers/`: `picture` (PNG, JPEG, GIF without motion, WebP, BMP; the `image` crate) and `pdf` (the `hayro` crate; no selecting
+of text and no links yet). Both are Zig apps with a decoder in Rust linked into the module. The crates are in a workspace of their own, so that nothing
+else depends on them. In the interpreter, a photo of 12 megapixels takes about 1.5 s, one of 2 megapixels 0.35 s, and a page of PDF 20 to 170 ms.
+
+**Video is open.** The interpreter is too slow for it, going by those numbers, and apps have no sound. The likely way is a native decoder in a locked process
+of its own that serves an interface, which could also replace ffmpeg for cameras (§6). Rejected for now: a compiler for modules, since it
+needs memory that can be run inside the lock.
+
+HTML as a document is possible. Pages of the web need a browser.

@@ -85,7 +85,8 @@ host/                             Desktop window (winit, AccessKit), browser hos
 module/                           `vp-module`: runs one app module, locked in (Rust, wasmi, seccomp)
 runtime/                          C bindings for text, graphics, windows and browser builds
 include/                          Public C headers: viewport.h, viewport_runtime.h
-terminal/                         The terminal, `vp`: programs in tabs and splits, `vp show`, `vp run`, `vp offer` (first run tools/get-terminal-library.sh)
+terminal/                         The terminal, `vp`: programs in tabs and splits, and `vp THING` for files and apps (first run tools/get-terminal-library.sh)
+viewers/                          Modules that show pictures and PDF, in `vp`. Rust decoders in a workspace of its own
 examples/c/                       One C app for desktop and browsers
 examples/painter/                 A C app with its own 3D view, drawn by its own Rust crate
 examples/report/                  A command that shows its results in its own layout, or as text

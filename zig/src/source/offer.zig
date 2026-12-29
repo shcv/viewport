@@ -31,9 +31,9 @@ const PATIENCE = 5000;
 /// Whether this terminal takes data at all. Cheap, except over SSH.
 pub const supported = marks.supported;
 
-/// Offer a packed module. Null if this terminal does not take it, so that the
+/// Offer a packed module. It gets `args` when it asks for them. Null if this terminal does not take it, so that the
 /// program has to do without.
-pub fn offer(gpa: Allocator, package: []const u8) !?*Channel {
+pub fn offer(gpa: Allocator, package: []const u8, args: []const []const u8) !?*Channel {
     if (!supported()) return null;
     const fd = c.open("/dev/tty", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
     if (fd < 0) return null;
@@ -77,7 +77,10 @@ pub fn offer(gpa: Allocator, package: []const u8) !?*Channel {
         }
     }
     last_len = (try std.fmt.bufPrint(&last_words, marks.START ++ "app;end;key={s};" ++ marks.STOP, .{&ch.key})).len;
-    try ch.mark(.{ .op = .start, .key = &ch.key });
+    const joined = try std.mem.join(gpa, "\x00", args);
+    defer gpa.free(joined);
+    if (joined.len > PART) return error.TooLarge;
+    try ch.mark(.{ .op = .start, .key = &ch.key, .bytes = joined });
     ch.thread = try .spawn(.{}, Channel.beats, .{ch});
     return ch;
 }

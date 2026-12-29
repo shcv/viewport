@@ -1,5 +1,4 @@
-//! `vp run`: loads an app that is a WebAssembly module, asks what it may have,
-//! and shows it (specs/modules.md). It is a Viewport app itself, which has the
+//! Runs an app that is a WebAssembly module: asks what it may have, and shows it (specs/modules.md). It is a Viewport app itself, which has the
 //! module's page inside its own. So the bar and the questions are always
 //! outside of what the module can draw on. It keeps all grants: the module has
 //! only names to ask for, and this answers.
@@ -9,10 +8,12 @@ const c = std.c;
 const package = @import("package.zig");
 const grants = @import("grants.zig");
 const child = @import("child.zig");
-const net = @import("net.zig");
 const broker = @import("broker.zig");
-const Broker = broker.Broker;
-const Engine = @import("engine.zig").Engine;
+const command = @import("command.zig");
+const complain = command.complain;
+const Options = command.Options;
+const Content = @import("content.zig").Content;
+const Hosted = @import("hosted.zig").Hosted;
 const sheets = @import("sheet.zig");
 const Sheet = sheets.Sheet;
 const Talk = @import("talk.zig").Talk;
@@ -25,77 +26,12 @@ const w = vp.widgets;
 const forms = vp.forms;
 const gpa = std.heap.c_allocator;
 
-const HELP =
-    \\vp run [OPTIONS] APP - run an app that is a WebAssembly module, from a file or an https address
-    \\
-    \\  vp run notes.wasm            asks what it may have, unless it wants nothing
-    \\  vp run --dir ~/notes notes.wasm
-    \\                               it may read this folder. With "~/notes,write" also change it
-    \\  vp run --camera cat.png --yes meet.wasm
-    \\                               a picture instead of a camera, and otherwise the usual
-    \\
-    \\What it gets. An app wants things by name, and `vp info APP` lists them:
-    \\  --grant NAME=WHAT            for one of these names
-    \\  --dir, --camera, --net, --program WHAT
-    \\                               for the only one of this kind
-    \\    files:   PATH, PATH,write, own, temporary, none
-    \\    camera:  a picture or video file, #rrggbb, /dev/video0, command:LINE, none
-    \\             The command writes raw RGBA pictures of {width} by {height}
-    \\    net:     server, HOST,HOST, internet, replies:FOLDER, none
-    \\    program: a command that reads and writes messages, none
-    \\  --yes                        do not ask, and give what is remembered or else the usual:
-    \\                               a folder of its own, its own server, and nothing more
-    \\  --ask                        ask even if everything is known
-    \\
-    \\Programs can offer an app to the terminal they run in, also over SSH. See vp offer --help
-    \\
-    \\To make apps:
-    \\  vp info APP                  what it says about itself, who signed it, and what it wants
-    \\  vp pack APP.wasm --about app.json [-o OUT.wasm]
-    \\  vp sign APP.wasm [-o OUT.wasm]
-    \\                               with your key, which is made the first time:
-    \\                               ~/.config/viewport/publisher.key
-    \\
-;
+/// What is to run.
+pub const Start = struct { app: command.Got, args: []const []const u8 = &.{}, content: ?*const Content = null };
 
-const Options = struct {
-    app: []const u8 = "",
-    given: std.ArrayList(Given) = .empty,
-    yes: bool = false,
-    ask: bool = false,
-    /// The process group of a program that offers it. It is behind the standard
-    /// input and output. Only the terminal says so.
-    offered: ?c.pid_t = null,
-
-    /// `want` is a name, or else `of` a kind.
-    const Given = struct { want: []const u8 = "", of: ?grants.Interface = null, what: []const u8 };
-};
-
-/// Something that the user can put right.
-fn complain(comptime format: []const u8, args: anytype) error{Said} {
-    std.debug.print("vp: " ++ format ++ "\n", args);
-    return error.Said;
-}
-
-/// For `vp run`, `info`, `pack` and `sign`. Null means that it needs a window,
-/// in which the same should run again.
-pub fn main(io: std.Io, args: []const []const u8) !?u8 {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const rest = args[1..];
-    for (rest) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-        try std.Io.File.stdout().writeStreamingAll(io, HELP);
-        return 0;
-    };
-    const done = if (std.mem.eql(u8, args[0], "run")) run(a, io, rest) else if (std.mem.eql(u8, args[0], "info")) info(a, io, rest) else make(a, io, rest, args[0][0] == 's');
-    return done catch |err| if (err == error.Said) 1 else err;
-}
-
-pub fn takes(name: []const u8) bool {
-    return for ([_][]const u8{ "run", "info", "pack", "sign" }) |n| {
-        if (std.mem.eql(u8, n, name)) break true;
-    } else false;
+/// For those who make apps. `mode` is info, pack or sign.
+pub fn tool(a: Allocator, io: std.Io, mode: []const u8, args: []const []const u8) !u8 {
+    return if (std.mem.eql(u8, mode, "info")) info(a, io, args) else make(a, io, args, mode[0] == 's');
 }
 
 // ── What to run ───────────────────────────────────────────────────────
@@ -117,24 +53,12 @@ const Loaded = struct {
     warning: []const u8 = "",
 };
 
-fn load(a: Allocator, io: std.Io, app: []const u8, offered: ?c.pid_t) !Loaded {
-    const remote = std.mem.indexOf(u8, app, "://") != null;
-    var from: []const u8 = "";
-    var origin: []const u8 = "";
-    const module = if (remote) module: {
-        from = net.server(a, app) catch return complain("this is not an address: {s}", .{app});
-        origin = from;
-        const got = net.fetch(a, .server, from, .{ .url = app }, "", null) catch |err| return switch (err) {
-            error.Denied => if (std.ascii.startsWithIgnoreCase(app, "http:")) complain("apps only come over https, not http", .{}) else complain("{s} is on this computer or network", .{from}),
-            error.NoHost => complain("there is no server {s}", .{from}),
-            error.TooLarge => complain("it is larger than {d} MB", .{net.MOST >> 20}),
-            error.NoProgram => complain("this needs curl", .{}),
-            else => complain("{s} does not answer as it should", .{from}),
-        };
-        if (got.location.len > 0) return complain("it is now at {s}", .{try package.clean(a, got.location, 500)});
-        if (got.status != 200) return complain("{s} answered with {d}", .{ from, got.status });
-        break :module got.data;
-    } else std.Io.Dir.cwd().readFileAlloc(io, app, a, .limited(package.MOST)) catch |err| return complain("{s} cannot be read: {t}", .{ app, err });
+fn load(a: Allocator, io: std.Io, got: command.Got, offered: ?c.pid_t) !Loaded {
+    const app = got.name;
+    const remote = got.from.len > 0;
+    const from = got.from;
+    var origin: []const u8 = from;
+    const module = got.bytes;
     const name = std.fs.path.stem(app);
     const p = package.read(a, module, if (name.len > 0) package.clean(a, name, 60) catch "App" else "App") catch |err| return switch (err) {
         error.NotAModule => complain("{s} is not a WebAssembly module", .{app}),
@@ -196,40 +120,11 @@ fn remember(a: Allocator, io: std.Io, l: *const Loaded, given: []const Provider)
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/grants.json", .{l.home}), .data = text });
 }
 
-fn parse(a: Allocator, args: []const []const u8) !Options {
-    var o: Options = .{};
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--yes")) o.yes = true else if (std.mem.eql(u8, arg, "--ask")) o.ask = true else if (std.mem.eql(u8, arg, "--offered-by") and i + 1 < args.len) {
-            i += 1;
-            o.offered = std.fmt.parseInt(c.pid_t, args[i], 10) catch return complain("--offered-by is only for the terminal", .{});
-        } else if (arg.len > 0 and arg[0] == '-') {
-            const names = [_]struct { []const u8, ?grants.Interface }{ .{ "--grant", null }, .{ "--dir", .files }, .{ "--files", .files }, .{ "--camera", .camera }, .{ "--net", .net }, .{ "--program", .program } };
-            const of = for (names) |n| {
-                if (std.mem.eql(u8, arg, n[0])) break n[1];
-            } else return complain("there is no option {s}. See vp run --help", .{arg});
-            i += 1;
-            if (i == args.len) return complain("{s} needs something after it", .{arg});
-            var given: Options.Given = .{ .of = of, .what = args[i] };
-            if (of == null) {
-                const at = std.mem.indexOfScalar(u8, args[i], '=') orelse return complain("--grant needs NAME=WHAT", .{});
-                given.want = args[i][0..at];
-                given.what = args[i][at + 1 ..];
-            }
-            try o.given.append(a, given);
-        } else if (o.app.len > 0) return complain("apps take no arguments yet: {s}", .{arg}) else o.app = arg;
-    }
-    if (o.app.len == 0) return complain("which app? See vp run --help", .{});
-    if (o.yes and o.ask) return complain("--yes and --ask cannot both be", .{});
-    return o;
-}
-
 const Known = struct { given: []Provider, all: bool };
 
 /// What each want gets, as far as the user said so now or before. `all` is
 /// whether nothing needs a question.
-fn decide(a: Allocator, l: *const Loaded, o: *const Options) !Known {
+fn decide(a: Allocator, l: *const Loaded, o: *const Options, content: bool) !Known {
     const wants = l.package.about.wants;
     const out = try a.alloc(Provider, wants.len);
     // Without a signature, only the same file is surely the same app.
@@ -237,12 +132,13 @@ fn decide(a: Allocator, l: *const Loaded, o: *const Options) !Known {
     var all = true;
     for (out, wants) |*to, *want| {
         const of = grants.interfaceOf(want);
-        to.* = grants.usual(of, l.from, l.via.len > 0);
+        to.* = grants.usual(of, l.from, l.via.len > 0, content);
         // Whoever starts a program expects it to be part of what it shows.
-        var known = of == null or to.* == .offered;
-        if (l.record) |*r| if (r.find(a, want)) |p| {
-            // The program may not be there this time.
-            if (p != .offered or l.via.len > 0) {
+        var known = of == null or to.* == .offered or to.* == .given;
+        // A file that the user names now is the one.
+        if (to.* != .given) if (l.record) |*r| if (r.find(a, want)) |p| {
+            // The program, or a file, may not be there this time.
+            if ((p != .offered or l.via.len > 0) and p != .given) {
                 to.* = p;
                 known = same or p == .offered;
             }
@@ -262,12 +158,13 @@ fn decide(a: Allocator, l: *const Loaded, o: *const Options) !Known {
             .camera => "a camera",
             .net => "the network",
             .program => "a program",
-        }}) else complain("it has no want \"{s}\". See vp info", .{g.want});
+            .content => "a file to show",
+        }}) else complain("it has no want \"{s}\". See vp --info", .{g.want});
         out[i] = grants.read(a, grants.interfaceOf(&wants[i]) orelse return complain("this version of vp has nothing for {s}", .{wants[i].name}), g.what) catch |err| return switch (err) {
             error.OtherKind => complain("{s} is for another kind of want than {s}", .{ g.what, wants[i].name }),
             error.BadColor => complain("a color looks like #4080c0", .{}),
             error.BadHost => complain("these are not names of servers: {s}", .{g.what}),
-            else => complain("what is {s}? See vp run --help", .{g.what}),
+            else => complain("what is {s}? See vp --help", .{g.what}),
         };
         if (sheets.missing(a, out[i])) return complain("{s}: there is no such file or folder", .{g.what});
         answered[i] = true;
@@ -278,22 +175,12 @@ fn decide(a: Allocator, l: *const Loaded, o: *const Options) !Known {
     return .{ .given = out, .all = all };
 }
 
-fn run(a: Allocator, io: std.Io, args: []const []const u8) !?u8 {
-    return runOn(a, io, args, null);
-}
-
-/// In the pane behind `given`, or else in the one that this program is in.
-pub fn runOn(a: Allocator, io: std.Io, args: []const []const u8, given: ?vp.transport.Conn) !?u8 {
-    const o = try parse(a, args);
-    // What is wrong is said here, before there is a window.
-    const l = try load(a, io, o.app, o.offered);
-    const known = try decide(a, &l, &o);
-    var conn = given orelse (vp.connected.connect() catch null) orelse {
-        if (o.offered != null) return complain("the terminal is gone", .{});
-        return null;
-    };
-    defer conn.close();
-    const self = try Shell.create(io, &conn, &l, known.given);
+/// In the pane behind `conn`.
+pub fn run(a: Allocator, io: std.Io, o: *const Options, s: Start, conn: *vp.transport.Conn) !u8 {
+    const l = try load(a, io, s.app, o.offered);
+    const known = try decide(a, &l, o, s.content != null);
+    const engine = try @import("apps.zig").engine(a, io) orelse return complain("vp-module is missing. It belongs beside vp", .{});
+    const self = try Shell.create(io, conn, &l, &s, engine, known.given);
     defer self.destroy();
     if (o.offered != null) self.talk = .init(0, 1);
     if (o.ask or !(known.all or o.yes)) try self.ask() else try self.begin();
@@ -315,10 +202,8 @@ const Shell = struct {
     /// Has something to read when a thread has news, or a signal came.
     pipe: [2]c.fd_t,
     program: []const u8,
-    /// While it runs.
-    source: ?*vp.proxy.Source = null,
-    engine: ?*Engine = null,
-    broker: ?*Broker = null,
+    start: *const Start,
+    hosted: Hosted,
     /// To the program that offered it, whatever becomes of the app.
     talk: ?Talk = null,
     /// The questions, while they are open.
@@ -326,8 +211,6 @@ const Shell = struct {
     keep: bool = true,
     /// When the questions came up.
     asked: ?f64 = null,
-    /// Why it stopped.
-    ended: ?[]const u8 = null,
     done: bool = false,
     code: u8 = 0,
 
@@ -337,16 +220,17 @@ const Shell = struct {
         _ = c.write(signaled, "q", 1);
     }
 
-    fn create(io: std.Io, conn: *vp.transport.Conn, l: *const Loaded, given: []const Provider) !*Shell {
+    fn create(io: std.Io, conn: *vp.transport.Conn, l: *const Loaded, s: *const Start, program: []const u8, given: []const Provider) !*Shell {
         const self = try gpa.create(Shell);
         errdefer gpa.destroy(self);
-        self.* = .{ .io = io, .conn = conn, .app = l, .given = &.{}, .given_arena = .init(gpa), .clock = .start(), .pipe = undefined, .program = try engineAt(io) };
+        self.* = .{ .io = io, .conn = conn, .app = l, .given = &.{}, .given_arena = .init(gpa), .clock = .start(), .pipe = undefined, .program = program, .start = s, .hosted = undefined };
         try self.keepGiven(given);
         if (c.pipe2(&self.pipe, .{ .CLOEXEC = true, .NONBLOCK = true }) != 0) return error.System;
+        self.hosted = .{ .poke = .{ .pipe = self.pipe[1] } };
         signaled = self.pipe[1];
         // Folders that are only for now have to be deleted, whatever ends this.
         var action: c.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        for ([_]c.SIG{ .INT, .TERM, .HUP }) |s| _ = c.sigaction(s, &action, null);
+        for ([_]c.SIG{ .INT, .TERM, .HUP }) |sig| _ = c.sigaction(sig, &action, null);
         action.handler = .{ .handler = c.SIG.IGN };
         _ = c.sigaction(.PIPE, &action, null);
         self.proxy = try .create(gpa, .{ .width = 0, .height = 0, .time = 0 }, self, build);
@@ -360,15 +244,13 @@ const Shell = struct {
     }
 
     fn destroy(self: *Shell) void {
-        self.halt();
+        self.hosted.deinit(self.proxy);
         if (self.sheet) |*s| s.deinit();
         self.proxy.destroy();
         if (self.talk) |*k| k.close();
         self.given_arena.deinit();
-        if (self.ended) |text| gpa.free(text);
         signaled = -1;
         for (self.pipe) |fd| _ = c.close(fd);
-        gpa.free(self.program);
         gpa.destroy(self);
     }
 
@@ -389,40 +271,19 @@ const Shell = struct {
         self.asked = null;
     }
 
-    fn answered(ctx: *anyopaque, id: u32, data: []const u8) void {
-        const self: *Shell = @ptrCast(@alignCast(ctx));
-        if (self.engine) |e| e.send(.ask, id, data) catch |err| std.log.warn("an answer was lost: {t}", .{err});
-    }
-
     fn begin(self: *Shell) !void {
-        self.halt();
-        if (self.ended) |text| gpa.free(text);
-        self.ended = null;
-        errdefer self.halt();
         const l = self.app;
-        const source = try gpa.create(vp.proxy.Source);
-        source.* = vp.proxy.Source.init(gpa) catch |err| {
-            gpa.destroy(source);
-            return err;
-        };
-        self.source = source;
-        self.engine = try .start(self.program, l.package.module, self.pipe[1]);
-        self.broker = try .create(l.package.about.wants, l.from, l.data, if (self.talk) |*k| k else null, self.pipe[1], self, answered);
-        for (self.given, 0..) |p, i| try self.broker.?.set(i, p);
-    }
-
-    /// The broker's threads use the engine, so they end first.
-    fn halt(self: *Shell) void {
-        if (self.broker) |b| b.destroy();
-        self.broker = null;
-        if (self.engine) |e| e.stop();
-        self.engine = null;
-        if (self.source) |s| {
-            self.proxy.forget(s) catch {};
-            s.deinit();
-            gpa.destroy(s);
-        }
-        self.source = null;
+        self.hosted.halt(self.proxy);
+        try self.hosted.begin(.{
+            .program = self.program,
+            .module = l.package.module,
+            .wants = l.package.about.wants,
+            .from = l.from,
+            .own = l.data,
+            .args = self.start.args,
+            .content = self.start.content,
+            .talk = if (self.talk) |*k| k else null,
+        }, self.given);
     }
 
     fn live(self: *Shell) !void {
@@ -430,10 +291,7 @@ const Shell = struct {
         const session = &p.session;
         try p.start();
         while (true) {
-            if (self.source) |s| if (s.out.items.len > 0) {
-                if (self.engine) |e| try e.send(.view, 0, s.out.items);
-                s.out.clearRetainingCapacity();
-            };
+            try self.hosted.write();
             self.conn.send(session.out.items) catch return;
             session.out.clearRetainingCapacity();
             if (self.done) return;
@@ -465,51 +323,9 @@ const Shell = struct {
 
     /// Take what the module sent. Returns whether the shell has to change.
     fn hear(self: *Shell) !bool {
-        const e = self.engine orelse return true;
-        var got = e.take();
-        defer {
-            for (got.items) |m| gpa.free(m.data);
-            got.deinit(gpa);
-        }
-        // News of the broker.
-        var changed = got.items.len == 0;
-        for (got.items) |m| switch (m.kind) {
-            .view => self.look(m.data) catch |err| {
-                try self.stopped(try std.fmt.allocPrint(gpa, "it sent a page that cannot be shown ({t})", .{err}));
-                return true;
-            },
-            .ask => self.broker.?.ask(m.id, m.data) catch {
-                try self.stopped(try gpa.dupe(u8, "it asked for something in a way that cannot be read"));
-                return true;
-            },
-            .log => {
-                const text = package.clean(self.given_arena.allocator(), m.data[0..@min(m.data.len, 4096)], 1000) catch "";
-                std.debug.print("{s}\n", .{text});
-            },
-            .end => {
-                try self.stopped(if (m.data.len > 0) try gpa.dupe(u8, m.data) else try gpa.dupe(u8, "it did something forbidden, or was stopped from outside"));
-                changed = true;
-                return true;
-            },
-            else => {},
-        };
-        return changed;
-    }
-
-    fn look(self: *Shell, bytes: []const u8) !void {
-        var left = bytes;
-        while (left.len > 0) {
-            const f = vp.wire.decodeFrame(left) orelse return error.BadFrame;
-            try self.source.?.receive(f.header, f.payload);
-            left = left[vp.wire.HEADER_SIZE + f.payload.len ..];
-        }
-    }
-
-    fn stopped(self: *Shell, why: []const u8) !void {
-        self.halt();
-        if (self.ended) |old| gpa.free(old);
-        self.ended = why;
-        self.code = 1;
+        const h = try self.hosted.hear(self.proxy);
+        if (self.hosted.ended != null) self.code = 1;
+        return h.news;
     }
 
     // ── What the user sees ────────────────────────────────────────────
@@ -523,9 +339,9 @@ const Shell = struct {
         const top = ui.begin("shell", .box, .{ .direction = .column, .flex = 1, .@"align" = .stretch, .background = .token(Token.surface) });
         _ = top;
         defer ui.end();
-        if (self.source == null and self.ended == null) return self.question(ui);
+        if (self.hosted.source == null and self.hosted.ended == null) return self.question(ui);
         try self.strip(ui);
-        if (self.source) |s| {
+        if (self.hosted.source) |s| {
             // It gets its size from this, and only then shows something.
             self.proxy.mount(ui, "app", s, .{}).props.name = self.app.package.about.name;
         } else try self.over(ui);
@@ -541,10 +357,10 @@ const Shell = struct {
         defer ui.end();
         const name = w.text(ui, about.name);
         ui.look(name).weight = .semibold;
-        const starts = if (self.source) |s| s.mirror.tree.root == null else false;
+        const starts = self.hosted.source != null and !self.hosted.ready();
         sheets.quiet(ui, if (starts) "Starting…" else try self.origin(ui.arena));
         ui.look(ui.add("space", .box, .{})).flex = 1;
-        if (self.broker) |b| {
+        if (self.hosted.broker) |b| {
             if (b.watching()) {
                 const on = w.text(ui, "● Camera on");
                 ui.look(on).color = .token(Token.error_token);
@@ -620,8 +436,7 @@ const Shell = struct {
         if (done) {
             try self.take(ui.arena);
             self.begin() catch |err| {
-                self.halt();
-                self.ended = try std.fmt.allocPrint(gpa, "it could not be started ({t})", .{err});
+                self.hosted.ended = try std.fmt.allocPrint(gpa, "it could not be started ({t})", .{err});
             };
             ui.refresh();
         }
@@ -669,7 +484,7 @@ const Shell = struct {
         try self.browse(ui);
         if (done) {
             try self.take(ui.arena);
-            if (self.broker) |b| for (self.given, 0..) |p, i| try b.set(i, p);
+            if (self.hosted.broker) |b| for (self.given, 0..) |p, i| try b.set(i, p);
         } else if (over_now) {
             self.sheet.?.deinit();
             self.sheet = null;
@@ -695,7 +510,7 @@ const Shell = struct {
     fn over(self: *Shell, ui: *Ui) !void {
         const box = ui.begin("over", .box, .{ .direction = .column, .gap = 10, .padding = .{ .uniform = 20 }, .role = .status });
         defer ui.end();
-        const text = try package.clean(ui.arena, self.ended.?, 300);
+        const text = try package.clean(ui.arena, self.hosted.ended.?, 300);
         box.props.name = text;
         _ = w.heading(ui, try std.fmt.allocPrint(ui.arena, "{s} has stopped", .{self.app.package.about.name}));
         _ = w.text(ui, try std.fmt.allocPrint(ui.arena, "Because {s}.", .{text}));
@@ -705,7 +520,7 @@ const Shell = struct {
             if (w.button(ui, "again", .{ .label = "Run it again", .primary = true })) {
                 self.code = 0;
                 self.begin() catch |err| {
-                    self.ended = try std.fmt.allocPrint(gpa, "it could not be started ({t})", .{err});
+                    self.hosted.ended = try std.fmt.allocPrint(gpa, "it could not be started ({t})", .{err});
                 };
                 ui.refresh();
             }
@@ -714,25 +529,12 @@ const Shell = struct {
     }
 };
 
-/// The program that modules run in, which lies beside this one.
-fn engineAt(io: std.Io) ![]const u8 {
-    if (c.getenv("VP_MODULE")) |path| return gpa.dupe(u8, std.mem.span(path));
-    const dir = try std.process.executableDirPathAlloc(io, gpa);
-    defer gpa.free(dir);
-    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/vp-module", .{dir}, 0);
-    if (c.access(path, c.X_OK) != 0) {
-        gpa.free(path);
-        return complain("vp-module is missing. It belongs beside vp", .{});
-    }
-    defer gpa.free(path);
-    return gpa.dupe(u8, path);
-}
-
 // ── For those who make apps ───────────────────────────────────────────
 
-fn info(a: Allocator, io: std.Io, args: []const []const u8) !?u8 {
-    if (args.len != 1) return complain("vp info APP", .{});
-    const l = try load(a, io, args[0], null);
+fn info(a: Allocator, io: std.Io, args: []const []const u8) !u8 {
+    if (args.len != 1) return complain("vp --info APP", .{});
+    var apps: @import("apps.zig").Apps = try .load(a, io);
+    const l = try load(a, io, try command.get(a, io, (try apps.find(args[0])) orelse args[0]), null);
     const about = &l.package.about;
     var out: std.Io.Writer.Allocating = .init(a);
     const o = &out.writer;
@@ -742,26 +544,27 @@ fn info(a: Allocator, io: std.Io, args: []const []const u8) !?u8 {
     if (l.package.key) |k| try o.print("  signed with {s}\n", .{&package.fingerprint(k)}) else try o.writeAll("  not signed\n");
     if (l.from.len > 0) try o.print("  from {s}\n", .{l.from});
     if (l.warning.len > 0) try o.print("  {s}\n", .{l.warning});
+    if (about.opens.len > 0) try o.print("  shows {s}\n", .{try std.mem.join(a, ", ", about.opens)});
     if (about.wants.len == 0) try o.writeAll("  wants nothing\n");
     for (about.wants) |*want| {
         try o.print("  wants {s} ({s}{s})", .{ want.name, want.interface, if (want.optional) ", works without" else "" });
         if (want.why.len > 0) try o.print(": \"{s}\"", .{want.why});
         const before = if (l.record) |*r| r.find(a, want) else null;
-        try o.print("\n      {s}: {s}\n", .{ if (before != null) "gets" else "would get", try (before orelse grants.usual(grants.interfaceOf(want), l.from, false)).words(a, l.from) });
+        try o.print("\n      {s}: {s}\n", .{ if (before != null) "gets" else "would get", try (before orelse grants.usual(grants.interfaceOf(want), l.from, false, true)).words(a, l.from) });
     }
     if (l.record != null) try o.print("  keeps its things in {s}\n", .{l.data});
     try std.Io.File.stdout().writeStreamingAll(io, out.written());
     return 0;
 }
 
-fn make(a: Allocator, io: std.Io, args: []const []const u8, signing: bool) !?u8 {
+fn make(a: Allocator, io: std.Io, args: []const []const u8, signing: bool) !u8 {
     var file: []const u8 = "";
     var to: []const u8 = "";
     var about: []const u8 = "";
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const place = if (std.mem.eql(u8, args[i], "-o")) &to else if (!signing and std.mem.eql(u8, args[i], "--about")) &about else {
-            if (file.len > 0 or args[i].len == 0 or args[i][0] == '-') return complain("what is {s}? See vp run --help", .{args[i]});
+            if (file.len > 0 or args[i].len == 0 or args[i][0] == '-') return complain("what is {s}? See vp --help", .{args[i]});
             file = args[i];
             continue;
         };
@@ -769,19 +572,19 @@ fn make(a: Allocator, io: std.Io, args: []const []const u8, signing: bool) !?u8 
         if (i == args.len) return complain("{s} needs a file after it", .{args[i - 1]});
         place.* = args[i];
     }
-    if (file.len == 0 or (!signing and about.len == 0)) return complain("{s}", .{if (signing) "vp sign APP.wasm [-o OUT.wasm]" else "vp pack APP.wasm --about app.json [-o OUT.wasm]"});
+    if (file.len == 0 or (!signing and about.len == 0)) return complain("{s}", .{if (signing) "vp --sign APP.wasm [-o OUT.wasm]" else "vp --pack APP.wasm --about app.json [-o OUT.wasm]"});
     const cwd = std.Io.Dir.cwd();
     const module = cwd.readFileAlloc(io, file, a, .limited(package.MOST)) catch |err| return complain("{s} cannot be read: {t}", .{ file, err });
     const made = made: {
         if (signing) {
             // It says who, so it has to say what.
             const p = package.read(a, module, "") catch |err| if (err == error.BadSignature) null else return complain("{s}: {t}", .{ file, err });
-            if (p != null and p.?.about.name.len == 0) return complain("{s} does not say what it is. First use vp pack", .{file});
+            if (p != null and p.?.about.name.len == 0) return complain("{s} does not say what it is. First use vp --pack", .{file});
             break :made package.sign(a, module, try publisher(a, io)) catch |err| return complain("{s}: {t}", .{ file, err });
         }
         const text = cwd.readFileAlloc(io, about, a, .limited(1 << 20)) catch |err| return complain("{s} cannot be read: {t}", .{ about, err });
         break :made package.pack(a, module, text) catch |err| return switch (err) {
-            error.BadAbout => complain("{s} needs a \"name\", and each of \"wants\" a \"name\" and an \"interface\" of small letters, digits and -", .{about}),
+            error.BadAbout => complain("{s} needs a \"name\", its \"opens\" types such as image/png, and each of \"wants\" a \"name\" and an \"interface\" of small letters, digits and -", .{about}),
             error.NotAModule => complain("{s} is not a WebAssembly module", .{file}),
             else => complain("{s}: {t}", .{ file, err }),
         };

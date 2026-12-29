@@ -1,21 +1,20 @@
 #!/bin/sh
 # Build the terminal on Linux or macOS. With --release it is optimized, and
 # with --test it is a program that tests it. A word after that picks tests by
-# their names. With --show or --offer it is only `vp show` or `vp offer`, in one
-# file that also runs on other Linux computers.
+# their names. With --small it is `vp` without a window, in one file that also
+# runs on other Linux computers, for servers.
 # Needs libghostty-vt: tools/get-terminal-library.sh puts it in target/.
 set -eu
 cd "$(dirname "$0")/.."
 target=${CARGO_TARGET_DIR:-target}
-if [ "${1:-}" = --show ] || [ "${1:-}" = --offer ]; then
-    one=${1#--}
+if [ "${1:-}" = --small ]; then
     mkdir -p "$target/release"
     linker=
     if [ "$(uname)" = Linux ]; then linker="-target $(uname -m)-linux-musl -fllvm -flld"; fi
     # shellcheck disable=SC2086
-    "${ZIG:-zig}" build-exe -O ReleaseSmall -fstrip $linker -lc -femit-bin="$target/release/vp-$one" --dep viewport \
-        -Mroot="terminal/${one}_main.zig" -Mviewport=zig/src/main.zig
-    echo "$target/release/vp-$one"
+    "${ZIG:-zig}" build-exe -O ReleaseSmall -fstrip $linker -lc -femit-bin="$target/release/vp-small" --dep viewport \
+        -Mroot=terminal/small_main.zig -Mviewport=zig/src/main.zig
+    echo "$target/release/vp-small"
     exit
 fi
 vt=${GHOSTTY_VT:-target/ghostty-vt}
@@ -44,3 +43,5 @@ if [ "$(uname)" = Linux ]; then linker="-target $(uname -m)-linux-gnu.2.36 -mcpu
     -femit-bin="$target/$kind/$name" --dep viewport \
     -Mroot=terminal/main.zig -Mviewport=zig/src/main.zig "$vt/lib/libghostty-vt.a"
 echo "$target/$kind/$name"
+# What shows pictures and documents lies beside it.
+[ "$name" != vp ] || VP="$target/$kind/vp" viewers/build.sh "$target/$kind/modules"

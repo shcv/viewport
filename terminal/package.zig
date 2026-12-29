@@ -29,6 +29,9 @@ pub const About = struct {
     /// Only a claim. The key is what counts.
     publisher: []const u8 = "",
     about: []const u8 = "",
+    /// Kinds of files that it shows, such as "image/png". It gets one from a
+    /// want with the interface "content".
+    opens: []const []const u8 = &.{},
     wants: []const Want = &.{},
 };
 
@@ -110,6 +113,14 @@ pub fn read(a: Allocator, module: []const u8, name: []const u8) !Package {
     return out;
 }
 
+/// Only what it says, without checking the signature.
+pub fn aboutOf(a: Allocator, module: []const u8) !?About {
+    if (!std.mem.startsWith(u8, module, MAGIC)) return error.NotAModule;
+    var it: Sections = .{ .bytes = module };
+    while (try it.next()) |s| if (std.mem.eql(u8, s.name, ABOUT)) return try readAbout(a, s.data);
+    return null;
+}
+
 fn digest(bytes: []const u8) [PURPOSE.len + 32]u8 {
     var out: [PURPOSE.len + 32]u8 = undefined;
     @memcpy(out[0..PURPOSE.len], PURPOSE);
@@ -125,7 +136,8 @@ pub fn readAbout(a: Allocator, text: []const u8) !About {
     about.version = try clean(a, about.version, 30);
     about.publisher = try clean(a, about.publisher, 60);
     about.about = try clean(a, about.about, 200);
-    if (about.name.len == 0 or about.wants.len > 16) return error.BadAbout;
+    if (about.name.len == 0 or about.wants.len > 16 or about.opens.len > 64) return error.BadAbout;
+    for (about.opens) |kind| if (!@import("kinds.zig").valid(kind)) return error.BadAbout;
     const wants = try a.dupe(Want, about.wants);
     for (wants, 0..) |*w, i| {
         w.why = try clean(a, w.why, 200);

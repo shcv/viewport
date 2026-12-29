@@ -1,6 +1,6 @@
 //! Apps that a program in a pane offers, also over SSH (zig/src/source/offer.zig
 //! has the program's side). The package comes in marks among the output, and
-//! runs in `vp run` like any other, which asks the user. This passes messages
+//! runs in `vp` like any other, which asks the user. This passes messages
 //! on between that and the program.
 //!
 //! Output alone does nothing: the program first has to repeat a key that it was
@@ -65,7 +65,7 @@ pub const Heard = struct {
 
 /// What belongs to the pane.
 pub const Around = struct {
-    /// "VIEWPORT=...", where `vp run` finds the pane.
+    /// "VIEWPORT=...", where `vp` finds the pane.
     address: []const u8,
     /// This program.
     vp: []const u8,
@@ -168,7 +168,13 @@ pub const Offer = struct {
                     o.got.clearAndFree(gpa);
                 }
                 var group: [16]u8 = undefined;
-                o.tube = try .start(&.{ by.vp, "run", "--offered-by", std.fmt.bufPrint(&group, "{d}", .{o.group}) catch unreachable, o.file }, by.address, by.wake);
+                var argv: std.ArrayList([]const u8) = .empty;
+                defer argv.deinit(gpa);
+                try argv.appendSlice(gpa, &.{ by.vp, "--offered-by", std.fmt.bufPrint(&group, "{d}", .{o.group}) catch unreachable, o.file });
+                // After the file, all of them are for the app.
+                var args = std.mem.splitScalar(u8, m.bytes, 0);
+                if (m.bytes.len > 0) while (args.next()) |arg| try argv.append(gpa, arg);
+                o.tube = try .start(argv.items, by.address, by.wake);
                 o.state = .running;
             },
             .say => if (o.tube) |tube| try tube.send(m.bytes),
@@ -352,7 +358,7 @@ fn destination(a: std.mem.Allocator, said: []const u8) !Origin {
 
 // ── The app's process ─────────────────────────────────────────────────
 
-/// `vp run`, and threads that write to it and read from it. The last of the
+/// `vp`, and threads that write to it and read from it. The last of the
 /// threads and the pane frees this.
 const Tube = struct {
     process: child.Child,

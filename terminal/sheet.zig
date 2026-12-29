@@ -42,6 +42,11 @@ fn choicesOf(of: grants.Interface) []const Choice {
             .{ .tag = .command, .label = "A command of mine" },
             .{ .tag = .none, .label = "Nothing" },
         },
+        .content => &.{
+            .{ .tag = .given, .label = "The file that I named" },
+            .{ .tag = .file, .label = "Another file" },
+            .{ .tag = .none, .label = "Nothing" },
+        },
     };
 }
 
@@ -116,6 +121,7 @@ pub const Sheet = struct {
             .server => .server,
             .internet => .internet,
             .offered => .offered,
+            .given => .given,
         };
     }
 
@@ -132,6 +138,7 @@ pub const Sheet = struct {
                 .camera => "Camera",
                 .net => "Network",
                 .program => "Program",
+                .content => "File to show",
             }, r.want.name }) else r.want.interface);
             ui.look(title).weight = .semibold;
             if (r.want.why.len > 0) quiet(ui, try std.fmt.allocPrint(a, "“{s}”", .{r.want.why}));

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build both parts on Linux: the module, and the program that has it inside and
-# runs on any Linux computer. `vp pack` says in the module what it is, so build
+# runs on any Linux computer. `vp --pack` says in the module what it is, so build
 # the terminal first (terminal/build.sh).
 set -eu
 cd "$(dirname "$0")/../.."
@@ -10,7 +10,7 @@ mkdir -p target/modules target/debug
     -Mroot=examples/monitor/front.zig -Mviewport=zig/src/main.zig
 vp=${VP:-target/debug/vp}
 [ -x "$vp" ] || vp=target/release/vp
-${LOADER:-} "$vp" pack target/modules/monitor.wasm --about examples/monitor/app.json
+${LOADER:-} "$vp" --pack target/modules/monitor.wasm --about examples/monitor/app.json
 "${ZIG:-zig}" build-exe -O ReleaseSafe -target "$(uname -m)-linux-musl" -fllvm -flld -lc -femit-bin=target/debug/viewport-monitor \
     --dep viewport --dep front -Mroot=examples/monitor/main.zig -Mviewport=zig/src/main.zig -Mfront=target/modules/monitor.wasm
 echo target/debug/viewport-monitor

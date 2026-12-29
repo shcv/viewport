@@ -1,0 +1,8 @@
+{
+  "name": "PDF",
+  "version": "1.0",
+  "publisher": "Viewport",
+  "about": "Shows the pages of a PDF. With --page 12 it begins there",
+  "opens": ["application/pdf"],
+  "wants": [{ "name": "file", "interface": "content", "why": "The document" }]
+}

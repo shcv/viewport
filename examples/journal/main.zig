@@ -1,4 +1,4 @@
-//! An app that is a module (specs/modules.md): `vp run journal.wasm`. It has a
+//! An app that is a module (specs/modules.md): `vp journal.wasm`. It has a
 //! folder, a camera and the network only if the user gives it something for
 //! them, and does what it can without.
 const std = @import("std");

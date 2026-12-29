@@ -1,4 +1,4 @@
-//! `vp show`: shows a table, or a tree of JSON, from a file or another
+//! `vp table`, and `vp` for files that are data: shows a table, or a tree of JSON, from a file or another
 //! program. In a terminal that takes data it sends them, and text otherwise.
 //! It needs nothing of the window, so it can also be a small program of its
 //! own, for other computers.
@@ -16,14 +16,16 @@ const MOST = 4 << 20;
 const LONGEST = 512 << 20;
 
 const HELP =
-    \\vp show [FILE] - show a table or a tree from JSON, CSV or an Isoform snapshot, or a diff
+    \\vp FILE [OPTIONS] or vp table [OPTIONS] [FILE]
+    \\                             - show a table or a tree from JSON, CSV or an Isoform snapshot, or a diff
     \\
-    \\  docker ps --format json | vp show
+    \\  docker ps --format json | vp
     \\                               without a file, it reads what another program prints
-    \\  git diff | vp show           files, line numbers and changes
-    \\  tail -f log.jsonl | vp show --live
+    \\  docker ps --format json | vp table --sort Names
+    \\  git diff | vp                files, line numbers and changes
+    \\  tail -f log.jsonl | vp --live
     \\                               show rows as they come, one on each line
-    \\  vp show --every 2 docker ps --format json
+    \\  vp --every 2 docker ps --format json
     \\                               run a command every 2 seconds and show what it prints
     \\                               now. All other options come before the command
     \\
@@ -74,8 +76,11 @@ const Options = struct {
     command: []const []const u8 = &.{},
 };
 
+pub const Given = struct { bytes: []const u8, name: ?[]const u8 };
+
 /// Returns what the program ends with.
-pub fn run(gpa: Allocator, io: std.Io, args: []const []const u8) !u8 {
+/// `given` is what to show, if it was read before.
+pub fn run(gpa: Allocator, io: std.Io, args: []const []const u8, given: ?Given) !u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -106,7 +111,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: []const []const u8) !u8 {
         } else if (std.mem.startsWith(u8, arg, "--")) {
             const kinds = .{ .{ "--size", data.Show.size }, .{ "--percent", data.Show.percent }, .{ "--bar", data.Show.bar }, .{ "--time", data.Show.time }, .{ "--plain", data.Show.plain }, .{ "--hide", null } };
             i += 1;
-            if (i == args.len) return complain("{s} needs a value. See vp show --help", .{arg});
+            if (i == args.len) return complain("{s} needs a value. See vp table --help", .{arg});
             const value = args[i];
             inline for (kinds) |k| {
                 if (is(arg, k[0])) {
@@ -132,26 +137,32 @@ pub fn run(gpa: Allocator, io: std.Io, args: []const []const u8) !u8 {
                 const seconds = std.fmt.parseFloat(f64, value) catch 0;
                 if (!(seconds >= 0.1 and seconds <= 86400)) return complain("--every needs a number of seconds, from 0.1", .{});
                 o.every = seconds;
-            } else return complain("There is no option {s}. See vp show --help", .{arg});
-        } else if (o.file == null) {
+            } else return complain("There is no option {s}. See vp table --help", .{arg});
+        } else if (given == null and o.file == null) {
             o.file = if (is(arg, "-")) null else arg;
         } else return complain("Only one file at a time", .{});
+    }
+    if (given) |g| {
+        if (o.live or o.every != null) return complain("--live and --every read it themselves: vp table --live FILE", .{});
+        o.file = g.name;
     }
     if (o.every != null and o.command.len == 0) return complain("--every needs a command after the options", .{});
     if (o.live and (o.at != null or o.sort != null or o.rows != null or o.as != .best)) return complain("--live shows all rows in the order that they come", .{});
     var out_buffer: [64 << 10]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     if (o.every != null) return again(gpa, io, &o, &out) catch |err| stopped(&out, err);
-    if (o.file == null and c.isatty(0) != 0) {
+    if (given == null and o.file == null and c.isatty(0) != 0) {
         std.debug.print("{s}", .{HELP});
         return 2;
     }
-    const file = if (o.file) |path| std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return complain("{s}: {t}", .{ path, err }) else std.Io.File.stdin();
-    defer if (o.file != null) file.close(io);
-    if (o.live) return follow(gpa, file.handle, &o, &out) catch |err| stopped(&out, err);
+    const file = if (given != null) null else if (o.file) |path| std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| return complain("{s}: {t}", .{ path, err }) else std.Io.File.stdin();
+    defer if (o.file != null) if (file) |f| f.close(io);
+    if (o.live) return follow(gpa, file.?.handle, &o, &out) catch |err| stopped(&out, err);
     var buffer: [64 << 10]u8 = undefined;
-    var reader = file.readerStreaming(io, &buffer);
-    const bytes = reader.interface.allocRemaining(a, .limited(LONGEST)) catch |err| return complain("cannot read it: {t}", .{err});
+    const bytes = if (given) |g| g.bytes else bytes: {
+        var reader = file.?.readerStreaming(io, &buffer);
+        break :bytes reader.interface.allocRemaining(a, .limited(LONGEST)) catch |err| return complain("cannot read it: {t}", .{err});
+    };
     var said: []const u8 = "";
     var got = (try load(gpa, a, &o, bytes, &said)) orelse {
         // What another program printed must not get lost.
@@ -295,7 +306,7 @@ fn print(gpa: Allocator, a: Allocator, w: *std.Io.Writer, got: *Got, o: *const O
     const as = if (o.as == .best and wantsBrief()) .brief else o.as;
     switch (as) {
         .snapshot => return w.writeAll(data.snapshot(a, d) catch |err| {
-            std.debug.print("vp show: a snapshot needs rows: {t}\n", .{err});
+            std.debug.print("vp table: a snapshot needs rows: {t}\n", .{err});
             return;
         }),
         .best => if (marks.supported()) if (try pack(a, got, "", 0)) |show| {
@@ -473,7 +484,7 @@ fn stopped(out: *const std.Io.File.Writer, err: anyerror) !u8 {
 }
 
 fn complain(comptime format: []const u8, args: anytype) u8 {
-    std.debug.print("vp show: " ++ format ++ "\n", args);
+    std.debug.print("vp table: " ++ format ++ "\n", args);
     return 1;
 }
 

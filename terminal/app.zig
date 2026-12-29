@@ -265,6 +265,8 @@ pub const App = struct {
     proxy: ?*vp.proxy.Proxy = null,
     /// Pictures of programs that are gone.
     left: std.ArrayList(u32) = .empty,
+    /// What shows files among the lines.
+    viewers: @import("viewers.zig").Viewers,
     command: []const []const u8,
     wake: *const fn () callconv(.c) void,
     /// Asked for a font with this character, before it is first drawn.
@@ -297,13 +299,14 @@ pub const App = struct {
     pub fn init(gpa: std.mem.Allocator, io: std.Io, command: []const []const u8, file: ?[]const u8, wake: *const fn () callconv(.c) void) !App {
         const arena = try gpa.create(std.heap.ArenaAllocator);
         arena.* = .init(gpa);
-        var app: App = .{ .gpa = gpa, .io = io, .command = command, .wake = wake, .file = file, .arena = arena, .config = .{ .arena = arena.allocator() } };
+        var app: App = .{ .gpa = gpa, .io = io, .command = command, .viewers = .{ .io = io, .wake = wake }, .wake = wake, .file = file, .arena = arena, .config = .{ .arena = arena.allocator() } };
         try app.reload();
         return app;
     }
 
     pub fn deinit(app: *App) void {
         while (app.panes.items.len > 0) app.close(app.panes.items[0]);
+        app.viewers.deinit();
         if (app.proxy) |p| p.destroy();
         app.panes.deinit(app.gpa);
         app.tabs.deinit(app.gpa);
@@ -332,6 +335,7 @@ pub const App = struct {
         app.arena = arena;
         app.config = new;
         app.keymap = .{bound.items};
+        app.viewers.forget();
         app.dark = new.is_dark;
         app.text_size = new.font_size;
         const clock = vp.local_time.choose(new.time_zone, new.twelve_hours);
@@ -383,6 +387,7 @@ pub const App = struct {
         var secret: [8]u8 = undefined;
         app.io.random(&secret);
         screen.results.secret = std.fmt.bytesToHex(secret, .lower);
+        screen.results.viewers = &app.viewers;
         screen.line = app.cell[1];
         // Until the first layout, about right.
         try screen.resize(size.cols, size.rows, .{ @intFromFloat(@max(1, @round(app.cell[0] * app.scale))), @intFromFloat(@max(1, app.cell[1] * app.scale)) });
@@ -485,8 +490,9 @@ pub const App = struct {
     /// Before the host gets an event.
     pub fn listen(app: *App, host: *vp.ui.Host) !void {
         if (app.proxy == null) {
-            for (app.panes.items) |p| if (p.guests.items.len > 0) break {
+            for (app.panes.items) |p| if (p.guests.items.len > 0 or p.screen.results.files()) break {
                 app.proxy = try .attach(app.gpa, host);
+                app.viewers.proxy = app.proxy;
             } else {};
         }
         if (app.proxy) |p| p.listen();
@@ -497,6 +503,7 @@ pub const App = struct {
         const p = app.proxy orelse return;
         try p.settle();
         for (app.panes.items) |pane| for (pane.guests.items) |g| g.write();
+        app.viewers.write();
     }
 
     fn closeTab(app: *App, at: usize) void {
@@ -506,12 +513,14 @@ pub const App = struct {
 
     /// Take what the programs printed. Returns whether any is left.
     pub fn read(app: *App) bool {
+        app.viewers.read();
         var i: usize = 0;
         while (i < app.panes.items.len) {
             const pane = app.panes.items[i];
             const data = pane.pty.take();
             defer pane.pty.free(data);
             pane.screen.feed(data);
+            _ = pane.screen.settle();
             app.offered(pane) catch |err| std.log.warn("an app was not offered: {t}", .{err});
             pane.send();
             app.visits(pane) catch |err| std.log.warn("an app could not connect: {t}", .{err});
@@ -753,6 +762,7 @@ pub const App = struct {
         for (app.tabs.items, 0..) |*tab, i| for (app.panes.items) |pane| {
             if (tab.root.find(pane) == null) continue;
             const s = pane.screen;
+            if (s.settle()) |ms| ui.wake(ms);
             const asks = &s.asks;
             // Then it is clear whether its program is still there.
             if (pane.offer.doubt != null) ui.wake(1000);
@@ -903,7 +913,12 @@ pub const App = struct {
             const frame = ui.begin(s.result.id, .scroll, .{ .role = .group, .place = .{ .side = .over } });
             ui.extra(frame).place.?.x = app.config.padding[0];
             ui.extra(frame).place.?.y = y;
-            const width = @max(100, pane.bounds.width - 2 * app.config.padding[0] - 6);
+            var width = @max(100, pane.bounds.width - 2 * app.config.padding[0] - 6);
+            // A picture is only as wide as it will be.
+            if (s.result.shows == .file) if (s.result.shows.file.size) |size| {
+                const high = @as(f32, @floatFromInt(s.rows)) * line - 4;
+                width = std.math.clamp(@as(f32, @floatFromInt(size[0])) * @min(1, high / @as(f32, @floatFromInt(@max(1, size[1])))), 60, width);
+            };
             ui.look(frame).width = .{ .number = width };
             ui.look(frame).height = .{ .number = rows * line };
             frame.props.scroll_top = @as(f32, @floatFromInt(@as(i32, s.first) - s.top)) * line;
@@ -913,7 +928,15 @@ pub const App = struct {
             ui.look(inside).height = .{ .number = @as(f32, @floatFromInt(s.rows)) * line };
             ui.look(inside).width = .{ .number = width };
             ui.look(inside).background = ui.look(area).background;
-            vp.present.show(ui, "view", &s.result.data.all, &s.result.view, s.result.options(line));
+            switch (s.result.shows) {
+                .table => |*x| vp.present.show(ui, "view", &x.data.all, &x.view, s.result.options(line)),
+                .file => |v| if (app.proxy) |p| {
+                    if (v.show()) |source| p.mount(ui, "file", source, .{}).props.name = frame.props.name else {
+                        const why = @import("package.zig").clean(ui.arena, v.hosted.ended orelse "", 200) catch "";
+                        _ = w.text(ui, try std.fmt.allocPrint(ui.arena, "{s} stopped, because {s}.", .{ v.module.about.name, why }));
+                    }
+                } else ui.refresh(),
+            }
             ui.end();
             ui.end();
             if (!ui.holdsFocus(frame)) continue;

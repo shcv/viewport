@@ -127,6 +127,10 @@ pub const Screen = struct {
     anchor: ?[2]u32 = null,
     turned: f32 = 0,
     finder: marks.Finder,
+    /// Pictures that a program prints as they are.
+    raw: @import("raw.zig").Raw,
+    /// When it last printed something.
+    fed: f64 = 0,
     results: Results,
     /// Of apps that the program offers. The owner takes them.
     heard: @import("offers.zig").Heard = .{},
@@ -135,7 +139,7 @@ pub const Screen = struct {
 
     pub fn create(gpa: Allocator, cols: u16, rows: u16, theme: *const Theme, o: Options) !*Screen {
         const s = try gpa.create(Screen);
-        s.* = .{ .gpa = gpa, .cols = cols, .finder = .{ .gpa = gpa }, .results = .{ .gpa = gpa } };
+        s.* = .{ .gpa = gpa, .cols = cols, .finder = .{ .gpa = gpa }, .raw = .{ .gpa = gpa }, .results = .{ .gpa = gpa } };
         errdefer s.destroy();
         try ok(c.ghostty_terminal_new(null, &s.terminal, cols, rows));
         try ok(c.ghostty_render_state_new(null, &s.render));
@@ -197,6 +201,7 @@ pub const Screen = struct {
         s.rows.deinit(s.gpa);
         s.out.deinit(s.gpa);
         s.finder.deinit();
+        s.raw.deinit();
         s.results.deinit();
         s.heard.deinit();
         s.gpa.destroy(s);
@@ -345,16 +350,36 @@ pub const Screen = struct {
     /// What the program printed.
     pub fn feed(s: *Screen, data: []const u8) void {
         if (data.len == 0) return;
-        s.finder.feed(data, Printed{ .s = s }) catch {};
+        s.fed = clock();
+        // An editor draws over everything, and may use other encodings.
+        if (s.raw.holds() or !s.alone()) s.raw.feed(data, Printed{ .s = s }) catch {} else s.finder.feed(data, Printed{ .s = s }) catch {};
         if (s.search != null) _ = c.ghostty_search_feed(s.search);
+    }
+
+    /// What could be a picture and does not go on is text after all. Returns
+    /// how long there is to wait for more, in milliseconds.
+    pub fn settle(s: *Screen) ?f64 {
+        if (!s.raw.holds()) return null;
+        const left = (if (s.raw.state == .start) @as(f64, 0.05) else 2) - (clock() - s.fed);
+        if (left > 0) return left * 1000;
+        s.raw.release(Printed{ .s = s }) catch {};
+        return null;
     }
 
     const Printed = struct {
         s: *Screen,
 
-        pub fn print(p: Printed, text: []const u8) !void {
+        pub fn text(p: Printed, bytes: []const u8) !void {
+            try p.s.finder.feed(bytes, p);
+        }
+
+        pub fn picture(p: Printed, kind: []const u8, bytes: []const u8) !bool {
+            return p.s.results.add(p.s, .{ .kind = kind, .bytes = bytes }, p.s.line);
+        }
+
+        pub fn print(p: Printed, said: []const u8) !void {
             p.s.heard.text();
-            p.s.write(text);
+            p.s.write(said);
         }
 
         pub fn mark(p: Printed, m: marks.Mark) !bool {

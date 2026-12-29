@@ -1,7 +1,8 @@
-//! A terminal. `vp` runs the user's shell and `vp PROGRAM ...` another program.
+//! `vp`: shows a thing (command.zig). This has the terminal, which is what it
+//! shows if nothing is named, with the user's shell or another program in it.
 //! `--picture FILE` first writes what it looks like once the program is quiet
 //! for a while, and needs no window. `--action NAME` and `--type TEXT` before
-//! the program are done first in it.
+//! the thing are done first in it.
 const std = @import("std");
 const vp = @import("viewport");
 const App = @import("app.zig").App;
@@ -198,15 +199,19 @@ pub fn main(init: std.process.Init) !void {
         } else try args.append(arena.allocator(), arg);
     }
     const a = arena.allocator();
-    // A program with this name needs its path.
-    if (picture == null and args.items.len > 0 and std.mem.eql(u8, args.items[0], "show")) std.process.exit(try @import("show.zig").run(gpa, init.io, args.items[1..]));
-    if (picture == null and args.items.len > 0 and std.mem.eql(u8, args.items[0], "offer")) std.process.exit(try @import("offer.zig").run(init.io, args.items[1..]));
-    const modules = @import("run.zig");
-    if (args.items.len > 0 and modules.takes(args.items[0])) {
-        if (picture == null) if (try modules.main(init.io, args.items)) |code| std.process.exit(code);
-        // Not in a terminal of ours, so it gets one.
-        try args.insert(a, 0, try std.process.executablePathAlloc(init.io, a));
-    }
+    const command = @import("command.zig");
+    const what: command.Outcome = if (picture == null) try command.run(a, init.io, args.items, null) else picture: {
+        const o = command.parse(a, args.items) catch std.process.exit(1);
+        const thing = o.thing orelse break :picture .{ .terminal = &.{} };
+        break :picture if (std.mem.eql(u8, thing, "terminal")) .{ .terminal = o.args } else .{ .window = args.items };
+    };
+    const program = switch (what) {
+        .code => |code| std.process.exit(code),
+        .terminal => |program| program,
+        // The same again, in a terminal that has nothing else in it.
+        .window => |all| try std.mem.concat(a, []const u8, &.{ &.{ try std.process.executablePathAlloc(init.io, a), "--full" }, all }),
+    };
+    args = .fromOwnedSlice(try a.dupe([]const u8, program));
     const home: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "";
     const folder: []const u8 = if (std.c.getenv("XDG_CONFIG_HOME")) |d| std.mem.span(d) else try std.fmt.allocPrint(a, "{s}/.config", .{home});
     const file = if (std.c.getenv("VP_CONFIG")) |f| std.mem.span(f) else try std.fmt.allocPrint(a, "{s}/viewport/terminal.conf", .{folder});
@@ -835,6 +840,9 @@ test {
     _ = @import("grants.zig");
     _ = @import("broker.zig");
     _ = @import("show.zig");
+    _ = @import("command.zig");
+    _ = @import("kinds.zig");
+    _ = @import("raw.zig");
     _ = @import("sheet.zig");
     _ = @import("offers.zig");
 }
@@ -869,16 +877,16 @@ test "data that programs show" {
     const result = seen[0].result;
     try t.expectEqual(result.widths.len, seen[0].end - seen[0].first);
     try t.expectEqualStrings("towns", result.name);
-    try t.expectEqual(3, result.data.all.rows.len);
+    try t.expectEqual(3, result.shows.table.data.all.rows.len);
 
     // A click on a title sorts, and what is typed after it is for the shell.
     const at = b.cell(8, @as(f32, @floatFromInt(seen[0].first)));
     try b.send(.{ .kind = "down", .x = at[0], .y = at[1] + 4, .a = 1 });
     try b.send(.{ .kind = "up", .x = at[0], .y = at[1] + 4 });
-    try t.expectEqual(1, result.view.sort.?.field);
+    try t.expectEqual(1, result.shows.table.view.sort.?.field);
     try b.say("echo ty$((1+1))ped\n");
     try b.wait("ty2ped");
-    try t.expectEqual(1, result.view.sort.?.field);
+    try t.expectEqual(1, result.shows.table.view.sort.?.field);
 
     // Nothing of ours in what is copied or sent to a pager.
     const all = (try screen.everything(a)).?;
@@ -944,7 +952,7 @@ test "a result that grows, and one that is replaced" {
     try marks.change(w, .add, .{ .format = .csv, .live = "a2", .bytes = "n,at\n99,x\n" });
     screen.feed(out.written());
     for (0..3) |_| try b.send(.{ .kind = "layout" });
-    try t.expectEqual(40, result.data.all.rows.len);
+    try t.expectEqual(40, result.shows.table.data.all.rows.len);
     try t.expect(b.shows("40") and !b.shows("2"));
     // Someone who scrolled away stays there.
     const at = b.cell(6, @as(f32, @floatFromInt((try screen.results.seen(screen, a))[0].first)) + 6);
@@ -1012,13 +1020,13 @@ test "filtering a result, while the shell goes on" {
     try b.send(.{ .kind = "up", .x = at[0], .y = at[1] + 6 });
     try b.send(.{ .kind = "ime", .text = "row2" });
     try b.send(.{ .kind = "layout" });
-    try t.expectEqualStrings("row2", seen.result.view.query.items);
-    try t.expectEqual(11, seen.result.view.order.?.len);
+    try t.expectEqualStrings("row2", seen.result.shows.table.view.query.items);
+    try t.expectEqual(11, seen.result.shows.table.view.order.?.len);
     // Escape empties the field, and then goes back to the shell.
     try b.send(.{ .kind = "key", .text = "Escape" });
     try b.send(.{ .kind = "key", .text = "Escape" });
     try b.send(.{ .kind = "layout" });
-    try t.expectEqualStrings("", seen.result.view.query.items);
+    try t.expectEqualStrings("", seen.result.shows.table.view.query.items);
     try b.say("echo go$((1+1))on\n");
     try b.wait("go2on");
 }
@@ -1105,7 +1113,7 @@ test "an app in place of the lines" {
     try b.wait("three2");
 }
 
-/// `vp run` in the terminal of a bench, as the user would start it.
+/// `vp` in the terminal of a bench, as the user would start it.
 const Running = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator),
     thread: std.Thread = undefined,
@@ -1117,10 +1125,11 @@ const Running = struct {
     }
 
     fn run(r: *Running, args: []const []const u8, conn: vp.transport.Conn) void {
-        r.code = @import("run.zig").runOn(r.arena.allocator(), t.io, args, conn) catch |err| failed: {
-            std.debug.print("vp run: {t}\n", .{err});
-            break :failed null;
+        const out = @import("command.zig").run(r.arena.allocator(), t.io, args, conn) catch |err| {
+            std.debug.print("vp: {t}\n", .{err});
+            return;
         };
+        r.code = if (out == .code) out.code else null;
     }
 
     fn end(r: *Running, b: *Bench, code: u8) !void {
@@ -1225,6 +1234,100 @@ test "an app that is loaded, asked about, used, and changed" {
     try b.until("Run Journal?");
     try b.click("Cancel");
     try r.end(&b, 1);
+}
+
+/// Until there is an element with this name.
+fn named(b: *Bench, name: []const u8) !vp.ComputedLayout {
+    for (0..1000) |_| {
+        try b.send(.{ .kind = "layout" });
+        const all = try b.window.host.frame.?.snapshot();
+        for (all.nodes) |n| if (std.mem.eql(u8, n.name, name)) return n.bounds;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    b.missed(name);
+    return error.NeverShown;
+}
+
+/// Three pages with nothing on them.
+const PAGES = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R 5 0 R]/Count 3/MediaBox[0 0 300 400]>>endobj\n" ++
+    "3 0 obj<</Type/Page/Parent 2 0 R>>endobj\n4 0 obj<</Type/Page/Parent 2 0 R>>endobj\n5 0 obj<</Type/Page/Parent 2 0 R>>endobj\ntrailer<</Root 1 0 R/Size 6>>\n%%EOF\n";
+
+test "files that apps show, among the lines and in place of them" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const base = try a.dupeZ(u8, buffer[0..try tmp.dir.realPath(t.io, &buffer)]);
+    for ([_][*:0]const u8{ "XDG_DATA_HOME", "XDG_CONFIG_HOME" }) |name| _ = setenv(name, base, 1);
+    const pixels = try a.alloc(u8, 60 * 40 * 4);
+    for (pixels, 0..) |*p, i| p.* = @truncate(i *% 2654435761 >> 13);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "p.png", .data = try vp.png.encodePng(a, 60, 40, pixels) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "d.pdf", .data = PAGES });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "d.csv", .data = "town,people\nUlm,126\n" });
+
+    var b: Bench = undefined;
+    try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
+    defer b.deinit();
+    b.view.width = 800;
+    b.view.height = 500;
+    const app = &b.window.app;
+    const screen = app.active().screen;
+    try b.wait(">");
+    try b.say(try std.fmt.allocPrint(a, "cd {s}; vp=$OLDPWD/target/debug/vp\n", .{base}));
+    // Not even a program that knows of any of this.
+    try b.say("cat p.png; echo ne$((1+1))xt\n");
+    try b.wait("ne2xt");
+    const box = try named(&b, ", 60 by 40");
+    try t.expect(box.width == 60 and box.height == 40);
+    const words = try screen.words(a);
+    try t.expect(std.mem.indexOf(u8, words, "image/png, 60 by 40") != null and std.mem.indexOf(u8, words, "IHDR") == null);
+    // What is typed is still for the shell.
+    try b.say("$vp p.png; $vp d.csv\n");
+    _ = try named(&b, "p.png, 60 by 40");
+    try b.until("Ulm");
+    try b.say("$vp d.pdf --page 3\n");
+    _ = try named(&b, "Page 1 of 3");
+    try t.expectEqual(4, screen.results.all.items.len);
+    // Cleared, they are gone, and what is only the start of one is text.
+    try b.say("clear; head -c 20 p.png; echo pa$((1+1))rt\n");
+    try b.wait("pa2rt");
+    for (screen.results.all.items) |r| try t.expect(std.mem.indexOf(u8, r.name, "part") == null);
+    try t.expectEqual(4, screen.results.all.items.len);
+    // Whoever reads it gets words.
+    try b.say("$vp p.png | cat\n");
+    try b.wait("p.png: image/png, 60 by 40, ");
+
+    // By its name, and with arguments. Nobody is asked.
+    var r: Running = .{};
+    try r.start(&b, &.{ "pdf", try std.fmt.allocPrint(a, "{s}/d.pdf", .{base}), "--page", "3" });
+    _ = try named(&b, "Page 3 of 3");
+    try t.expect(b.shows("PDF"));
+    try b.click("Close");
+    try r.end(&b, 0);
+    r = .{};
+    try r.start(&b, &.{ "--full", try std.fmt.allocPrint(a, "{s}/p.png", .{base}) });
+    _ = try named(&b, "p.png, 60 by 40");
+    try b.click("Close");
+    try r.end(&b, 0);
+
+    // One with as many pixels as cameras have, which is a long message.
+    const large = try a.alloc(u8, 2200 * 1600 * 4);
+    @memset(large, 200);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "large.png", .data = try vp.png.encodePng(a, 2200, 1600, large) });
+    r = .{};
+    try r.start(&b, &.{ "--full", try std.fmt.allocPrint(a, "{s}/large.png", .{base}) });
+    _ = try named(&b, "large.png, 2200 by 1600");
+    try b.click("Close");
+    try r.end(&b, 0);
+
+    // The user's choice counts. This app is no viewer, so there is none.
+    try tmp.dir.createDirPath(t.io, "viewport");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "viewport/vp.conf", .data = "# mine\nopen = image/* nothing\n" });
+    app.viewers.forget();
+    try b.say("clear; $vp p.png\n");
+    try b.wait("this terminal has no app that shows image/png");
 }
 
 test "an app that does what it should not" {

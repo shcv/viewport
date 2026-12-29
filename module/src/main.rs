@@ -27,8 +27,9 @@ const MODULE: u8 = 5;
 
 const MOST_BYTES: usize = 64 << 20;
 const MOST_MEMORY: usize = 512 << 20;
-/// For each turn. A few seconds of work on an ordinary computer.
-const FUEL: u64 = 4_000_000_000;
+/// For each turn. Several seconds of work on an ordinary computer, which is
+/// enough for a picture of 48 megapixels.
+const FUEL: u64 = 10_000_000_000;
 
 struct State {
     out: BufWriter<&'static File>,

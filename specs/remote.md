@@ -109,7 +109,7 @@ rewrite can replace those later characters. `answers` could prevent that, and is
 
 ### Limits on what arrives
 
-Frames are at most 8 MiB, and the size is checked before memory is taken. The viewer takes at most
+Frames are at most 64 MiB (8 until 2026-12-28, which was less than a photo), and the size is checked before memory is taken. The viewer takes at most
 100,000 elements, 16,384 looks and slots, 256 levels of nesting, and finite numbers up to 1e9. The app
 takes at most 64 writes in one UPDATE. An error ends the connection. The socket is readable by its
 owner only. There is no other authentication.

@@ -12,7 +12,8 @@
 //!     ESC _ vp;add;live=ID;type=...;BASE64 ESC \     more rows below
 //!     ESC _ vp;set;live=ID;type=...;BASE64 ESC \     all of it is new
 //!
-//! The keys are `type` (json, csv, tsv or isoform), `name`, and `more`, how
+//! The keys are `type` (json, csv, tsv or isoform, or for other files a media
+//! type such as image/png), `name`, and `more`, how
 //! many rows there are that were not sent, and `lines`, for how many to leave
 //! room if there may be more later. A terminal skips keys that it does
 //! not know.
@@ -35,6 +36,8 @@ pub const VARIABLE = "VIEWPORT_TTY";
 
 /// The most that one mark can have.
 const MOST = 24 << 20;
+/// The longest data in one of them.
+pub const LONGEST = (MOST - 4096) / 4 * 3;
 /// The most text for when it fails.
 const SPARE = 4096;
 
@@ -65,7 +68,8 @@ pub const App = struct {
     pub const Op = enum { offer, part, start, say, beat, end };
 };
 
-pub const Show = struct { format: data.Format, name: []const u8 = "", more: u64 = 0, live: []const u8 = "", lines: u16 = 0, bytes: []const u8 };
+/// Data that this knows, or else a file of another `kind`.
+pub const Show = struct { format: ?data.Format = null, kind: []const u8 = "", name: []const u8 = "", more: u64 = 0, live: []const u8 = "", lines: u16 = 0, bytes: []const u8 };
 
 /// Finds marks in what a program prints. `to` has two functions: `print` for
 /// the text, and `mark`, which says whether it could do something with it.
@@ -187,7 +191,11 @@ pub const Finder = struct {
         while (parts.next()) |part| {
             const cut = std.mem.indexOfScalar(u8, part, '=') orelse continue;
             const v = part[cut + 1 ..];
-            if (std.mem.eql(u8, part[0..cut], "type")) show.format = std.meta.stringToEnum(data.Format, v) orelse return;
+            if (std.mem.eql(u8, part[0..cut], "type")) {
+                show.format = std.meta.stringToEnum(data.Format, v);
+                if (show.format == null and (v.len > 100 or std.mem.indexOfScalar(u8, v, '/') == null)) return;
+                show.kind = if (show.format == null) v else "";
+            }
             if (std.mem.eql(u8, part[0..cut], "name")) show.name = v;
             if (std.mem.eql(u8, part[0..cut], "live") and v.len <= 32) show.live = v;
             if (std.mem.eql(u8, part[0..cut], "lines")) show.lines = std.fmt.parseInt(u16, v, 10) catch 0;
@@ -254,7 +262,7 @@ pub fn change(w: *std.Io.Writer, how: enum { add, set }, s: Show) !void {
 }
 
 fn mark(w: *std.Io.Writer, what: []const u8, s: Show) !void {
-    try w.print(START ++ "{s};type={t}", .{ what, s.format });
+    try w.print(START ++ "{s};type={s}", .{ what, if (s.format) |f| @tagName(f) else s.kind });
     if (s.live.len > 0) try w.print(";live={s}", .{s.live});
     if (s.lines > 0) try w.print(";lines={d}", .{s.lines});
     if (s.name.len > 0) {
@@ -332,7 +340,7 @@ const Log = struct {
 
     pub fn mark(l: *Log, m: Mark) !bool {
         switch (m) {
-            .show => |s| try l.out.print(t.allocator, "<{t} {s} {d} {s}>", .{ s.format, s.name, s.more, s.bytes }),
+            .show => |s| try l.out.print(t.allocator, "<{s} {s} {d} {s}>", .{ if (s.format) |f| @tagName(f) else s.kind, s.name, s.more, s.bytes }),
             .add, .set => |s| try l.out.print(t.allocator, "<{t} {s} {s}>", .{ m, s.live, s.bytes }),
             .app => |a| try l.out.print(t.allocator, "<{t} {s}{s} {s} {d} {s}>", .{ a.op, a.id, a.key, a.hash, a.size, a.bytes }),
             else => try l.out.print(t.allocator, "<{t}>", .{m}),
@@ -363,6 +371,9 @@ test "marks among other output" {
     try w.writeAll("after\x1b\x1b_vp;ask\x1b\\!");
     try expectFound(out.written(), true, "a\x1b[31mb\x1b_Gx\x1b\\<csv a__b.csv 3 x,y\n1,2>after\x1b<ask>!");
     try expectFound(out.written(), false, "a\x1b[31mb\x1b_Gx\x1b\\<csv a__b.csv 3 x,y\n1,2>a tableafter\x1b<ask>!");
+    out.clearRetainingCapacity();
+    try write(w, .{ .kind = "image/png", .name = "a.png", .bytes = "\x89PNG" }, "a picture");
+    try expectFound(out.written(), true, "<image/png a.png 0 \x89PNG>");
 }
 
 test "marks that change what was shown" {
