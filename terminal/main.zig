@@ -176,6 +176,7 @@ fn wake() callconv(.c) void {
 fn quiet() callconv(.c) void {}
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, over: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 pub fn main(init: std.process.Init) !void {
     // Mesa's drivers print a warning about themselves at each start.
@@ -789,6 +790,7 @@ test "shells tell where commands begin" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".bashrc", .data = "PS1='$ '\n" });
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", arena.allocator());
     for ([_][*:0]const u8{ "HOME", "ZDOTDIR", "XDG_CACHE_HOME" }) |name| _ = setenv(name, home, 1);
+    defer _ = setenv("XDG_CACHE_HOME", "target/test-cache", 1);
     const dir = try @import("shell.zig").install(arena.allocator(), t.io);
     for ([_][]const u8{ "zsh", "bash" }) |name| {
         const found = std.process.run(gpa, t.io, .{ .argv = &.{ "sh", "-c", "command -v \"$1\"", "sh", name } }) catch continue;
@@ -845,6 +847,7 @@ test {
     _ = @import("raw.zig");
     _ = @import("sheet.zig");
     _ = @import("offers.zig");
+    _ = @import("engine.zig");
 }
 
 test "data that programs show" {
@@ -1345,23 +1348,30 @@ test "an app that does what it should not" {
     try b.init(&.{ "sh", "-c", "PS1='> ' exec sh -i" });
     defer b.deinit();
     try b.wait(">");
-    for ([_][2][]const u8{
-        .{ "l", "Because it worked for too long without a pause." },
-        .{ "o", "Because it failed: sent what it does not have." },
-        .{ "a", "Because it asked for something in a way that cannot be read." },
-        .{ "v", "Because it sent a page that cannot be shown (BadFrame)." },
-        .{ "m", "Because it failed: " },
-        .{ "e", "Because it failed: sent something unknown." },
-    }) |case| {
-        module[at] = case[0][0];
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.wasm", .data = module });
-        var r: Running = .{};
-        // It wants nothing, so it runs at once.
-        try r.start(&b, &.{try std.fmt.allocPrint(a, "{s}/bad.wasm", .{base})});
-        try b.starting(case[1]);
-        // The terminal and the bar work as before.
-        try b.click("Close");
-        try r.end(&b, 1);
+    // The interpreter alone, and code for this computer.
+    try std.Io.Dir.cwd().copyFile("target/debug/vp-module", tmp.dir, "vp-module", t.io, .{});
+    _ = setenv("VP_MODULE", try std.fmt.allocPrintSentinel(a, "{s}/vp-module", .{base}, 0), 1);
+    defer _ = unsetenv("VP_MODULE");
+    for (0..2) |round| {
+        if (round == 1) _ = unsetenv("VP_MODULE");
+        for ([_][2][]const u8{
+            .{ "l", "Because it worked for too long without a pause." },
+            .{ "o", "Because it failed: sent what it does not have." },
+            .{ "a", "Because it asked for something in a way that cannot be read." },
+            .{ "v", "Because it sent a page that cannot be shown (BadFrame)." },
+            .{ "m", "Because it failed: " },
+            .{ "e", "Because it failed: sent something unknown." },
+        }) |case| {
+            module[at] = case[0][0];
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.wasm", .data = module });
+            var r: Running = .{};
+            // It wants nothing, so it runs at once.
+            try r.start(&b, &.{try std.fmt.allocPrint(a, "{s}/bad.wasm", .{base})});
+            try b.starting(case[1]);
+            // The terminal and the bar work as before.
+            try b.click("Close");
+            try r.end(&b, 1);
+        }
     }
 }
 
@@ -1374,6 +1384,7 @@ test "an app that a program in the terminal offers" {
     var buffer: [4096]u8 = undefined;
     const base = try a.dupeZ(u8, buffer[0..try tmp.dir.realPath(t.io, &buffer)]);
     for ([_][*:0]const u8{ "XDG_DATA_HOME", "XDG_CACHE_HOME" }) |name| _ = setenv(name, base, 1);
+    defer _ = setenv("XDG_CACHE_HOME", "target/test-cache", 1);
     const bin = try a.dupeZ(u8, buffer[0..try std.Io.Dir.cwd().realPathFile(t.io, "target/debug/vp", &buffer)]);
     _ = setenv("VP", bin, 1);
     // What looks like an offer, but comes from a file.

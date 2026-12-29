@@ -1,0 +1,16 @@
+[package]
+name = "viewport-compile"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Makes code for this computer out of an app module, in a process that can do nothing else."
+
+[[bin]]
+name = "vp-compile"
+path = "src/main.rs"
+
+[dependencies]
+libc = { workspace = true }
+rayon = "1"
+wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation"] }

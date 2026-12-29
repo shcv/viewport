@@ -1,15 +1,16 @@
-[package]
-name = "viewport-module"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
-publish = false
-description = "Runs one app module in a process that can do nothing but exchange messages."
+# The process that modules run in, and the one that compiles them beforehand
+# (specs/modules.md §1). A workspace of its own, so that the compiler is part of
+# nothing else. Build each by itself (`-p`), or the first gets the compiler too.
+[workspace]
+members = ["run", "compile"]
+resolver = "3"
 
-[[bin]]
-name = "vp-module"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
 libc = "0.2"
-wasmi = { version = "1", default-features = false, features = ["std"] }
+# A version with long support. Its files only fit the same version, and
+# corrections of its compiler matter: see its advisories before each release.
+wasmtime = { version = "=48.0.12", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+strip = true

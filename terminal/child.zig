@@ -129,6 +129,14 @@ fn find(a: Allocator, program: []const u8) ![*:0]const u8 {
     return error.NoProgram;
 }
 
+/// Writing to a program that has ended is an error for this thread, and not the
+/// end of this program. Programs that it starts from then on inherit that.
+pub fn quiet() void {
+    var set: c.sigset_t = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, .PIPE);
+    std.posix.sigprocmask(c.SIG.BLOCK, &set, null);
+}
+
 pub fn writeAll(fd: c.fd_t, bytes: []const u8) !void {
     var left = bytes;
     while (left.len > 0) {

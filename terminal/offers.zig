@@ -10,8 +10,7 @@ const vp = @import("viewport");
 const c = std.c;
 const marks = vp.marks;
 const package = @import("package.zig");
-const grants = @import("grants.zig");
-const broker = @import("broker.zig");
+const cache = @import("cache.zig");
 const child = @import("child.zig");
 const Mutex = @import("guests.zig").Mutex;
 const clock = @import("screen.zig").clock;
@@ -164,7 +163,7 @@ pub const Offer = struct {
                 if (o.state == .running) return;
                 if (o.state == .getting) {
                     if (!o.fits(o.got.items)) return error.WrongPackage;
-                    try keep(by.io, o.file, o.got.items);
+                    try cache.keep(by.io, o.file, o.got.items, KEPT);
                     o.got.clearAndFree(gpa);
                 }
                 var group: [16]u8 = undefined;
@@ -223,44 +222,7 @@ fn place(group: c.pid_t, hash: [64]u8) ![]const u8 {
     h.update("\n");
     h.update(&hash);
     h.final(&mixed);
-    return std.fmt.allocPrint(gpa, "{s}/{s}.wasm", .{ try folder(a), &std.fmt.bytesToHex(mixed, .lower) });
-}
-
-fn folder(a: std.mem.Allocator) ![]const u8 {
-    const base: []const u8 = if (c.getenv("XDG_CACHE_HOME")) |d| std.mem.span(d) else try grants.absolute(a, "~/.cache");
-    return std.fmt.allocPrint(a, "{s}/viewport/offered", .{base});
-}
-
-fn keep(io: std.Io, file: []const u8, bytes: []const u8) !void {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const path = std.fs.path.dirname(file).?;
-    try broker.makeAll(path);
-    const cwd = std.Io.Dir.cwd();
-    const part = try std.fmt.allocPrint(a, "{s}.{d}.part", .{ file, c.getpid() });
-    try cwd.writeFile(io, .{ .sub_path = part, .data = bytes });
-    try cwd.rename(part, cwd, file, io);
-    // The oldest ones make room.
-    const Old = struct { name: []const u8, size: u64, at: i96 };
-    var all: std.ArrayList(Old) = .empty;
-    var dir = try cwd.openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |e| {
-        const s = dir.statFile(io, e.name, .{}) catch continue;
-        try all.append(a, .{ .name = try a.dupe(u8, e.name), .size = s.size, .at = s.mtime.nanoseconds });
-    }
-    std.mem.sort(Old, all.items, {}, struct {
-        fn newer(_: void, x: Old, y: Old) bool {
-            return x.at > y.at;
-        }
-    }.newer);
-    var sum: u64 = 0;
-    for (all.items) |old| {
-        sum += old.size;
-        if (sum > KEPT and !std.mem.eql(u8, old.name, std.fs.path.basename(file))) dir.deleteFile(io, old.name) catch {};
-    }
+    return std.fmt.allocPrint(gpa, "{s}/{s}.wasm", .{ try cache.folder(a, "offered"), &std.fmt.bytesToHex(mixed, .lower) });
 }
 
 // ── Where a program is ────────────────────────────────────────────────

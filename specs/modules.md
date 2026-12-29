@@ -14,9 +14,10 @@ terminal pane ←socket→ vp APP ←two pipes→ vp-module (one app)
 - **`vp APP`** is the shell of that one app, and an ordinary Viewport app itself. It loads the module, asks the user, draws
   a bar above the app, and shows the app's page inside its own (`Proxy.mount`, [remote.md](./remote.md)). So the app cannot draw over the bar
   or the questions, whatever it sends.
-- **`vp-module`** runs the module: an interpreter (wasmi) in a process of its own. After it has read the module it locks itself
-  in with seccomp. Any system call but reading and writing its two pipes, the clock and plain memory ends the process: no files,
-  no network, no processes, no memory that can be run. It starts with an empty environment.
+- **`vp-module`** runs the module in a process of its own. After it has read the module, and mapped its code if there is some, it
+  locks itself in with seccomp. Any system call but reading and writing its two pipes, the clock and plain memory ends the process: no
+  files, no network, no processes, no new memory that can be run. It starts with an empty environment.
+- **`vp-compile`** makes that code before a module first runs. It is locked in the same way, and only reads a module and writes code.
 - **The module** can send messages, ask for its next turn, and read a clock of whole milliseconds and the date. Nothing else.
 
 **Decision: a grant is an answer, not an import.** The earlier text said that a capability is an import that exists only if it
@@ -24,9 +25,26 @@ was granted. Now the module *asks by name*, in a message, and `vp` answers. So:
 
 - what is behind a name can be changed while the app runs;
 - a refusal is an ordinary answer that every app has to deal with, and not a module that does not load;
-- the process with the untrusted code holds no file, socket or device, so a hole in the interpreter gives nothing by itself.
+- the process with the untrusted code holds no file, socket or device, so a hole in the engine gives nothing by itself.
 
 Rejected: WASI, since its imports are fixed at the start and each one is more code inside the locked process.
+
+**Decision (2026-12-28): modules are compiled ahead, and not while they run.** Compiling while running needs memory that can be
+written and run after a stranger's code has started. Compiled ahead, the code is mapped before the lock and nothing can be added to it.
+
+- `vp` keeps the code in `~/.cache/viewport/code`, up to 1 GB, by the hash of the module and which build of the compiler it is
+  (`terminal/code.zig`). Code never comes from elsewhere: a package has none, and one that says so would be ignored.
+- A first start waits up to 3 seconds for it, and then runs the module in the interpreter (wasmi) while the compiler goes on for the next
+  time. The interpreter also runs what cannot be compiled, or whose code does not fit this processor. Both take the same modules: SIMD, but
+  no threads, 64-bit memory, several memories, tail calls or garbage collection.
+- A mistake in the compiler can let a module out of the limits of WebAssembly. It is then still behind the lock, which therefore matters more
+  than before. The compiler had several critical ones in 2026, so look at its advisories before each release.
+- Measured on one computer, with the limit on steps: a JPEG of 12 megapixels 93 ms instead of 1.2 s, a PNG 87 ms instead of 1.4 s, eight pages of PDF 50 ms
+  instead of 560 ms, and 35 ms with SIMD. Compiling takes 0.1 s for `picture` and 0.35 s for `pdf` on 16 threads, and 1 and 3.4 s on one.
+
+**Wasmtime is a first choice, not a lasting one** (owner: "Long term it would be good to move away from wasmtime, but we can use it for now"). So only
+`module/compile/`, `module/run/src/compiled.rs` and `module/settings.rs` know it. For all others there is a program that turns a module into a file, and one that
+runs such a file or says that it cannot. Version 48 has long support.
 
 ## 2. Wants, interfaces and providers
 
@@ -127,7 +145,7 @@ The module exports `memory`, `vp_start`, `vp_buffer(len)`, `vp_receive(kind, id,
   excepted. No redirects, no cookies, no proxy of the environment, https only.
 - Each want has a thread, so a slow server does not hold up a file. 64 requests can wait, and more are `busy`.
 
-**Limits of the module:** 64 MB of file, 512 MB of memory, and 10 billion steps for each turn, which is several seconds. Then it
+**Limits of the module:** 64 MB of file, 512 MB of memory, and 10 billion steps for each turn: some seconds in the interpreter, less as code. Then it
 is stopped, and the bar stays usable meanwhile.
 
 ## 6. Open
@@ -214,10 +232,27 @@ is where links belong too. It is not built.
 
 **The viewers** are in `viewers/`: `picture` (PNG, JPEG, GIF without motion, WebP, BMP; the `image` crate) and `pdf` (the `hayro` crate; no selecting
 of text and no links yet). Both are Zig apps with a decoder in Rust linked into the module. The crates are in a workspace of their own, so that nothing
-else depends on them. In the interpreter, a photo of 12 megapixels takes about 1.5 s, one of 2 megapixels 0.35 s, and a page of PDF 20 to 170 ms.
+else depends on them. How fast they are is in §1.
 
-**Video is open.** The interpreter is too slow for it, going by those numbers, and apps have no sound. The likely way is a native decoder in a locked process
-of its own that serves an interface, which could also replace ffmpeg for cameras (§6). Rejected for now: a compiler for modules, since it
-needs memory that can be run inside the lock.
+**Video and sound** are not built. The way is in §9.
 
 HTML as a document is possible. Pages of the web need a browser.
+
+## 9. The graphics card (design, not built)
+
+**An app never touches the device.** It asks an interface for something, gets the handle of a picture, and puts that on its page. The pixels stay on
+the card: video of 3840 by 2160 at 60 pictures a second would be 2 GB a second through the pipes.
+
+**Decision (2026-12-28, owner): what an app draws with the card runs in a graphics process of its own**, not in the viewer and not in `vp-module`. A crash or
+a mistake in a driver there does not end the terminal. It costs memory, and pictures have to be shared between processes. Rejected: inside the viewer, which is
+simpler, but one app could end every tab. Neither helps fully against a shader that hangs the card, since the driver may then reset it for all programs.
+
+**Proposed, in this order:**
+
+1. *Video.* The module reads the format of the file and sends compressed pictures with their times. A locked media process decodes them, in hardware if it can, and
+   the viewer shows them on time with the sound. It works on data that the app has already, so nobody is asked. It could replace ffmpeg for cameras (§6).
+2. *Drawing and computing*, after the model of WebGPU: checked shaders, and one batch of commands for each picture. A want with choices behind it, such as one card,
+   software, or none. Limits on memory and time, and a hidden app pauses.
+3. What needs more, such as CUDA, stays a program of the app's own (`program`).
+
+Apps over SSH can use both: commands for the user's card, or their own drawing sent as video.

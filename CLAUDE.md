@@ -26,6 +26,7 @@ cd zig && zig build test
 
 # Rust (text, graphics, hosts)
 cargo test --locked --workspace
+CARGO_TARGET_DIR=target/module cargo test --locked --release --manifest-path module/Cargo.toml -p viewport-module
 
 # All browser end-to-end tests: set PLAYWRIGHT to an installed playwright/index.mjs
 tools/check-browsers.sh
@@ -82,7 +83,7 @@ zig/                              Zig implementation (primary standalone viewer)
 text/                             Text engine in Rust: fonts, shaping, wrapping, glyphs
 gfx/                              Graphics layer in Rust on wgpu (desktop, WebGPU, WebGL2)
 host/                             Desktop window (winit, AccessKit), browser host (web/viewport.js), Android package
-module/                           `vp-module`: runs one app module, locked in (Rust, wasmi, seccomp)
+module/                           `vp-module` runs one app module, locked in, and `vp-compile` makes code of it before (Rust, seccomp). A workspace of its own
 runtime/                          C bindings for text, graphics, windows and browser builds
 include/                          Public C headers: viewport.h, viewport_runtime.h
 terminal/                         The terminal, `vp`: programs in tabs and splits, and `vp THING` for files and apps (first run tools/get-terminal-library.sh)

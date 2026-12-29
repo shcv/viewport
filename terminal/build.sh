@@ -25,7 +25,14 @@ case "${1:-}" in
     --test) command="test --test-no-exec ${2:+--test-filter $2}" name=vp-test ;;
 esac
 cargo rustc --locked -p viewport-runtime --lib --crate-type cdylib $([ $kind = release ] && echo --release)
-cargo build --locked -p viewport-module $([ $kind = release ] && echo --release)
+# What runs modules and what compiles them. Always optimized, and each by
+# itself, so that the first has nothing of the compiler.
+mkdir -p "$target/$kind"
+for program in module compile; do
+    CARGO_TARGET_DIR=$target/module cargo build --locked --release --manifest-path module/Cargo.toml -p viewport-$program
+    cp -p "$target/module/release/vp-$program" "$target/$kind/.vp-$program"
+    mv -f "$target/$kind/.vp-$program" "$target/$kind/vp-$program"
+done
 if [ "$name" = vp-test ]; then
     # Apps for the tests: good ones, and one that is not. What a program offers
     # runs in the real `vp`.
