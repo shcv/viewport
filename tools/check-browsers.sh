@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the three browser apps, then test each in Chromium (WebGL2 and
+# Build the four browser apps, then test each in Chromium (WebGL2 and
 # WebGPU) and Firefox, three browsers at a time.
 # PLAYWRIGHT names an installed playwright/index.mjs. Optional: CHROMIUM and
 # FIREFOX paths, SKIP_BUILD=1 to test the last build.
@@ -17,6 +17,7 @@ if [ -z "${SKIP_BUILD:-}" ]; then
     build examples/gallery/build.sh --web
     build examples/c/build.sh --web
     build examples/painter/build.sh --web
+    build examples/display/build.sh --web
 fi
 
 run() { # label, browser, backend, test
@@ -26,7 +27,7 @@ run() { # label, browser, backend, test
         echo "FAIL  $1"; tail -c 1500 "$logs/$1.log"; : >"$logs/failed"
     fi
 }
-for app in examples/c examples/painter examples/gallery; do
+for app in examples/c examples/painter examples/gallery examples/display; do
     name=$(echo "$app" | tr / -)
     run "$name-webgl" chromium webgl "$app/browser.mjs" &
     run "$name-webgpu" chromium webgpu "$app/browser.mjs" &

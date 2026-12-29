@@ -88,8 +88,11 @@ runtime/                          C bindings for text, graphics, windows and bro
 include/                          Public C headers: viewport.h, viewport_runtime.h
 terminal/                         The terminal, `vp`: programs in tabs and splits, and `vp THING` for files and apps (first run tools/get-terminal-library.sh)
 viewers/                          Modules that show pictures and PDF, in `vp`. Rust decoders in a workspace of its own
+media/                            `vp-media`, a locked-in decoder for video and sound (C, FFmpeg). Works, not used yet
+docs/building-apps.md             The guide for those who build an app with Viewport
 examples/c/                       One C app for desktop and browsers
 examples/painter/                 A C app with its own 3D view, drawn by its own Rust crate
+examples/display/                 Large text for a screen, fed while it runs: window, browser and picture. The start for clients
 examples/report/                  A command that shows its results in its own layout, or as text
 examples/journal/                 An app that is a module, with files, a camera and the network
 examples/monitor/                 An app in two parts: a program, for example over SSH, and a module that it offers to the terminal

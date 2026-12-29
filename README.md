@@ -7,7 +7,8 @@ pixels, so the same output can be drawn, read as text, used by a screen reader a
 - **Protocol:** [`specs/protocol.md`](specs/protocol.md)
 - **The terminal:** [`terminal/`](terminal), built with the framework. It also shows tables, pictures and PDF
   among the lines, and runs apps that can do only what you allow ([`specs/modules.md`](specs/modules.md))
-- **Building apps:** [`specs/app-framework.md`](specs/app-framework.md), the C headers in
+- **Building apps:** [`docs/building-apps.md`](docs/building-apps.md) is the guide to begin with. Then
+  [`specs/app-framework.md`](specs/app-framework.md), the C headers in
   [`include/`](include), and examples: [`examples/gallery`](examples/gallery) (every control, in Zig) and
   [`examples/c`](examples/c)
 

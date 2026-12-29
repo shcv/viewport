@@ -238,7 +238,7 @@ else depends on them. How fast they are is in §1.
 
 HTML as a document is possible. Pages of the web need a browser.
 
-## 9. The graphics card (design, not built)
+## 9. The graphics card (design; only the decoder is built)
 
 **An app never touches the device.** It asks an interface for something, gets the handle of a picture, and puts that on its page. The pixels stay on
 the card: video of 3840 by 2160 at 60 pictures a second would be 2 GB a second through the pipes.
@@ -253,6 +253,11 @@ simpler, but one app could end every tab. Neither helps fully against a shader t
    the viewer shows them on time with the sound. It works on data that the app has already, so nobody is asked. It could replace ffmpeg for cameras (§6).
 2. *Drawing and computing*, after the model of WebGPU: checked shaders, and one batch of commands for each picture. A want with choices behind it, such as one card,
    software, or none. Limits on memory and time, and a hidden app pauses.
+   **Decision (2026-12-28, owner): the module sends a plan.** For each picture and piece of sound it says when, how long, and either where it lies in a file
+   that the app was given or the bytes themselves. With places, video does not go through the module at all, and the module still decides what plays. The
+   interface is to stay very small and is experimental at first, because what apps depend on is hard to take away. First: MP4 with H.264 and AAC. Rejected:
+   a media process that reads the formats itself (more of a stranger's file outside the app's lock, and only the formats we have), decoding in the app
+   (no hardware), and memory shared with the module (little gained, since compressed video is small). Built so far: the decoder, `media/`.
 3. What needs more, such as CUDA, stays a program of the app's own (`program`).
 
 Apps over SSH can use both: commands for the user's card, or their own drawing sent as video.
